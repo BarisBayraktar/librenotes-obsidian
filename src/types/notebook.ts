@@ -1,0 +1,332 @@
+/*
+ * LibreNotes for Obsidian
+ * Copyright (C) 2026 Barış Bayraktar & LibreNotes Contributors
+ * SPDX-License-Identifier: GPL-3.0-or-later
+ */
+
+import type { BoundingBox, Stroke } from "./ink";
+import type { PageElement } from "./elements";
+
+export const FORMAT_VERSION = 1;
+
+export type PageSizePreset =
+  | "a4"
+  | "letter"
+  | "legal"
+  | "a5"
+  | "b5"
+  | "presentation-16-9"
+  | "infinite"
+  | "custom";
+
+export type PageOrientation = "portrait" | "landscape";
+
+export type PageMode = "paginated" | "vertical" | "infinite";
+
+export type TemplateKind =
+  | "blank"
+  | "ruled-narrow"
+  | "ruled-college"
+  | "ruled-wide"
+  | "cornell"
+  | "grid-5mm"
+  | "grid-10mm"
+  | "grid-engineering"
+  | "dot-grid"
+  | "isometric"
+  | "polar-astronomy"
+  | "log-graph"
+  | "music-staff"
+  | "weekly-planner"
+  | "daily-planner"
+  | "storyboard"
+  | "custom-image"
+  | "pdf";
+
+export type PaperTint =
+  | "white"
+  | "cream"
+  | "vintage"
+  | "dark"
+  | "blueprint"
+  | "custom";
+
+export type CoverStyle =
+  | "astro-nebula"
+  | "astro-constellations"
+  | "astro-blackhole"
+  | "astro-saturn"
+  | "astro-eclipse"
+  | "astro-milkyway"
+  | "astro-cosmic-latte"
+  | "astro-hr-diagram"
+  | "composition-cobalt"
+  | "composition-obsidian"
+  | "composition-crimson"
+  | "composition-emerald"
+  | "composition-gold"
+  | "band-terracotta"
+  | "band-slate"
+  | "band-sage"
+  | "band-plum"
+  | "horizon-dawn"
+  | "horizon-twilight"
+  | "horizon-ocean"
+  | "grid-olive"
+  | "grid-indigo"
+  | "gradient-aurora"
+  | "gradient-nebula"
+  | "leather-navy"
+  | "leather-burgundy"
+  | "leather-forest"
+  | "linen-sand"
+  | "minimal-slate"
+  | "astronomy-cosmos"
+  | "pastel-sage"
+  | "pastel-lavender"
+  | "blueprint-grid"
+  | "custom";
+
+export interface PageTemplateConfig {
+  kind: TemplateKind;
+  paperTint: PaperTint;
+  customPaperColor?: string;
+  lineColor?: string;
+  lineSpacingPt?: number;
+  marginLeftPt?: number;
+  customBackgroundPath?: string;
+}
+
+export interface PdfBackgroundRef {
+  /** Path to PDF relative to notebook directory (e.g. "attachments/lecture.pdf") */
+  pdfPath: string;
+  /** 1-based page index inside the source PDF */
+  pdfPageNumber: number;
+  /** Original PDF page rotation in degrees (0, 90, 180, 270) */
+  rotation?: number;
+}
+
+export type PdfNamedAction =
+  | "NextPage"
+  | "PrevPage"
+  | "FirstPage"
+  | "LastPage"
+  | "GoBack"
+  | "GoForward";
+
+export type PdfLinkAction =
+  | {
+      kind: "goto";
+      /** 1-based target page number inside the source PDF */
+      pdfPageNumber: number;
+      /** Optional destination coordinates in top-left canvas page space */
+      destX?: number;
+      destY?: number;
+      destZoom?: number;
+      /** Original named destination key, if resolved via /Names/Dests or /Dests */
+      namedDest?: string;
+    }
+  | {
+      kind: "named";
+      action: PdfNamedAction;
+    }
+  | {
+      kind: "uri";
+      /** Validated safe URI (https:, http:, mailto:, obsidian:) */
+      uri: string;
+    }
+  | {
+      kind: "remote-goto";
+      /** Referenced external/relative PDF filename */
+      file: string;
+      pdfPageNumber?: number;
+    };
+
+export interface PdfLinkRegion {
+  id: string;
+  /** Interactive hotspot rectangle in top-left page coordinates */
+  bbox: BoundingBox;
+  action: PdfLinkAction;
+  /** Optional human-readable tooltip/label (e.g. "Page 31" or widget /T title) */
+  label?: string;
+  /** Originating PDF annotation subtype */
+  sourceSubtype?: "Link" | "Widget";
+}
+
+export interface PdfOutlineNode {
+  id: string;
+  title: string;
+  /** 1-based target page number in the source PDF */
+  pdfPageNumber?: number;
+  /** Optional action (GoTo, Named, URI, etc.) */
+  action?: PdfLinkAction;
+  children: PdfOutlineNode[];
+}
+
+export interface PageBookmark {
+  id: string;
+  title: string;
+  color: string;
+  createdAt: number;
+}
+
+export interface PageData {
+  formatVersion: number;
+  id: string;
+  /** 1-based visual page number */
+  pageNumber: number;
+  width: number;
+  height: number;
+  orientation: PageOrientation;
+  sizePreset: PageSizePreset;
+  template: PageTemplateConfig;
+  pdfBackground?: PdfBackgroundRef;
+  /** Interactive PDF link/button hotspots extracted from PDF /Link & /Widget annotations (tabs, TOC, GoTo, Named, URI) */
+  pdfLinks?: PdfLinkRegion[];
+  rotation: number; // 0, 90, 180, 270
+  strokes: Stroke[];
+  elements: PageElement[];
+  bookmark?: PageBookmark;
+  createdAt: number;
+  updatedAt: number;
+  /** Deterministic checksum for integrity checks & crash recovery */
+  checksum?: string;
+}
+
+export interface AudioRecordingMeta {
+  id: string;
+  /** Path relative to notebook directory, e.g. "audio/lecture-001.webm" */
+  filePath: string;
+  title: string;
+  mimeType: string;
+  createdAt: number;
+  durationMs: number;
+  /** Page ID active when recording started */
+  startPageId: string;
+  /** Optional offline transcript segments */
+  transcript?: TranscriptSegment[];
+}
+
+export interface TranscriptSegment {
+  startMs: number;
+  endMs: number;
+  text: string;
+  confidence?: number;
+}
+
+export interface NotebookCover {
+  style: CoverStyle;
+  accentColor: string;
+  customColor?: string;
+  customSpineColor?: string;
+  /** Vault/notebook-relative path to a custom uploaded cover image (e.g. "attachments/cover.png") */
+  customImagePath?: string;
+  /** Optional inline data URL preview for custom covers */
+  customImageDataUrl?: string;
+  icon?: string;
+  subtitle?: string;
+}
+
+export interface NotebookMetadata {
+  formatVersion: number;
+  id: string;
+  title: string;
+  /** Folder path relative to Notebooks root (e.g. "University/Astrophysics") */
+  folder: string;
+  cover: NotebookCover;
+  pageMode: PageMode;
+  defaultPageSize: PageSizePreset;
+  defaultOrientation: PageOrientation;
+  defaultTemplate: PageTemplateConfig;
+  tags: string[];
+  isFavorite: boolean;
+  isArchived?: boolean;
+  /** Ordered list of page IDs matching pages/<NNN>.ink */
+  pageOrder: string[];
+  /** Map from pageId -> relative filename inside pages/ */
+  pageFiles: Record<string, string>;
+  audioRecordings: AudioRecordingMeta[];
+  /** Extracted hierarchical PDF Table of Contents / Outlines (if imported from PDF with bookmarks) */
+  pdfOutline?: PdfOutlineNode[];
+  createdAt: number;
+  updatedAt: number;
+  lastOpenedAt: number;
+  lastPageId?: string;
+}
+
+export interface RecognizedRegion {
+  id: string;
+  pageId: string;
+  strokeIds: string[];
+  bbox: BoundingBox;
+  text: string;
+  kind: "text" | "math" | "heading" | "wikilink" | "tag" | "list-item";
+  latex?: string;
+  confidence: number;
+  updatedAt: number;
+}
+
+export interface HandwritingIndex {
+  formatVersion: number;
+  notebookId: string;
+  updatedAt: number;
+  pages: Record<string, RecognizedRegion[]>;
+}
+
+export interface PageVersionSnapshot {
+  id: string;
+  pageId: string;
+  timestamp: number;
+  label: string;
+  strokeCount: number;
+  elementCount: number;
+  snapshotPath: string;
+}
+
+export interface TrashEntry {
+  id: string;
+  kind: "page" | "notebook";
+  title: string;
+  originalPath: string;
+  trashPath: string;
+  deletedAt: number;
+  parentNotebookId?: string;
+  pageNumber?: number;
+}
+
+export interface PageDimensions {
+  width: number;
+  height: number;
+}
+
+export const STANDARD_PAGE_SIZES: Record<
+  Exclude<PageSizePreset, "custom">,
+  PageDimensions
+> = {
+  a4: { width: 595.28, height: 841.89 },
+  letter: { width: 612, height: 792 },
+  legal: { width: 612, height: 1008 },
+  a5: { width: 419.53, height: 595.28 },
+  b5: { width: 498.9, height: 708.66 },
+  "presentation-16-9": { width: 960, height: 540 },
+  infinite: { width: 4000, height: 4000 },
+};
+
+export function resolvePageDimensions(
+  preset: PageSizePreset,
+  orientation: PageOrientation,
+  custom?: PageDimensions,
+): PageDimensions {
+  const base =
+    preset === "custom"
+      ? custom ?? STANDARD_PAGE_SIZES.a4
+      : STANDARD_PAGE_SIZES[preset];
+  if (preset === "infinite") return { ...base };
+  if (orientation === "landscape" && base.height > base.width) {
+    return { width: base.height, height: base.width };
+  }
+  if (orientation === "portrait" && base.width > base.height) {
+    return { width: base.height, height: base.width };
+  }
+  return { ...base };
+}

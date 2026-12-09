@@ -1,0 +1,133 @@
+# LibreNotes for Obsidian
+
+[![Add to Obsidian](assets/badge_obsidian.svg)](obsidian://show-plugin?id=librenotes)
+[![License: GPL-3.0-or-later](https://img.shields.io/badge/License-GPL--3.0--or--later-blue.svg)](LICENSE)
+
+**A libre, local-first handwritten notebook for Obsidian.**
+
+Noteshelf + Notability + OneNote — rebuilt as a free/libre, cross-platform Obsidian plugin that stores everything as open, documented files directly inside your vault. No mandatory account. No proprietary cloud. No telemetry. No silent network requests.
+
+- **Repository:** [https://codefloe.com/BarisBayraktar/librenotes-obsidian](https://codefloe.com/BarisBayraktar/librenotes-obsidian)
+- **Plugin ID:** `librenotes`
+- **Platforms:** Desktop (Linux, Windows, macOS) & Mobile/Tablet (Android / Samsung Galaxy Tab + S Pen, iPadOS)
+
+---
+
+## Quick Install
+
+- **Add to Obsidian (Community Plugins):** Click the **Add to Obsidian** badge above (or open `obsidian://show-plugin?id=librenotes`).
+- **Manual / CodeFloe Release Install:**
+  1. Download `main.js`, `manifest.json`, and `styles.css` from [CodeFloe Releases](https://codefloe.com/BarisBayraktar/librenotes-obsidian/releases) (or build from source with `npm run build`).
+  2. Copy those three files into `<YourVault>/.obsidian/plugins/librenotes/`.
+  3. Reload Obsidian and enable **LibreNotes** under **Settings → Community plugins**.
+
+---
+
+## Features
+
+### Notebook Library & Galaxy of Covers
+- **Noteshelf-inspired bookshelf & list view** with nested folders/subfolders, Favorites, Recents, Tags, and Recoverable Trash.
+- **Astro & Cosmos Cover Pack** (8 original procedural vector covers: *Carina Nebula*, *Star Chart & Orion*, *Event Horizon*, *Ringed Saturn*, *Total Solar Eclipse*, *Milky Way Ridge*, *Cosmic Latte Stars*, and *H-R Diagram*).
+- **Composition, Band, Horizon, Grids, Gradients, Classic Leather, and Custom Covers** (pick custom cover + spine colors or upload any custom cover image stored locally in your vault).
+
+### Stylus, Samsung S Pen, Wacom Pen & Multi-Layered Palm Rejection
+- **4-Layer Palm Rejection:**
+  1. Active pen & EMR hover lock (touch rejected immediately when S Pen or Wacom nib hovers above the screen).
+  2. Configurable post-pen cooldown window (blocks resting wrist glitches right after lifting the pen).
+  3. Touch contact radius filter (rejects large palm/heel blobs).
+  4. Pen-only ink mode (finger touches route smoothly to pan, pinch-to-zoom, 2-finger tap undo, and 3-finger tap redo).
+- **Samsung S Pen:** High-Hz `getCoalescedEvents()` sampling, hover cursor ring, pressure + tilt, and side barrel button hold/toggle for Eraser or Lasso.
+- **Wacom Pen (Intuos / Cintiq / One / EMR / AES):** Automatic **flipped tail eraser** (`button === 5` / `buttons & 32`), configurable primary & secondary barrel buttons, tilt + barrel twist calligraphy awareness, and live hover ring.
+
+### Pens, Brushes, Highlighters & OneNote Special Effect Inks
+- **Pens & Brushes:** Fountain (calligraphy nib + tilt anisotropy), Ballpoint, Felt/Marker, Expressive Brush, and 2B Graphite Pencil (deterministic paper-grain stippling + tilt shading).
+- **OneNote Effect Inks:** **Rainbow**, **Galaxy**, **Lava**, **Ocean**, **Metallic Gold**, **Metallic Silver**, and **Metallic Bronze** with multi-stop gradients and shimmer sparkles (rendered on canvas and exported to vector SVG!).
+- **Highlighters:** Chisel-tip, Round-tip, and Straight-Line auto-snap highlighters rendered on a dedicated under-ink layer with `multiply` blending so dark ink and PDF text remain crisp.
+- **Floating Left Favorite Pens Dock:** Quick-access circular nib slots with `+` to save custom presets, plus arbitrary hex color picker and favorite palettes.
+
+### Tools, Canvas Modes & Study / STEM Workflow
+- **Erasers:** Precision vector segment-splitting eraser (splits strokes cleanly without raster masks), Whole-Stroke eraser, and Highlighter-Only eraser.
+- **Lasso:** Freeform & rectangular selection with Move, Resize, Rotate, Recolor, Stroke Width adjust, Group/Ungroup, Duplicate, Clipboard Copy/Paste, Delete, and **One-Click Convert → Markdown / LaTeX / `[[Wikilink]]` / `#Tag` / Heading**.
+- **Geometry & Layout:** Hold-to-snap automatic shape recognition (line, arrow, circle, ellipse, rectangle, triangle, polygon), interactive rotatable **Straight-Edge Ruler** with 15° snap, **Laser Pointer**, and **Add Vertical Space** tool.
+- **Elements:** Rich Text boxes, Sticky Notes, **Torn Washi / Study Revision Tape** (tap to hide/reveal answers), **Astro & Torn-Paper Vector Stickers**, Images, Diagram Connectors, and clickable **Obsidian `[[Wikilinks]]`** placed right on handwritten pages.
+- **Page Modes & Templates:** Fixed paginated pages (A4, Letter, Legal, A5, B5, 16:9, custom), Vertical Continuous Scroll, and OneNote-style Infinite Canvas. 16 crisp vector templates including Cornell, 5mm/10mm/Engineering Grid, Dot Grid, Isometric, **Polar / Astronomy Sky Chart**, **Semi-Log Graph**, Music Staff, Weekly/Daily Planners, plus custom paper tints (including Cosmic Latte `#FFF8E7`).
+
+### Synchronized Audio, Offline Handwriting & STEM Math Recognition
+- **Notability-Style Synchronized Audio:** Records offline Opus/WebM audio into `<Notebook>/audio/`, links every stroke point to exact audio millisecond timestamps, lets you **tap any handwriting to seek**, and dims/highlights strokes live during playback.
+- **Optional Offline Speech-to-Text:** Strictly disabled by default; connects only to a local `127.0.0.1` `whisper.cpp` / `faster-whisper` server when explicitly enabled.
+- **100% Offline Handwriting Recognition & Personal Training:** Multi-stroke `$P` point-cloud recognizer with line/word segmentation and an interactive **Handwriting Trainer** that learns your personal handwriting locally.
+- **2D Spatial Math → LaTeX:** Parses handwritten fractions (`\frac{...}{...}`), superscripts (`x^{2}`), subscripts (`M_{0}`), square roots (`\sqrt{...}`), integrals, summations, and Greek letters offline.
+- **Optional Local AI Bridge:** Strictly disabled by default (`enabled: false`, `localhostOnly: true`), supporting local Ollama / LM Studio endpoints only on explicit user click.
+
+### Deep Obsidian Integration, PDF & Open Storage
+- **Companion `<Notebook>.note.md`:** Automatically keeps frontmatter, tags, bookmarks, `[[wikilinks]]`, LaTeX equations, audio links, and recognized handwriting indexed for Obsidian Search, Backlinks, and Graph View.
+- **Markdown Embeds:** Embed any handwritten page inside regular Markdown notes using a `librenotes` code block:
+  ````markdown
+  ```librenotes
+  notebook: Notebooks/Astrophysics
+  page: 1
+  ```
+  ````
+- **PDF Import, Interactive Navigation Macros, Annotation & Vector Export:** Import multi-page PDFs losslessly (batched for rapid 800+ page coursepacks & hyperlinked planners), automatically recognizing embedded **PDF navigation macros, divider tabs, TOC links, interactive button widgets, named destinations, `/Named` actions (`NextPage`/`PrevPage`/`FirstPage`/`LastPage`/`GoBack`/`GoForward`), `/URI` links, and hierarchical `/Outlines`**. Tap PDF tabs/links directly with a finger while S Pen Palm Rejection is ON, click in Pan mode, or `Ctrl+Click` from any tool — with Jump Back/Forward history (`Alt+←`/`Alt+→`), Quick Page Jump, and Outline & Links sidebar! Annotate with ink/highlighter/underline/strikeout/bookmarks/page rotation & reordering, and export back to **multi-page vector PDFs preserving interactive links plus an invisible searchable text layer**, standalone **SVG**, **PNG**, **Markdown + SVGs**, or portable **`.librenote`** ZIP archives.
+- **Import Support:** PDF, `.librenote`, FineNotes JSON, Noteshelf (`.noteshelf`), Goodnotes (`.goodnotes`), Notability (`.note`) ZIP archives (extracting embedded PDFs, images, and audio where their formats permit it), images, and Markdown.
+- **Crash Safety & Recovery:** Write-ahead `.recovery/` journal, `.ink` checksums, v0→v1 schema migration, malformed-JSON stroke salvage, per-page `.history/` snapshots, and recoverable `.trash/`.
+
+---
+
+## Open Vault File Layout
+
+Sync is intentionally **not** the plugin's job — everything is ordinary files inside your vault, so Obsidian Sync, Syncthing, Git, WebDAV, VaultSync, or Nextcloud work out of the box:
+
+```text
+Obsidian Vault/
+└── Notebooks/
+    └── Astrophysics/
+        ├── Astrophysics.note.md   # Obsidian-native Markdown index, frontmatter, tags & [[wikilinks]]
+        ├── notebook.json          # Open JSON metadata (cover, page order, audio, tags)
+        ├── pages/
+        │   ├── 001.ink            # Versioned, checksummed open JSON v1 vector strokes & elements
+        │   └── 002.ink
+        ├── index/
+        │   └── handwriting.json   # Offline handwriting & LaTeX search index
+        ├── audio/
+        │   └── lecture-001.webm   # Synchronized lecture audio recordings
+        ├── attachments/           # Embedded images, imported PDFs, custom cover images
+        ├── templates/             # Custom templates
+        └── .history/              # Per-page version history snapshots
+```
+
+See [FORMAT.md](FORMAT.md), [PRIVACY.md](PRIVACY.md), [SECURITY.md](SECURITY.md), and [ARCHITECTURE.md](ARCHITECTURE.md) for full technical specifications.
+
+---
+
+## Build, Test & Verify
+
+Requires Node.js 20+ and npm.
+
+```bash
+npm install
+npm run verify
+```
+
+`npm run verify` runs:
+1. `npm run typecheck` — Strict TypeScript check (`tsc -noEmit`)
+2. `npm run test` — Full Vitest test suite (ink physics, S Pen/Wacom/palm rejection, precision eraser, shapes, ruler, lasso, crash recovery, schema migration, malformed-JSON salvage, audio sync, offline handwriting & math→LaTeX, search, PDF/SVG/archive import & export, and 12,000-stroke spatial culling benchmark)
+3. `npm run audit:privacy` — Static verification of zero telemetry, zero silent network calls, and safe DOM APIs
+4. `npm run audit:licenses` — Verifies every dependency is GPL-3.0-or-later compatible
+5. `npm run build` — Produces production minified `main.js`
+
+---
+
+## AI Disclosure
+
+This project started from genuine problems I personally encountered and wanted to solve and share with others. I am an astrophysics student with no prior Obsidian plugin development experience, so LibreNotes for Obsidian was developed with substantial AI assistance under my direction, testing, review, and iteration.
+
+For transparency, I host my AI-assisted software projects on CodeFloe, with a GitHub mirror where applicable, rather than on Codeberg. I reserve my Codeberg account for research and software that is non-AI-assisted or only lightly AI-assisted.
+
+LibreNotes for Obsidian remains free/libre software: its source code is public, its use of AI assistance is openly disclosed, and community review and contributions are welcome.
+
+---
+
+## License
+
+GNU General Public License v3.0 or later (`GPL-3.0-or-later`). See [LICENSE](LICENSE).

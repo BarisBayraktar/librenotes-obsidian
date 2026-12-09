@@ -1,0 +1,120 @@
+/*
+ * LibreNotes for Obsidian
+ * Copyright (C) 2026 Barış Bayraktar & LibreNotes Contributors
+ * SPDX-License-Identifier: GPL-3.0-or-later
+ */
+
+/**
+ * Sanitizes a user-provided notebook or folder title for cross-platform vault filenames
+ * (Linux, macOS, Windows, Android, iOS). Prevents path traversal.
+ */
+export function sanitizeFilename(name: string, fallback = "Untitled"): string {
+  const cleaned = name
+    .replace(/[<>:"/\\|?*\x00-\x1f]/g, " ")
+    .replace(/\.\.+/g, ".")
+    .replace(/^\.+|\.+$/g, "")
+    .replace(/\s+/g, " ")
+    .trim();
+  if (!cleaned || cleaned === "." || cleaned === "..") {
+    return fallback;
+  }
+  return cleaned.slice(0, 120);
+}
+
+/**
+ * Sanitizes a relative vault folder path ("University/Astrophysics") and strips any traversal attempts.
+ */
+export function sanitizeVaultPath(rawPath: string): string {
+  const segments = rawPath
+    .replace(/\\/g, "/")
+    .split("/")
+    .map((s) => s.trim())
+    .filter((s) => s.length > 0 && s !== "." && s !== "..")
+    .map((s) => sanitizeFilename(s, "Folder"));
+  return segments.join("/");
+}
+
+/**
+ * Joins vault path segments cleanly using forward slashes.
+ */
+export function joinVaultPath(...parts: string[]): string {
+  return parts
+    .map((p) => p.replace(/\\/g, "/").replace(/^\/+|\/+$/g, ""))
+    .filter((p) => p.length > 0)
+    .join("/");
+}
+
+/**
+ * Escapes XML/SVG text and attribute values to prevent XSS/injection in exported SVGs.
+ */
+export function escapeXml(text: string): string {
+  return text
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&#39;");
+}
+
+/**
+ * Escapes YAML double-quoted strings safely.
+ */
+export function escapeYamlString(value: string): string {
+  return JSON.stringify(value.replace(/\r?\n/g, " "));
+}
+
+/**
+ * Validates whether a URL points strictly to a local loopback address.
+ * Used as a privacy guardrail for opt-in local AI and local Whisper endpoints.
+ */
+export function isLocalhostUrl(rawUrl: string): boolean {
+  try {
+    const parsed = new URL(rawUrl);
+    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+      return false;
+    }
+    const host = parsed.hostname.toLowerCase();
+    return (
+      host === "localhost" ||
+      host === "127.0.0.1" ||
+      host === "::1" ||
+      host === "[::1]" ||
+      host.endsWith(".localhost")
+    );
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Validates CSS hex color strings (#RGB, #RRGGBB, #RRGGBBAA).
+ */
+export function sanitizeHexColor(color: string, fallback = "#1a1d24"): string {
+  if (typeof color !== "string") return fallback;
+  const trimmed = color.trim();
+  if (/^#([0-9a-fA-F]{3}|[0-9a-fA-F]{6}|[0-9a-fA-F]{8})$/.test(trimmed)) {
+    return trimmed;
+  }
+  if (trimmed === "transparent") return "transparent";
+  return fallback;
+}
+
+/**
+ * Validates external/Obsidian URIs extracted from PDF link annotations or user input.
+ * Blocks dangerous schemes like `javascript:`, `vbscript:`, `data:`, and `file:`.
+ */
+export function sanitizeLinkUri(rawUri: string): string | null {
+  if (typeof rawUri !== "string") return null;
+  const trimmed = rawUri.trim();
+  if (!trimmed) return null;
+  try {
+    const parsed = new URL(trimmed);
+    const proto = parsed.protocol.toLowerCase();
+    if (proto === "https:" || proto === "http:" || proto === "mailto:" || proto === "obsidian:") {
+      return parsed.toString();
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}

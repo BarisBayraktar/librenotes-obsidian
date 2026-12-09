@@ -1,0 +1,51 @@
+{
+  "name": "librenotes-obsidian",
+  "version": "1.0.0",
+  "description": "LibreNotes for Obsidian — A libre, local-first handwritten notebook for Obsidian",
+  "main": "main.js",
+  "author": "Barış Bayraktar",
+  "license": "GPL-3.0-or-later",
+  "repository": {
+    "type": "git",
+    "url": "https://codefloe.com/BarisBayraktar/librenotes-obsidian"
+  },
+  "homepage": "https://codefloe.com/BarisBayraktar/librenotes-obsidian",
+  "bugs": {
+    "url": "https://codefloe.com/BarisBayraktar/librenotes-obsidian/issues"
+  },
+  "keywords": [
+    "obsidian",
+    "obsidian-plugin",
+    "handwriting",
+    "stylus",
+    "noteshelf",
+    "notability",
+    "onenote",
+    "pdf-annotation",
+    "local-first",
+    "open-source"
+  ],
+  "scripts": {
+    "dev": "node esbuild.config.mjs",
+    "build": "tsc -noEmit -skipLibCheck && node esbuild.config.mjs production",
+    "typecheck": "tsc -noEmit -skipLibCheck",
+    "test": "vitest run",
+    "test:watch": "vitest",
+    "test:coverage": "vitest run --coverage",
+    "audit:privacy": "node scripts/privacy-audit.mjs",
+    "audit:licenses": "node scripts/license-audit.mjs",
+    "verify": "npm run typecheck && npm run test && npm run audit:privacy && npm run audit:licenses && npm run build"
+  },
+  "dependencies": {
+    "fflate": "^0.8.2",
+    "pdf-lib": "^1.17.1"
+  },
+  "devDependencies": {
+    "@types/node": "^22.0.0",
+    "builtin-modules": "^4.0.0",
+    "esbuild": "^0.24.0",
+    "obsidian": "^1.7.2",
+    "typescript": "^5.7.2",
+    "vitest": "^2.1.8"
+  }
+}

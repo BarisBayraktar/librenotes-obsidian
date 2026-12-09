@@ -1,0 +1,16 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="196" height="44" viewBox="0 0 196 44" role="img" aria-label="Add to Obsidian">
+  <defs>
+    <linearGradient id="obsBg" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#483699"/>
+      <stop offset="100%" stop-color="#7c3aed"/>
+    </linearGradient>
+  </defs>
+  <rect width="196" height="44" rx="10" fill="url(#obsBg)"/>
+  <rect x="1" y="1" width="194" height="42" rx="9" fill="none" stroke="#c4b5fd" stroke-opacity="0.4"/>
+  <!-- Minimalist Obsidian crystal emblem -->
+  <polygon points="24,8 34,15 31,34 21,36 14,25 18,13" fill="#c4b5fd"/>
+  <polygon points="24,8 34,15 24,23 18,13" fill="#ede9fe"/>
+  <polygon points="24,23 34,15 31,34" fill="#8b5cf6"/>
+  <text x="46" y="18" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif" font-size="9.5" font-weight="600" fill="#ddd6fe" letter-spacing="0.06em">INSTALL PLUGIN</text>
+  <text x="46" y="33" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif" font-size="14.5" font-weight="700" fill="#ffffff">Add to Obsidian</text>
+</svg>

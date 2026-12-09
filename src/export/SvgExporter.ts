@@ -1,0 +1,159 @@
+/*
+ * LibreNotes for Obsidian
+ * Copyright (C) 2026 Barış Bayraktar & LibreNotes Contributors
+ * SPDX-License-Identifier: GPL-3.0-or-later
+ */
+
+import type { PageData } from "../types/notebook";
+import type { Stroke } from "../types/ink";
+import { StrokeEngine } from "../ink/StrokeEngine";
+import { INK_EFFECTS, getInkEffectDef } from "../ink/BrushEngine";
+import { resolvePaperPalette } from "../templates/TemplateRenderer";
+import { escapeXml } from "../utils/sanitize";
+
+/**
+ * Crisp standalone SVG Vector Exporter for any LibreNotes page.
+ * Generates variable-width vector ribbons for calligraphy/fountain/brush ink,
+ * template lines, shapes, text boxes, sticky notes, and Obsidian wikilink chips.
+ */
+export class SvgExporter {
+  constructor(private readonly strokeEngine = new StrokeEngine()) {}
+
+  exportPageToSvg(page: PageData, options?: { includeTemplate?: boolean }): string {
+    const w = Math.round(page.width * 100) / 100;
+    const h = Math.round(page.height * 100) / 100;
+    const palette = resolvePaperPalette(page.template);
+
+    const effectDefs = INK_EFFECTS.map(
+      (ef) =>
+        `    <linearGradient id="ln-eff-${ef.id}" x1="0%" y1="0%" x2="100%" y2="100%">` +
+        ef.stops
+          .map(
+            (stop, idx) =>
+              `<stop offset="${Math.round((idx / Math.max(1, ef.stops.length - 1)) * 100)}%" stop-color="${stop}" />`,
+          )
+          .join("") +
+        `</linearGradient>`,
+    );
+
+    const parts: string[] = [
+      `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ${w} ${h}" width="${w}" height="${h}">`,
+      `  <defs>`,
+      ...effectDefs,
+      `  </defs>`,
+      `  <rect x="0" y="0" width="${w}" height="${h}" fill="${escapeXml(palette.background)}" />`,
+    ];
+
+    if (options?.includeTemplate !== false) {
+      parts.push(...this.renderTemplateSvg(page, palette.line, palette.accentLine));
+    }
+
+    // Under-ink highlighters
+    parts.push(`  <g id="layer-under-ink" style="mix-blend-mode:multiply">`);
+    for (const s of page.strokes) {
+      if (s.layer === "under-ink") parts.push(this.strokeToSvg(s));
+    }
+    parts.push(`  </g>`);
+
+    // Elements
+    parts.push(`  <g id="layer-elements">`);
+    for (const el of page.elements) {
+      if (el.type === "shape") {
+        const stroke = escapeXml(el.strokeColor);
+        const fill = el.fillColor && el.fillColor !== "transparent" ? escapeXml(el.fillColor) : "none";
+        if (el.shapeKind === "rectangle" || el.shapeKind === "rounded-rect") {
+          const rx = el.shapeKind === "rounded-rect" ? 10 : 0;
+          parts.push(
+            `    <rect x="${el.x}" y="${el.y}" width="${el.width}" height="${el.height}" rx="${rx}" fill="${fill}" stroke="${stroke}" stroke-width="${el.strokeWidth}" opacity="${el.opacity}" />`,
+          );
+        } else if (el.shapeKind === "circle" || el.shapeKind === "ellipse") {
+          parts.push(
+            `    <ellipse cx="${el.x + el.width * 0.5}" cy="${el.y + el.height * 0.5}" rx="${el.width * 0.5}" ry="${el.height * 0.5}" fill="${fill}" stroke="${stroke}" stroke-width="${el.strokeWidth}" opacity="${el.opacity}" />`,
+          );
+        } else if (el.vertices && el.vertices.length >= 2) {
+          const ptsStr = el.vertices.map((v) => `${(el.x + v.x).toFixed(2)},${(el.y + v.y).toFixed(2)}`).join(" ");
+          const tag = el.shapeKind === "triangle" || el.shapeKind === "polygon" ? "polygon" : "polyline";
+          parts.push(
+            `    <${tag} points="${ptsStr}" fill="${fill}" stroke="${stroke}" stroke-width="${el.strokeWidth}" stroke-linecap="round" stroke-linejoin="round" opacity="${el.opacity}" />`,
+          );
+        }
+      } else if (el.type === "text") {
+        const lines = (el.latex ? el.latex : el.content).split("\n");
+        for (let i = 0; i < lines.length; i++) {
+          const y = el.y + el.fontSize + i * el.fontSize * 1.35;
+          parts.push(
+            `    <text x="${el.x + 4}" y="${y}" font-size="${el.fontSize}" font-family="${escapeXml(el.fontFamily)}" fill="${escapeXml(el.color)}">${escapeXml(lines[i])}</text>`,
+          );
+        }
+      } else if (el.type === "sticky-note") {
+        parts.push(
+          `    <rect x="${el.x}" y="${el.y}" width="${el.width}" height="${el.height}" rx="4" fill="${escapeXml(el.color)}" />`,
+          `    <text x="${el.x + 8}" y="${el.y + 22}" font-size="11" font-family="sans-serif" fill="#1e293b">${escapeXml(el.content)}</text>`,
+        );
+      } else if (el.type === "wikilink") {
+        parts.push(
+          `    <rect x="${el.x}" y="${el.y}" width="${el.width}" height="${el.height}" rx="8" fill="${escapeXml(el.color)}" fill-opacity="0.12" stroke="${escapeXml(el.color)}" stroke-width="1.2" />`,
+          `    <text x="${el.x + 10}" y="${el.y + el.height * 0.65}" font-size="12" font-weight="600" font-family="sans-serif" fill="${escapeXml(el.color)}">${escapeXml(`[[${el.alias || el.target}]]`)}</text>`,
+        );
+      }
+    }
+    parts.push(`  </g>`);
+
+    // Ink strokes
+    parts.push(`  <g id="layer-ink">`);
+    for (const s of page.strokes) {
+      if (s.layer !== "under-ink") parts.push(this.strokeToSvg(s));
+    }
+    parts.push(`  </g>`);
+
+    parts.push(`</svg>`);
+    return parts.join("\n");
+  }
+
+  private strokeToSvg(stroke: Stroke): string {
+    if (stroke.style.brush.startsWith("highlighter")) {
+      const d = stroke.points
+        .map((p, i) => `${i === 0 ? "M" : "L"}${p.x.toFixed(2)} ${p.y.toFixed(2)}`)
+        .join(" ");
+      return `    <path d="${d}" fill="none" stroke="${escapeXml(stroke.style.color)}" stroke-width="${stroke.style.width}" stroke-opacity="${stroke.style.opacity}" stroke-linecap="round" stroke-linejoin="round" />`;
+    }
+
+    const { polygon } = this.strokeEngine.buildStrokeOutline(stroke);
+    if (polygon.length < 3) return "";
+    const d =
+      polygon
+        .map((pt, i) => `${i === 0 ? "M" : "L"}${pt.x.toFixed(2)} ${pt.y.toFixed(2)}`)
+        .join(" ") + " Z";
+    const eff = getInkEffectDef(stroke.style.effect);
+    const fillAttr = eff ? `url(#ln-eff-${eff.id})` : escapeXml(stroke.style.color);
+    return `    <path d="${d}" fill="${fillAttr}" fill-opacity="${stroke.style.opacity}" />`;
+  }
+
+  private renderTemplateSvg(page: PageData, lineColor: string, accentColor: string): string[] {
+    const out: string[] = [];
+    const kind = page.template.kind;
+    if (kind === "ruled-narrow" || kind === "ruled-college" || kind === "ruled-wide") {
+      const step = page.template.lineSpacingPt ?? (kind === "ruled-narrow" ? 18 : kind === "ruled-wide" ? 32 : 24);
+      out.push(`  <g id="layer-template" stroke="${escapeXml(lineColor)}" stroke-width="0.7">`);
+      for (let y = 72; y < page.height - 24; y += step) {
+        out.push(`    <line x1="0" y1="${y}" x2="${page.width}" y2="${y}" />`);
+      }
+      const marginX = page.template.marginLeftPt ?? 64;
+      if (marginX > 0) {
+        out.push(`    <line x1="${marginX}" y1="0" x2="${marginX}" y2="${page.height}" stroke="${escapeXml(accentColor)}" stroke-opacity="0.6" />`);
+      }
+      out.push(`  </g>`);
+    } else if (kind === "grid-5mm" || kind === "grid-10mm" || kind === "grid-engineering") {
+      const step = kind === "grid-10mm" ? 28.35 : 14.17;
+      out.push(`  <g id="layer-template" stroke="${escapeXml(lineColor)}" stroke-width="0.55">`);
+      for (let x = step; x < page.width; x += step) {
+        out.push(`    <line x1="${x.toFixed(1)}" y1="0" x2="${x.toFixed(1)}" y2="${page.height}" />`);
+      }
+      for (let y = step; y < page.height; y += step) {
+        out.push(`    <line x1="0" y1="${y.toFixed(1)}" x2="${page.width}" y2="${y.toFixed(1)}" />`);
+      }
+      out.push(`  </g>`);
+    }
+    return out;
+  }
+}
