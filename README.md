@@ -4,26 +4,43 @@
 
 # LibreNotes for Obsidian
 
-[![Add to Obsidian](assets/badge_obsidian.svg)](obsidian://show-plugin?id=librenotes)
 [![License: GPL-3.0-or-later](https://img.shields.io/badge/License-GPL--3.0--or--later-blue.svg)](LICENSE)
 
 **A libre, local-first handwritten notebook for Obsidian.**
 
 Noteshelf + Notability + OneNote — rebuilt as a free/libre, cross-platform Obsidian plugin that stores everything as open, documented files directly inside your vault. No mandatory account. No proprietary cloud. No telemetry. No silent network requests.
 
-- **Repository:** [https://codefloe.com/BarisBayraktar/librenotes-obsidian](https://codefloe.com/BarisBayraktar/librenotes-obsidian)
+- **Canonical Repository:** [https://codefloe.com/BarisBayraktar/librenotes-obsidian](https://codefloe.com/BarisBayraktar/librenotes-obsidian)
+- **GitHub Mirror & Releases:** [https://github.com/BarisBayraktar/librenotes-obsidian](https://github.com/BarisBayraktar/librenotes-obsidian)
 - **Plugin ID:** `librenotes`
 - **Platforms:** Desktop & Mobile/Tablet
 
 ---
 
-## Quick Install
+## Installation
 
-- **Add to Obsidian (Community Plugins):** Click the **Add to Obsidian** badge above (or open `obsidian://show-plugin?id=librenotes`).
-- **Manual / CodeFloe Release Install:**
-  1. Download `main.js`, `manifest.json`, and `styles.css` from [CodeFloe Releases](https://codefloe.com/BarisBayraktar/librenotes-obsidian/releases) (or build from source with `npm run build`).
-  2. Copy those three files into `<YourVault>/.obsidian/plugins/librenotes/`.
-  3. Reload Obsidian and enable **LibreNotes** under **Settings → Community plugins**.
+LibreNotes is currently awaiting inclusion in the official Obsidian Community Plugins directory.
+
+### Manual installation
+
+1. Download `main.js`, `manifest.json`, and `styles.css` from the latest release on [GitHub Releases](https://github.com/BarisBayraktar/librenotes-obsidian/releases) or [CodeFloe Releases](https://codefloe.com/BarisBayraktar/librenotes-obsidian/releases) (or build from source with `npm run build`).
+2. Create `<YourVault>/.obsidian/plugins/librenotes/` inside your vault.
+3. Copy those three files into that directory.
+4. Reload Obsidian.
+5. Enable **LibreNotes** under **Settings → Community plugins**.
+
+---
+
+## Network usage
+
+LibreNotes makes no network requests by default and contains no telemetry.
+
+Two optional features can communicate with services running on your own device:
+
+- **Local AI:** connects to a user-configured Ollama or LM Studio endpoint (`localhost` only by default).
+- **Offline speech-to-text:** connects to a local `whisper.cpp` or `faster-whisper` server.
+
+Both features are disabled by default and require explicit user action. See [PRIVACY.md](PRIVACY.md) for details.
 
 ---
 

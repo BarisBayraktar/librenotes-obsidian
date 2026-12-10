@@ -63,20 +63,20 @@ export default class LibreNotesPlugin extends Plugin {
 
     // Command Palette commands
     this.addCommand({
-      id: "open-librenotes-library",
-      name: "Open Notebook Library",
+      id: "open-library",
+      name: "Open notebook library",
       callback: () => void this.openLibraryView(),
     });
 
     this.addCommand({
-      id: "open-librenotes-sidebar",
-      name: "Open LibreNotes Sidebar Shortcut",
+      id: "open-sidebar",
+      name: "Open sidebar shortcut",
       callback: () => void this.activateSidebarView(true),
     });
 
     this.addCommand({
-      id: "create-librenotes-notebook",
-      name: "Create New Handwritten Notebook",
+      id: "create-notebook",
+      name: "Create new handwritten notebook",
       callback: () => {
         new CreateNotebookModal(this.app, this, (loaded) => {
           void this.openNotebook(loaded.handle.dirPath);
@@ -85,8 +85,8 @@ export default class LibreNotesPlugin extends Plugin {
     });
 
     this.addCommand({
-      id: "import-librenotes-file",
-      name: "Import PDF / Noteshelf / Goodnotes / Notability / Archive",
+      id: "import-file",
+      name: "Import PDF, Noteshelf, Goodnotes, Notability, or archive",
       callback: () => {
         new ImportFileModal(this.app, this, (loaded) => {
           void this.openNotebook(loaded.handle.dirPath);
@@ -113,8 +113,8 @@ export default class LibreNotesPlugin extends Plugin {
 
     // Add command to open currently active `.note.md` file in LibreNotes Canvas
     this.addCommand({
-      id: "open-active-note-in-librenotes",
-      name: "Open Current Notebook (.note.md) in LibreNotes Canvas",
+      id: "open-active-notebook",
+      name: "Open current notebook (.note.md) in canvas",
       checkCallback: (checking) => {
         const file = this.app.workspace.getActiveFile();
         if (!file || !file.path.endsWith(".note.md")) return false;

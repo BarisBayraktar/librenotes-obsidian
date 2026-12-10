@@ -3,7 +3,7 @@
   "name": "LibreNotes",
   "version": "0.1.0",
   "minAppVersion": "1.5.0",
-  "description": "A libre, local-first handwritten notebook for Obsidian — pressure-sensitive ink, templates, PDF annotation, synchronized audio, offline handwriting & math recognition, and deep vault integration.",
+  "description": "Create handwritten notebooks with stylus input, PDF annotation, synchronized audio, offline handwriting recognition, and Obsidian integration.",
   "author": "Barış Bayraktar",
   "authorUrl": "https://codefloe.com/BarisBayraktar/librenotes-obsidian",
   "isDesktopOnly": false
