@@ -27,7 +27,7 @@ type SinkCapableMediaElement = HTMLMediaElement & {
  */
 export function supportsAudioOutputSelection(): boolean {
   if (typeof document === "undefined") return false;
-  const probe = document.createElement("audio") as SinkCapableMediaElement;
+  const probe = createEl("audio") as SinkCapableMediaElement;
   return typeof probe.setSinkId === "function";
 }
 
@@ -159,7 +159,7 @@ export async function playHeadphoneTestTone(outputDeviceId: string): Promise<voi
   playNote(523.25, 0, 0.22); // C5
   playNote(659.25, 0.16, 0.3); // E5
 
-  const audioEl = document.createElement("audio");
+  const audioEl = createEl("audio");
   audioEl.srcObject = dest.stream;
   audioEl.volume = 0.85;
   await applyAudioOutputSink(audioEl, outputDeviceId);

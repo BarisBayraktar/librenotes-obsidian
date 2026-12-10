@@ -4199,10 +4199,6 @@ export class CanvasView extends ItemView {
       });
     }
 
-    // Copy converted Markdown/LaTeX to clipboard for effortless Obsidian pasting too!
-    if (typeof navigator !== "undefined" && navigator.clipboard?.writeText) {
-      void navigator.clipboard.writeText(res.output);
-    }
     new Notice(`Converted to ${target}: ${res.output}`);
   }
 

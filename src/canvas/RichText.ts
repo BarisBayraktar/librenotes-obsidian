@@ -404,7 +404,7 @@ let measureCtx: CanvasRenderingContext2D | null = null;
 /** Height (world units) required to show all of the element's text. */
 export function measureRichTextHeight(el: TextElement): number {
   if (!measureCtx && typeof document !== "undefined") {
-    measureCtx = document.createElement("canvas").getContext("2d");
+    measureCtx = createEl("canvas").getContext("2d");
   }
   if (!measureCtx) return el.height;
   return layoutRichText(measureCtx, el).contentHeight;

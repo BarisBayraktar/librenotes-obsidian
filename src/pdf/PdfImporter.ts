@@ -333,7 +333,7 @@ export class PdfImporter {
   canvasToCoverThumbnail(source: HTMLCanvasElement, targetWidth = 440): string | null {
     if (typeof document === "undefined" || source.width <= 0 || source.height <= 0) return null;
     const scale = Math.min(1, targetWidth / source.width);
-    const out = document.createElement("canvas");
+    const out = createEl("canvas");
     out.width = Math.max(1, Math.round(source.width * scale));
     out.height = Math.max(1, Math.round(source.height * scale));
     const ctx = out.getContext("2d");

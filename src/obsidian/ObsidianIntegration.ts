@@ -49,16 +49,6 @@ export class ObsidianIntegration {
   }
 
   /**
-   * Lists existing Markdown note titles in the vault for fast wikilink autocomplete.
-   */
-  listVaultNoteNames(): string[] {
-    return this.app.vault
-      .getMarkdownFiles()
-      .map((f) => f.basename)
-      .sort((a, b) => a.localeCompare(b));
-  }
-
-  /**
    * Markdown code block processor for ```librenotes ... ``` embeds inside regular Obsidian notes!
    */
   async renderEmbedBlock(

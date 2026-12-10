@@ -510,31 +510,11 @@ export interface ImportModalOptions {
 const ALL_IMPORT_ACCEPT =
   ".pdf,.zip,.librenote,.noteshelf,.goodnotes,.note,.json,.finenote,.ink,.png,.jpg,.jpeg,.webp,.svg,.md";
 
-const IMPORTABLE_EXTENSIONS = new Set([
-  "pdf",
-  "zip",
-  "librenote",
-  "noteshelf",
-  "goodnotes",
-  "note",
-  "json",
-  "finenote",
-  "ink",
-  "png",
-  "jpg",
-  "jpeg",
-  "webp",
-  "svg",
-  "md",
-]);
-
 export class ImportFileModal extends Modal {
   private readonly importer = new ArchiveImporter();
   private destinationFolder: string;
   private folders: string[] = [];
-  private showVaultPicker = false;
   private showExportHelp = false;
-  private vaultSearch = "";
   private isImporting = false;
 
   constructor(
@@ -569,7 +549,7 @@ export class ImportFileModal extends Modal {
 
     const grid = contentEl.createDiv({ cls: "ln-import-grid" });
 
-    // ─── Left Column: Dropzone + "From this vault >" ─────────────────────────
+    // ─── Left Column: Dropzone ───────────────────────────────────────────────
     const leftCol = grid.createDiv({ cls: "ln-import-left" });
 
     const fileInput = leftCol.createEl("input", {
@@ -635,146 +615,35 @@ export class ImportFileModal extends Modal {
       }
     });
 
-    if (!this.showVaultPicker) {
-      const dropzone = leftCol.createDiv({ cls: "ln-import-dropzone" });
-      const iconBox = dropzone.createDiv({ cls: "ln-import-drop-icon" });
-      appendIcon(iconBox, "upload", 34);
-      dropzone.createDiv({ cls: "ln-import-drop-title", text: "Drop files or a .zip" });
-      dropzone.createDiv({ cls: "ln-import-drop-sub", text: dropSubtitle });
+    const dropzone = leftCol.createDiv({ cls: "ln-import-dropzone" });
+    const iconBox = dropzone.createDiv({ cls: "ln-import-drop-icon" });
+    appendIcon(iconBox, "upload", 34);
+    dropzone.createDiv({ cls: "ln-import-drop-title", text: "Drop files or a .zip" });
+    dropzone.createDiv({ cls: "ln-import-drop-sub", text: dropSubtitle });
 
-      const chooseBtn = dropzone.createEl("button", {
-        cls: "ln-import-choose-btn",
-        text: "Choose files",
-        attr: { type: "button" },
-      });
-      chooseBtn.addEventListener("click", (e) => {
-        e.stopPropagation();
-        fileInput.click();
-      });
+    const chooseBtn = dropzone.createEl("button", {
+      cls: "ln-import-choose-btn",
+      text: "Choose files",
+      attr: { type: "button" },
+    });
+    chooseBtn.addEventListener("click", (e) => {
+      e.stopPropagation();
+      fileInput.click();
+    });
 
-      dropzone.addEventListener("click", () => fileInput.click());
-      dropzone.addEventListener("dragover", (e) => {
-        e.preventDefault();
-        dropzone.addClass("is-dragover");
-      });
-      dropzone.addEventListener("dragleave", () => dropzone.removeClass("is-dragover"));
-      dropzone.addEventListener("drop", (e) => {
-        e.preventDefault();
-        dropzone.removeClass("is-dragover");
-        if (e.dataTransfer?.files && e.dataTransfer.files.length > 0) {
-          void runImportFiles(e.dataTransfer.files);
-        }
-      });
-
-      const vaultBtn = leftCol.createEl("button", {
-        cls: "ln-import-vault-btn",
-        attr: { type: "button" },
-      });
-      const vaultLeft = vaultBtn.createSpan({ cls: "ln-inline-flex" });
-      appendIcon(vaultLeft, "folder", 16);
-      vaultLeft.createSpan({ text: "From this vault" });
-      appendIcon(vaultBtn, "chevron-right", 16);
-      vaultBtn.addEventListener("click", () => {
-        this.showVaultPicker = true;
-        this.render();
-      });
-    } else {
-      const pickerBox = leftCol.createDiv({ cls: "ln-vault-picker" });
-      const pickerHead = pickerBox.createDiv({ cls: "ln-vault-picker-head" });
-      const backBtn = pickerHead.createEl("button", {
-        cls: "ln-ghost-icon-btn ln-ghost-icon-sm",
-        attr: { type: "button", title: "Back to file dropzone" },
-      });
-      appendIcon(backBtn, "back", 14);
-      backBtn.addEventListener("click", () => {
-        this.showVaultPicker = false;
-        this.render();
-      });
-      const filterInput = pickerHead.createEl("input", {
-        cls: "ln-vault-picker-search",
-        attr: {
-          type: "search",
-          placeholder: "Filter PDFs, images, archives in vault…",
-          value: this.vaultSearch,
-        },
-      });
-
-      const listEl = pickerBox.createDiv({ cls: "ln-vault-picker-list" });
-      const allowedExts = this.options.accept
-        ? new Set(
-            this.options.accept
-              .split(",")
-              .map((s) => s.trim().replace(/^\./, "").toLowerCase())
-              .filter(Boolean),
-          )
-        : IMPORTABLE_EXTENSIONS;
-
-      const allVaultFiles = this.app.vault
-        .getFiles()
-        .filter((f) => allowedExts.has(f.extension.toLowerCase()))
-        .sort((a, b) => a.path.localeCompare(b.path));
-
-      const renderVaultList = () => {
-        listEl.empty();
-        const q = this.vaultSearch.trim().toLowerCase();
-        const matching = q
-          ? allVaultFiles.filter((f) => f.path.toLowerCase().includes(q))
-          : allVaultFiles;
-
-        if (matching.length === 0) {
-          listEl.createDiv({
-            cls: "ln-lib-empty-hint",
-            text: "No matching files found in this vault.",
-          });
-          return;
-        }
-        for (const tf of matching.slice(0, 60)) {
-          const item = listEl.createEl("button", {
-            cls: "ln-vault-picker-item",
-            attr: { type: "button", title: tf.path },
-          });
-          appendIcon(item, "file", 14);
-          const nameWrap = item.createDiv({ cls: "ln-vault-picker-text" });
-          nameWrap.createDiv({ cls: "ln-vault-picker-name", text: tf.name });
-          nameWrap.createDiv({ cls: "ln-vault-picker-path", text: tf.path });
-          item.addEventListener("click", () => void (async () => {
-            if (this.isImporting) return;
-            this.isImporting = true;
-            statusEl.setText(`Importing "${tf.name}" from vault…`);
-            try {
-              const raw = await this.app.vault.readBinary(tf);
-              const report = await this.importer.importFile(
-                this.plugin.store,
-                this.plugin.fsAdapter,
-                tf.name,
-                new Uint8Array(raw),
-                this.destinationFolder,
-              );
-              this.plugin.searchEngine.indexNotebook(
-                report.notebook.handle.dirPath,
-                report.notebook.handle.metadata,
-                report.notebook.pages,
-                report.notebook.index,
-              );
-              new Notice(`Imported ${report.importedPages} page(s) from "${tf.name}".`);
-              this.close();
-              this.onImported(report.notebook);
-            } catch (err) {
-              statusEl.setText(`Import failed: ${err instanceof Error ? err.message : String(err)}`);
-            } finally {
-              this.isImporting = false;
-            }
-          })());
-        }
-      };
-
-      filterInput.addEventListener("input", () => {
-        this.vaultSearch = filterInput.value;
-        renderVaultList();
-      });
-      renderVaultList();
-      filterInput.focus();
-    }
+    dropzone.addEventListener("click", () => fileInput.click());
+    dropzone.addEventListener("dragover", (e) => {
+      e.preventDefault();
+      dropzone.addClass("is-dragover");
+    });
+    dropzone.addEventListener("dragleave", () => dropzone.removeClass("is-dragover"));
+    dropzone.addEventListener("drop", (e) => {
+      e.preventDefault();
+      dropzone.removeClass("is-dragover");
+      if (e.dataTransfer?.files && e.dataTransfer.files.length > 0) {
+        void runImportFiles(e.dataTransfer.files);
+      }
+    });
 
     // ─── Right Column: "What comes over" ─────────────────────────────────────
     const rightCol = grid.createDiv({ cls: "ln-import-info" });
@@ -961,11 +830,9 @@ export class InsertWikilinkModal extends Modal {
     contentEl.addClass("ln-modal");
     contentEl.createEl("h2", { text: "Insert Obsidian [[Wikilink]] on Page" });
 
-    const noteNames = this.plugin.obsidianIntegration.listVaultNoteNames();
-
     new Setting(contentEl)
       .setName("Target Obsidian note")
-      .setDesc("Type any note name (existing or new) or pick one below.")
+      .setDesc("Type any note name (existing or new).")
       .addText((t) => {
         t.setPlaceholder("Black Holes").onChange((v) => (this.target = v));
         t.inputEl.focus();
@@ -974,17 +841,6 @@ export class InsertWikilinkModal extends Modal {
     new Setting(contentEl)
       .setName("Display alias (optional)")
       .addText((t) => t.setPlaceholder("Schwarzschild Radius").onChange((v) => (this.alias = v)));
-
-    if (noteNames.length > 0) {
-      const quickList = contentEl.createDiv({ cls: "ln-quick-notes" });
-      for (const name of noteNames.slice(0, 12)) {
-        const chip = quickList.createEl("button", { cls: "ln-chip-btn", text: name });
-        chip.addEventListener("click", () => {
-          this.onInsert(name, this.alias.trim() || undefined);
-          this.close();
-        });
-      }
-    }
 
     const footer = contentEl.createDiv({ cls: "ln-modal-footer" });
     const okBtn = footer.createEl("button", { cls: "mod-cta", text: "Place Wikilink" });

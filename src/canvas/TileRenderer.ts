@@ -58,7 +58,7 @@ export class TileRenderer {
 
     if (typeof document !== "undefined" && needsStaticRedraw) {
       if (!this.offscreen) {
-        this.offscreen = document.createElement("canvas");
+        this.offscreen = createEl("canvas");
       }
       if (this.offscreen.width !== pixelW || this.offscreen.height !== pixelH) {
         this.offscreen.width = pixelW;

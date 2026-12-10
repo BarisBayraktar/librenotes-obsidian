@@ -104,7 +104,7 @@ export class CanvasVideoRecorder {
     this.recWidth = Math.max(320, Math.floor((srcW * scale) / 2) * 2);
     this.recHeight = Math.max(240, Math.floor((srcH * scale) / 2) * 2);
 
-    this.compCanvas = document.createElement("canvas");
+    this.compCanvas = createEl("canvas");
     this.compCanvas.width = this.recWidth;
     this.compCanvas.height = this.recHeight;
     this.compCtx = this.compCanvas.getContext("2d");
@@ -179,7 +179,7 @@ export class CanvasVideoRecorder {
         }
         // Optional live headphone monitoring during recording
         if (options?.monitorToHeadphones && this.hasAudio) {
-          this.monitorAudioEl = document.createElement("audio");
+          this.monitorAudioEl = createEl("audio");
           this.monitorAudioEl.srcObject = this.micStream;
           this.monitorAudioEl.volume = 0.85;
           await applyAudioOutputSink(this.monitorAudioEl, options.monitorOutputDeviceId ?? "default");

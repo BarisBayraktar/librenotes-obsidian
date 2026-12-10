@@ -459,7 +459,7 @@ export class PdfExporter {
       const img = new Image();
       img.onload = () => {
         try {
-          const canvas = document.createElement("canvas");
+          const canvas = createEl("canvas");
           canvas.width = widthPx;
           canvas.height = heightPx;
           const ctx = canvas.getContext("2d");
