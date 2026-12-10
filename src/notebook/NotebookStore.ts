@@ -1072,7 +1072,7 @@ export class NotebookStore {
     if (!(await this.fs.exists(path))) return [];
     try {
       const raw = await this.fs.readText(path);
-      const parsed = JSON.parse(raw);
+      const parsed: unknown = JSON.parse(raw);
       return Array.isArray(parsed) ? (parsed as TrashEntry[]) : [];
     } catch {
       return [];

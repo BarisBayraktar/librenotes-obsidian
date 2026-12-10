@@ -81,7 +81,7 @@ export class RecordingStudioModal extends Modal {
       this.previewPumpHandle = null;
     }
     if (this.meterRafId !== null) {
-      cancelAnimationFrame(this.meterRafId);
+      window.cancelAnimationFrame(this.meterRafId);
       this.meterRafId = null;
     }
     this.micMonitor.stop();
@@ -405,7 +405,7 @@ export class RecordingStudioModal extends Modal {
 
   private startMeterLoop(): void {
     if (this.meterRafId !== null) {
-      cancelAnimationFrame(this.meterRafId);
+      window.cancelAnimationFrame(this.meterRafId);
       this.meterRafId = null;
     }
 
@@ -419,10 +419,10 @@ export class RecordingStudioModal extends Modal {
         el.toggleClass("is-hot", val > 0.78);
         el.toggleClass("is-mid", val > 0.42 && val <= 0.78);
       }
-      this.meterRafId = requestAnimationFrame(tick);
+      this.meterRafId = window.requestAnimationFrame(tick);
     };
 
-    this.meterRafId = requestAnimationFrame(tick);
+    this.meterRafId = window.requestAnimationFrame(tick);
   }
 }
 
@@ -534,7 +534,7 @@ export class RecordingPreviewModal extends Modal {
       });
       appendIcon(discardBtn, "trash", 14);
       discardBtn.createSpan({ text: "Discard & Delete" });
-      discardBtn.addEventListener("click", async () => {
+      discardBtn.addEventListener("click", () => void (async () => {
         if (this.mediaEl) this.mediaEl.pause();
         try {
           await this.payload.onDiscard?.();
@@ -543,7 +543,7 @@ export class RecordingPreviewModal extends Modal {
           new Notice(`Could not delete recording: ${err instanceof Error ? err.message : String(err)}`);
         }
         this.close();
-      });
+      })());
     }
 
     const keepBtn = footer.createEl("button", {

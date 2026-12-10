@@ -6,7 +6,6 @@
 
 import {
   LineCapStyle,
-  PDFArray,
   PDFDict,
   PDFDocument,
   PDFName,
@@ -376,7 +375,7 @@ export class PdfExporter {
       }
 
       if (annotRefs.length > 0) {
-        const annotsArr = outDoc.context.obj(annotRefs) as PDFArray;
+        const annotsArr = outDoc.context.obj(annotRefs);
         pdfPage.node.set(PDFName.of("Annots"), annotsArr);
       }
     }

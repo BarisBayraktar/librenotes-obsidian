@@ -97,6 +97,20 @@ const SPEN_DEBUG_LOG_MAX = 400;
 /** Android's S Pen secondary-click `contextmenu` counts as ours if the pen was active this recently. */
 const PEN_CONTEXTMENU_WINDOW_MS = 1500;
 
+/**
+ * Samsung S Pen / Air Action buttons arrive on some Android builds as keys with no
+ * `key`/`code` mapping ("Unidentified"); the platform key number (211 / 212) is the only
+ * signal. There is no non-legacy DOM property that exposes it, so read it defensively.
+ */
+function legacyKeyCode(ev: KeyboardEvent): number {
+  const value: unknown = Reflect.get(ev, "keyCode");
+  return typeof value === "number" ? value : 0;
+}
+
+function isSpenButtonKeyCode(code: number): boolean {
+  return code === 211 || code === 212;
+}
+
 export class CanvasView extends ItemView {
   private notebook: LoadedNotebook | null = null;
   private currentPageIndex = 0;
@@ -265,7 +279,7 @@ export class CanvasView extends ItemView {
     const defaultHl =
       plugin.settings.penPresets.find((p) => p.style.brush.startsWith("highlighter")) ?? {
         style: {
-          brush: "highlighter-chisel" as BrushType,
+          brush: "highlighter-chisel",
           width: 16,
           color: "#fde047",
           opacity: 0.38,
@@ -437,8 +451,8 @@ export class CanvasView extends ItemView {
     this.pdfThumbCache.clear();
     this.thumbObserver?.disconnect();
     this.thumbObserver = null;
-    if (this.rafId !== null) cancelAnimationFrame(this.rafId);
-    if (this.playbackRafId !== null) cancelAnimationFrame(this.playbackRafId);
+    if (this.rafId !== null) window.cancelAnimationFrame(this.rafId);
+    if (this.playbackRafId !== null) window.cancelAnimationFrame(this.playbackRafId);
     if (this.instructorTimerHandle !== null) {
       window.clearInterval(this.instructorTimerHandle);
       this.instructorTimerHandle = null;
@@ -868,13 +882,13 @@ export class CanvasView extends ItemView {
           row.addClass("is-drag-target");
         });
         row.addEventListener("dragleave", () => row.removeClass("is-drag-target"));
-        row.addEventListener("drop", async (ev) => {
+        row.addEventListener("drop", (ev) => void (async () => {
           ev.preventDefault();
           row.removeClass("is-drag-target");
           const srcId = this.draggedPresetId || ev.dataTransfer?.getData("text/plain");
           if (!srcId || srcId === preset.id) return;
           await this.reorderPreset(srcId, preset.id);
-        });
+        })());
 
         // Right-click opens Dock Edit Mode quickly
         btn.addEventListener("contextmenu", (ev) => {
@@ -962,7 +976,7 @@ export class CanvasView extends ItemView {
         },
       });
       appendIcon(addFavBtn, "plus", 14);
-      addFavBtn.addEventListener("click", async () => {
+      addFavBtn.addEventListener("click", () => void (async () => {
         const isHl = this.activeStyle.brush.startsWith("highlighter");
         const newPreset: PenPreset = {
           id: generateId("preset"),
@@ -977,7 +991,7 @@ export class CanvasView extends ItemView {
         this.buildWorkspaceDom();
         this.resizeCanvas();
         this.scheduleRender();
-      });
+      })());
 
       const editDockBtn = favDock.createEl("button", {
         cls: `ln-dock-mini-btn ${this.editingFavDock ? "is-active" : ""}`,
@@ -996,7 +1010,7 @@ export class CanvasView extends ItemView {
     }
 
     this.canvasEl = this.stageEl.createEl("canvas", { cls: "ln-canvas" });
-    this.canvasEl.style.touchAction = "none";
+    this.canvasEl.addClass("ln-touch-none");
     this.bindCanvasEvents(this.canvasEl);
 
     // Interactive on-canvas overlay layer for live Text / Sticky Note / LaTeX editors
@@ -1106,12 +1120,12 @@ export class CanvasView extends ItemView {
     });
     appendIcon(addPageBtn, "plus", 13);
     addPageBtn.createSpan({ text: "Page" });
-    addPageBtn.addEventListener("click", async () => {
+    addPageBtn.addEventListener("click", () => void (async () => {
       await this.plugin.store.addPage(this.notebook!.handle, this.notebook!.pages, {
         insertIndex: this.currentPageIndex + 1,
       });
       await this.goToPage(this.currentPageIndex + 1);
-    });
+    })());
 
     const zoomOutBtn = bottomBar.createEl("button", {
       cls: "ln-ghost-icon-btn ln-ghost-icon-sm",
@@ -1390,7 +1404,7 @@ export class CanvasView extends ItemView {
     }
 
     this.canvasEl = this.stageEl.createEl("canvas", { cls: "ln-canvas" });
-    this.canvasEl.style.touchAction = "none";
+    this.canvasEl.addClass("ln-touch-none");
     this.bindCanvasEvents(this.canvasEl);
 
     this.overlayLayerEl = this.stageEl.createDiv({ cls: "ln-canvas-overlay-layer" });
@@ -1419,13 +1433,13 @@ export class CanvasView extends ItemView {
       const opt = tplSelect.createEl("option", { value: t.kind, text: t.name });
       if (page.template.kind === t.kind) opt.selected = true;
     }
-    tplSelect.addEventListener("change", async () => {
+    tplSelect.addEventListener("change", () => void (async () => {
       page.template.kind = tplSelect.value as TemplateKind;
       await this.preloadCurrentPageAssets();
       this.tileRenderer.markDirty();
       this.queueAutosave();
       this.scheduleRender();
-    });
+    })());
 
     const tintSelect = bar.createEl("select", {
       cls: "ln-compact-select",
@@ -1458,14 +1472,14 @@ export class CanvasView extends ItemView {
     palmBtn.createSpan({
       text: this.plugin.settings.stylus.palmRejection ? "Palm Reject ON" : "Touch Draw",
     });
-    palmBtn.addEventListener("click", async () => {
+    palmBtn.addEventListener("click", () => void (async () => {
       this.plugin.settings.stylus.palmRejection = !this.plugin.settings.stylus.palmRejection;
       this.stylusManager.updateSettings(this.plugin.settings.stylus);
       await this.plugin.saveSettings();
       this.buildWorkspaceDom();
       this.resizeCanvas();
       this.scheduleRender();
-    });
+    })());
 
     // Live S Pen / Stylus Event Inspector toggle (synced with Settings -> Troubleshooting -> Stylus input debugger)
     const debugOn = this.showSpenDebugHud || Boolean(this.plugin.settings.stylus.showStylusDebugger);
@@ -1478,7 +1492,7 @@ export class CanvasView extends ItemView {
     });
     appendIcon(spenDbgBtn, "bug", 14);
     spenDbgBtn.createSpan({ text: "S Pen Debug" });
-    spenDbgBtn.addEventListener("click", async () => {
+    spenDbgBtn.addEventListener("click", () => void (async () => {
       const next = !debugOn;
       this.showSpenDebugHud = next;
       this.plugin.settings.stylus.showStylusDebugger = next;
@@ -1486,7 +1500,7 @@ export class CanvasView extends ItemView {
       this.buildWorkspaceDom();
       this.resizeCanvas();
       this.scheduleRender();
-    });
+    })());
 
     // Audio Recording
     const isRec = this.audioEngine.isRecording();
@@ -1865,13 +1879,11 @@ export class CanvasView extends ItemView {
             cls: "ln-insert-tpl-cover-img",
             attr: { src: cover.customImageDataUrl, alt: "Cover" },
           });
-          img.style.width = "100%";
-          img.style.height = "100%";
-          img.style.objectFit = "cover";
+          img.addClass("ln-cover-fill-img");
         } else {
           const doc = new DOMParser().parseFromString(generateCoverSvg(cover), "image/svg+xml");
           if (doc.documentElement && doc.documentElement.nodeName.toLowerCase() === "svg") {
-            thumbWrap.appendChild(document.importNode(doc.documentElement, true));
+            thumbWrap.appendChild(activeDocument.importNode(doc.documentElement, true));
           }
         }
       } else {
@@ -1898,7 +1910,7 @@ export class CanvasView extends ItemView {
       const info = btn.createDiv({ cls: "ln-insert-tpl-meta" });
       info.createDiv({ cls: "ln-insert-tpl-name", text: tpl.name });
       info.createDiv({ cls: "ln-insert-tpl-cat", text: tpl.category });
-      btn.addEventListener("click", async () => {
+      btn.addEventListener("click", () => void (async () => {
         const targetIdx = resolveInsertIndex();
         this.showInsertMenu = false;
         await this.plugin.store.addPage(nb.handle, nb.pages, {
@@ -1914,7 +1926,7 @@ export class CanvasView extends ItemView {
         });
         new Notice(`Added "${tpl.name}" page.`);
         await this.goToPage(targetIdx);
-      });
+      })());
     }
   }
 
@@ -1973,7 +1985,7 @@ export class CanvasView extends ItemView {
       const svgStr = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 260 44" class="ln-pen-preview-svg">${gradMarkup}<path d="M 18 28 Q 75 6 130 22 T 242 18" fill="none" stroke="${strokePaint}" stroke-width="${sw.toFixed(1)}" stroke-linecap="round" opacity="${op.toFixed(2)}"/></svg>`;
       const doc = new DOMParser().parseFromString(svgStr, "image/svg+xml");
       if (doc.documentElement && doc.documentElement.nodeName.toLowerCase() === "svg") {
-        previewWrap.appendChild(document.importNode(doc.documentElement, true));
+        previewWrap.appendChild(activeDocument.importNode(doc.documentElement, true));
       }
     };
     renderPreviewSvg();
@@ -2647,7 +2659,7 @@ export class CanvasView extends ItemView {
     }
 
     const playBtn = bar.createEl("button", { cls: "ln-btn-sm", text: "▶ Play" });
-    playBtn.addEventListener("click", async () => {
+    playBtn.addEventListener("click", () => void (async () => {
       const rec = recordings.find((r) => r.id === sel.value) ?? recordings[0];
       if (!rec) return;
       const state = this.audioEngine.getPlaybackState();
@@ -2660,7 +2672,7 @@ export class CanvasView extends ItemView {
         playBtn.setText("⏸ Pause");
         this.startPlaybackRenderLoop();
       }
-    });
+    })());
 
     const speedSel = bar.createEl("select", { cls: "ln-compact-select" });
     for (const spd of [0.75, 1, 1.25, 1.5, 2]) {
@@ -2675,7 +2687,7 @@ export class CanvasView extends ItemView {
       const sttBtn = bar.createEl("button", { cls: "ln-btn-sm", attr: { type: "button" } });
       appendIcon(sttBtn, "sparkles", 13);
       sttBtn.createSpan({ text: "Transcribe (Local Whisper)" });
-      sttBtn.addEventListener("click", async () => {
+      sttBtn.addEventListener("click", () => void (async () => {
         const rec = recordings.find((r) => r.id === sel.value) ?? recordings[0];
         if (!rec) return;
         try {
@@ -2698,7 +2710,7 @@ export class CanvasView extends ItemView {
         } catch (err) {
           new Notice(`Transcription failed: ${err instanceof Error ? err.message : String(err)}`);
         }
-      });
+      })());
     }
   }
 
@@ -2739,10 +2751,10 @@ export class CanvasView extends ItemView {
       attr: { type: "button", title: "Add page", "aria-label": "Add page" },
     });
     appendIcon(addBtn, "plus", 14);
-    addBtn.addEventListener("click", async () => {
+    addBtn.addEventListener("click", () => void (async () => {
       await this.plugin.store.addPage(nb.handle, nb.pages);
       await this.goToPage(nb.pages.length - 1);
-    });
+    })());
 
     // Quick page-number jump bar (essential for 500-800+ page PDFs!)
     const jumpRow = side.createDiv({ cls: "ln-page-jump-row" });
@@ -2886,39 +2898,39 @@ export class CanvasView extends ItemView {
         attr: { type: "button", title: "Duplicate page", "aria-label": "Duplicate page" },
       });
       appendIcon(dup, "duplicate", 13);
-      dup.addEventListener("click", async (e) => {
+      dup.addEventListener("click", (e) => void (async () => {
         e.stopPropagation();
         await this.plugin.store.duplicatePage(nb.handle, nb.pages, p.id);
         this.buildWorkspaceDom();
         this.resizeCanvas();
-      });
+      })());
       const rot = ops.createEl("button", {
         cls: "ln-ghost-icon-btn ln-ghost-icon-sm",
         attr: { type: "button", title: "Rotate page 90°", "aria-label": "Rotate page 90°" },
       });
       appendIcon(rot, "rotate", 13);
-      rot.addEventListener("click", async (e) => {
+      rot.addEventListener("click", (e) => void (async () => {
         e.stopPropagation();
         await this.plugin.store.rotatePage(nb.handle, nb.pages, p.id, 90);
         this.tileRenderer.markDirty();
         this.scheduleRender();
         this.buildWorkspaceDom();
         this.resizeCanvas();
-      });
+      })());
       if (nb.pages.length > 1) {
         const del = ops.createEl("button", {
           cls: "ln-ghost-icon-btn ln-ghost-icon-sm",
           attr: { type: "button", title: "Move page to Trash", "aria-label": "Move page to Trash" },
         });
         appendIcon(del, "trash", 13);
-        del.addEventListener("click", async (e) => {
+        del.addEventListener("click", (e) => void (async () => {
           e.stopPropagation();
           await this.plugin.store.trashPage(nb.handle, nb.pages, p.id);
           this.currentPageIndex = Math.min(this.currentPageIndex, nb.pages.length - 1);
           this.buildWorkspaceDom();
           this.resizeCanvas();
           this.scheduleRender();
-        });
+        })());
       }
     }
 
@@ -2944,7 +2956,7 @@ export class CanvasView extends ItemView {
 
     canvas.width = Math.max(1, Math.round(targetCssW * dpr));
     canvas.height = Math.max(1, Math.round(targetCssH * dpr));
-    canvas.style.width = "100%";
+    canvas.addClass("ln-full-width");
     canvas.style.aspectRatio = `${page.width} / ${page.height}`;
 
     const drawWithAssets = (
@@ -4669,10 +4681,10 @@ export class CanvasView extends ItemView {
   private pickAndInsertImageOntoPage(page: PageData): void {
     const nb = this.notebook;
     if (!nb) return;
-    const input = document.createElement("input");
+    const input = createEl("input");
     input.type = "file";
     input.accept = "image/png,image/jpeg,image/webp,image/svg+xml,image/gif";
-    input.addEventListener("change", async () => {
+    input.addEventListener("change", () => void (async () => {
       const file = input.files?.[0];
       if (!file) return;
       try {
@@ -4719,17 +4731,17 @@ export class CanvasView extends ItemView {
       } catch (err) {
         new Notice(`Could not add image: ${err instanceof Error ? err.message : String(err)}`);
       }
-    });
+    })());
     input.click();
   }
 
   private pickAndAppendPdfIntoNotebook(): void {
     const nb = this.notebook;
     if (!nb) return;
-    const input = document.createElement("input");
+    const input = createEl("input");
     input.type = "file";
     input.accept = ".pdf,application/pdf";
-    input.addEventListener("change", async () => {
+    input.addEventListener("change", () => void (async () => {
       const file = input.files?.[0];
       if (!file) return;
       try {
@@ -4749,7 +4761,7 @@ export class CanvasView extends ItemView {
       } catch (err) {
         new Notice(`PDF import failed: ${err instanceof Error ? err.message : String(err)}`);
       }
-    });
+    })());
     input.click();
   }
 
@@ -5017,10 +5029,10 @@ export class CanvasView extends ItemView {
       }
       this.tileRenderer.markDirty();
       this.scheduleRender();
-      this.playbackRafId = requestAnimationFrame(tick);
+      this.playbackRafId = window.requestAnimationFrame(tick);
     };
     if (this.playbackRafId === null) {
-      this.playbackRafId = requestAnimationFrame(tick);
+      this.playbackRafId = window.requestAnimationFrame(tick);
     }
   }
 
@@ -5505,7 +5517,7 @@ export class CanvasView extends ItemView {
 
   private scheduleRender(): void {
     if (this.rafId !== null) return;
-    this.rafId = requestAnimationFrame(() => {
+    this.rafId = window.requestAnimationFrame(() => {
       this.rafId = null;
       this.renderNow();
     });
@@ -5658,7 +5670,7 @@ export class CanvasView extends ItemView {
     const onCanvas = ev.target === this.canvasEl;
     const isPointer = typeof PointerEvent !== "undefined" && ev instanceof PointerEvent;
     // Pen pointer events on the canvas are already logged by the canvas handlers
-    if (onCanvas && isPointer && (ev.type === "pointerdown" || (ev as PointerEvent).pointerType === "pen")) return;
+    if (onCanvas && isPointer && (ev.type === "pointerdown" || ev.pointerType === "pen")) return;
     const target = ev.target as HTMLElement | null;
     const where = target
       ? `${target.tagName?.toLowerCase() ?? "?"}${target.classList?.length ? "." + target.classList[0] : ""}`
@@ -5748,7 +5760,7 @@ export class CanvasView extends ItemView {
     // Only handle keys when this canvas view is active and not typing in an input.
     // The listener is window-wide, so everything below must stay behind these guards
     // (otherwise every open canvas reacts, and debug logging would capture typing in notes).
-    if (this.app.workspace.activeLeaf !== this.leaf) return;
+    if (this.app.workspace.getActiveViewOfType(CanvasView) !== this) return;
     const target = ev.target as HTMLElement | null;
     if (
       target &&
@@ -5761,14 +5773,14 @@ export class CanvasView extends ItemView {
     }
 
     if (this.isStylusDebugEnabled()) {
-      const kLine = `keydown     key=${ev.key} code=${ev.code} keyCode=${ev.keyCode}`;
+      const kLine = `keydown     key=${ev.key} code=${ev.code} keyCode=${legacyKeyCode(ev)}`;
       if (this.spenDebugLiveEl) this.spenDebugLiveEl.setText(kLine);
       this.spenDebugLog.push(kLine);
       if (this.spenDebugLog.length > SPEN_DEBUG_LOG_MAX) this.spenDebugLog.shift();
       this.renderSpenDebugLog();
     }
     // Android S Pen Bluetooth / Air Action stylus button key fallback
-    if (ev.key === "F20" || ev.keyCode === 211 || ev.keyCode === 212) {
+    if (ev.key === "F20" || isSpenButtonKeyCode(legacyKeyCode(ev))) {
       ev.preventDefault();
       this.activeTool = this.activeTool === "eraser" ? "pen" : "eraser";
       this.buildWorkspaceDom();

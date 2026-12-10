@@ -4,7 +4,15 @@
  * SPDX-License-Identifier: GPL-3.0-or-later
  */
 
-import { App, Modal, Notice, PluginSettingTab, Setting } from "obsidian";
+import {
+  App,
+  Modal,
+  Notice,
+  PluginSettingTab,
+  Setting,
+  type SettingDefinitionItem,
+  type SettingDefinitionPage,
+} from "obsidian";
 import type LibreNotesPlugin from "../main";
 import type { EraserMode } from "../types/ink";
 import type { PageMode, PageOrientation, PageSizePreset, PaperTint } from "../types/notebook";
@@ -12,6 +20,7 @@ import type { StylusButtonAction } from "../types/settings";
 import { TEMPLATE_CATALOG } from "../templates/TemplateRenderer";
 import { appendIcon, type IconName } from "../ui/Icons";
 import { HandwritingTrainerModal } from "../ui/Modals";
+import { styleDestructive } from "../ui/ObsidianCompat";
 
 export type SettingsSection =
   | "home"
@@ -171,34 +180,7 @@ export function renderLibreNotesSettings(
       row.addEventListener("click", () => onNavigate(meta.id));
     }
 
-    // Bottom community & project links bar (CodeFloe — zero telemetry)
-    const linksBar = containerEl.createDiv({ cls: "ln-settings-links-bar" });
-    const makeLinkPill = (label: string, icon: IconName, href: string, cls: string) => {
-      const a = linksBar.createEl("a", {
-        cls: `ln-settings-link-pill ${cls}`,
-        attr: { href, target: "_blank", rel: "noopener noreferrer" },
-      });
-      appendIcon(a, icon, 14);
-      a.createSpan({ text: label });
-    };
-    makeLinkPill(
-      "Ideas & Questions",
-      "lightbulb",
-      "https://codefloe.com/BarisBayraktar/librenotes-obsidian/issues",
-      "is-ideas",
-    );
-    makeLinkPill(
-      "Report a Bug",
-      "bug",
-      "https://codefloe.com/BarisBayraktar/librenotes-obsidian/issues/new",
-      "is-bug",
-    );
-    makeLinkPill(
-      "CodeFloe Repository",
-      "library",
-      "https://codefloe.com/BarisBayraktar/librenotes-obsidian",
-      "is-repo",
-    );
+    renderProjectLinks(containerEl);
     return;
   }
 
@@ -220,7 +202,50 @@ export function renderLibreNotesSettings(
   }
 
   const body = containerEl.createDiv({ cls: "ln-settings-subpage-body" });
+  renderSectionBody(body, app, plugin, section, () =>
+    renderLibreNotesSettings(containerEl, app, plugin, section, onNavigate),
+  );
+}
 
+/** Bottom community & project links bar (CodeFloe — zero telemetry). */
+function renderProjectLinks(containerEl: HTMLElement): void {
+  const linksBar = containerEl.createDiv({ cls: "ln-settings-links-bar" });
+  const makeLinkPill = (label: string, icon: IconName, href: string, cls: string) => {
+    const a = linksBar.createEl("a", {
+      cls: `ln-settings-link-pill ${cls}`,
+      attr: { href, target: "_blank", rel: "noopener noreferrer" },
+    });
+    appendIcon(a, icon, 14);
+    a.createSpan({ text: label });
+  };
+  makeLinkPill(
+    "Ideas & Questions",
+    "lightbulb",
+    "https://codefloe.com/BarisBayraktar/librenotes-obsidian/issues",
+    "is-ideas",
+  );
+  makeLinkPill(
+    "Report a Bug",
+    "bug",
+    "https://codefloe.com/BarisBayraktar/librenotes-obsidian/issues/new",
+    "is-bug",
+  );
+  makeLinkPill(
+    "CodeFloe Repository",
+    "library",
+    "https://codefloe.com/BarisBayraktar/librenotes-obsidian",
+    "is-repo",
+  );
+}
+
+/** Renders one settings section's controls (shared by the tab, the in-canvas modal and 1.13+ pages). */
+function renderSectionBody(
+  body: HTMLElement,
+  app: App,
+  plugin: LibreNotesPlugin,
+  section: SettingsSection,
+  rerender: () => void,
+): void {
   switch (section) {
     case "general":
       renderGeneralSection(body, plugin);
@@ -238,9 +263,7 @@ export function renderLibreNotesSettings(
       renderShortcutsSection(body);
       break;
     case "reading-voice":
-      renderReadingAndVoiceSection(body, app, plugin, () =>
-        renderLibreNotesSettings(containerEl, app, plugin, section, onNavigate),
-      );
+      renderReadingAndVoiceSection(body, app, plugin, rerender);
       break;
     case "files":
       renderFilesSection(body, plugin);
@@ -279,7 +302,6 @@ function renderGeneralSection(containerEl: HTMLElement, plugin: LibreNotesPlugin
       slider
         .setLimits(300, 3000, 100)
         .setValue(plugin.settings.autosaveDelayMs)
-        .setDynamicTooltip()
         .onChange(async (v) => {
           plugin.settings.autosaveDelayMs = v;
           await plugin.saveSettings();
@@ -293,7 +315,6 @@ function renderGeneralSection(containerEl: HTMLElement, plugin: LibreNotesPlugin
       slider
         .setLimits(30, 300, 10)
         .setValue(plugin.settings.maxUndoSteps)
-        .setDynamicTooltip()
         .onChange(async (v) => {
           plugin.settings.maxUndoSteps = v;
           await plugin.saveSettings();
@@ -321,7 +342,6 @@ function renderWritingSection(containerEl: HTMLElement, plugin: LibreNotesPlugin
       slider
         .setLimits(0, 800, 50)
         .setValue(plugin.settings.stylus.palmRejectionCooldownMs)
-        .setDynamicTooltip()
         .onChange(async (v) => {
           plugin.settings.stylus.palmRejectionCooldownMs = v;
           await plugin.saveSettings();
@@ -400,7 +420,6 @@ function renderWritingSection(containerEl: HTMLElement, plugin: LibreNotesPlugin
       slider
         .setLimits(0.4, 2.2, 0.1)
         .setValue(plugin.settings.stylus.pressureGamma)
-        .setDynamicTooltip()
         .onChange(async (v) => {
           plugin.settings.stylus.pressureGamma = v;
           await plugin.saveSettings();
@@ -517,7 +536,7 @@ function renderEmbedsSection(containerEl: HTMLElement, plugin: LibreNotesPlugin)
     );
 
   const example = containerEl.createDiv({ cls: "ln-settings-callout" });
-  example.createEl("div", { cls: "ln-settings-callout-title", text: "Embed handwritten pages in any Markdown note" });
+  example.createDiv({ cls: "ln-settings-callout-title", text: "Embed handwritten pages in any Markdown note" });
   example.createEl("pre", {
     text: "```librenotes\nnotebook: Notebooks/Astrophysics\npage: 1\n```",
   });
@@ -640,7 +659,6 @@ function renderFilesSection(containerEl: HTMLElement, plugin: LibreNotesPlugin):
       slider
         .setLimits(5, 100, 5)
         .setValue(plugin.settings.maxVersionSnapshotsPerPage)
-        .setDynamicTooltip()
         .onChange(async (v) => {
           plugin.settings.maxVersionSnapshotsPerPage = v;
           plugin.store.versionHistory.setMaxSnapshots(v);
@@ -655,7 +673,6 @@ function renderFilesSection(containerEl: HTMLElement, plugin: LibreNotesPlugin):
       slider
         .setLimits(7, 90, 1)
         .setValue(plugin.settings.trashRetentionDays)
-        .setDynamicTooltip()
         .onChange(async (v) => {
           plugin.settings.trashRetentionDays = v;
           await plugin.saveSettings();
@@ -703,9 +720,8 @@ function renderTroubleshootingSection(containerEl: HTMLElement, plugin: LibreNot
     .setName("Reset settings to defaults")
     .setDesc("Restores default pen presets, palm rejection, and paper settings without touching any notebooks.")
     .addButton((btn) =>
-      btn
+      styleDestructive(btn)
         .setButtonText("Reset Defaults")
-        .setWarning()
         .onClick(async () => {
           const root = plugin.settings.notebooksRoot;
           const { DEFAULT_SETTINGS } = await import("../types/settings");
@@ -730,6 +746,49 @@ export class LibreNotesSettingTab extends PluginSettingTab {
     super(app, plugin);
   }
 
+  /**
+   * Obsidian 1.13+ declarative settings: one native page per section, rendered by the same
+   * section renderers as `display()`, with every setting name indexed for settings search.
+   * Older Obsidian versions keep using `display()`.
+   */
+  getSettingDefinitions(): SettingDefinitionItem[] {
+    const pages: SettingDefinitionItem[] = SECTIONS.map(
+      (meta): SettingDefinitionPage => ({
+        type: "page",
+        name: meta.title,
+        desc: sectionSubtitleText(meta, this.plugin),
+        items: [
+          {
+            name: meta.title,
+            aliases: collectSectionSearchTerms(meta.id, this.app, this.plugin),
+            render: (setting) => {
+              const host = setting.settingEl;
+              host.empty();
+              host.addClass("ln-settings-embedded");
+              const body = host.createDiv({ cls: "ln-settings-root ln-settings-subpage-body" });
+              const draw = () => {
+                body.empty();
+                renderSectionBody(body, this.app, this.plugin, meta.id, draw);
+              };
+              draw();
+            },
+          },
+        ],
+      }),
+    );
+    pages.push({
+      name: "Project links",
+      searchable: false,
+      render: (setting) => {
+        const host = setting.settingEl;
+        host.empty();
+        host.addClass("ln-settings-embedded");
+        renderProjectLinks(host.createDiv({ cls: "ln-settings-root" }));
+      },
+    });
+    return pages;
+  }
+
   display(): void {
     renderLibreNotesSettings(
       this.containerEl,
@@ -742,6 +801,25 @@ export class LibreNotesSettingTab extends PluginSettingTab {
       },
     );
   }
+}
+
+/** Plain-text section subtitle (the same summary the home screen shows). */
+function sectionSubtitleText(meta: SectionMeta, plugin: LibreNotesPlugin): string {
+  const tmp = createDiv();
+  meta.renderSubtitle(tmp, plugin);
+  return (tmp.textContent ?? "").replace(/\s+/g, " ").trim();
+}
+
+/** Every setting name and group heading in a section, so Obsidian's settings search can find it. */
+function collectSectionSearchTerms(section: SettingsSection, app: App, plugin: LibreNotesPlugin): string[] {
+  const tmp = createDiv();
+  renderSectionBody(tmp, app, plugin, section, () => undefined);
+  const terms = new Set<string>();
+  tmp.querySelectorAll(".setting-item-name, .ln-settings-group-heading").forEach((node) => {
+    const text = (node.textContent ?? "").trim();
+    if (text) terms.add(text);
+  });
+  return [...terms];
 }
 
 export class SettingsModal extends Modal {

@@ -4,13 +4,20 @@
  * SPDX-License-Identifier: GPL-3.0-or-later
  */
 
+/** Replaces ASCII control characters (U+0000–U+001F) without a control-character regex. */
+function replaceControlChars(input: string, replacement: string): string {
+  let out = "";
+  for (const ch of input) out += ch.charCodeAt(0) < 0x20 ? replacement : ch;
+  return out;
+}
+
 /**
  * Sanitizes a user-provided notebook or folder title for cross-platform vault filenames
  * (Linux, macOS, Windows, Android, iOS). Prevents path traversal.
  */
 export function sanitizeFilename(name: string, fallback = "Untitled"): string {
-  const cleaned = name
-    .replace(/[<>:"/\\|?*\x00-\x1f]/g, " ")
+  const cleaned = replaceControlChars(name, " ")
+    .replace(/[<>:"/\\|?*]/g, " ")
     .replace(/\.\.+/g, ".")
     .replace(/^\.+|\.+$/g, "")
     .replace(/\s+/g, " ")

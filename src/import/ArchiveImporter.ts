@@ -207,11 +207,14 @@ export class ArchiveImporter {
         },
       });
     } catch (err) {
-      throw new Error(`Invalid or corrupted ZIP archive "${filename}": ${err instanceof Error ? err.message : String(err)}`);
+      throw new Error(
+        `Invalid or corrupted ZIP archive "${filename}": ${err instanceof Error ? err.message : String(err)}`,
+        { cause: err },
+      );
     }
     if (oversized !== null) {
       throw new Error(
-        `Archive "${filename}" is too large to import safely (entry "${oversized}"; limit ${Math.round(
+        `Archive "${filename}" is too large to import safely (entry "${String(oversized)}"; limit ${Math.round(
           MAX_ARCHIVE_TOTAL_BYTES / (1024 * 1024),
         )} MB uncompressed).`,
       );

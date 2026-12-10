@@ -438,7 +438,7 @@ function parseActionDict(
     }
   } else if (actionType === "GoToR") {
     const fObj = actionDict.lookup(PDFName.of("F"));
-    let file = "";
+    let file: string;
     if (fObj instanceof PDFDict) {
       file =
         decodePdfText(fObj.lookup(PDFName.of("UF"))) ||

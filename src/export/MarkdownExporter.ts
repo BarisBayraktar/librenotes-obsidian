@@ -63,12 +63,12 @@ export class MarkdownExporter {
  */
 export async function canvasToPngBytes(canvas: HTMLCanvasElement): Promise<Uint8Array> {
   return new Promise<Uint8Array>((resolve, reject) => {
-    canvas.toBlob(async (blob) => {
+    canvas.toBlob((blob) => {
       if (!blob) {
         reject(new Error("Failed to encode PNG from canvas."));
         return;
       }
-      resolve(new Uint8Array(await blob.arrayBuffer()));
+      blob.arrayBuffer().then((buf) => resolve(new Uint8Array(buf)), reject);
     }, "image/png");
   });
 }

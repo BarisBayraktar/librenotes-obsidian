@@ -5,6 +5,7 @@
  */
 
 import { App, Modal, Notice, Setting } from "obsidian";
+import { styleDestructive } from "./ObsidianCompat";
 import type LibreNotesPlugin from "../main";
 import type { LoadedNotebook } from "../notebook/NotebookStore";
 import type {
@@ -41,7 +42,7 @@ function mountSvgSafely(container: HTMLElement, svgMarkup: string): void {
   const doc = parser.parseFromString(svgMarkup, "image/svg+xml");
   const node = doc.documentElement;
   if (node && node.nodeName.toLowerCase() === "svg") {
-    container.appendChild(document.importNode(node, true));
+    container.appendChild(activeDocument.importNode(node, true));
   }
 }
 
@@ -94,9 +95,7 @@ export class CreateNotebookModal extends Modal {
         const img = coverPreviewBox.createEl("img", {
           attr: { src: this.customCoverImageDataUrl, alt: "Custom cover preview" },
         });
-        img.style.width = "100%";
-        img.style.height = "100%";
-        img.style.objectFit = "cover";
+        img.addClass("ln-cover-fill-img");
       } else {
         mountSvgSafely(
           coverPreviewBox,
@@ -199,7 +198,7 @@ export class CreateNotebookModal extends Modal {
         const imgInput = row.createEl("input", {
           attr: { type: "file", accept: "image/png,image/jpeg,image/webp,image/svg+xml" },
         });
-        imgInput.addEventListener("change", async () => {
+        imgInput.addEventListener("change", () => void (async () => {
           const f = imgInput.files?.[0];
           if (!f) return;
           this.coverStyle = "custom";
@@ -207,11 +206,11 @@ export class CreateNotebookModal extends Modal {
           this.customCoverImageBytes = new Uint8Array(await f.arrayBuffer());
           const reader = new FileReader();
           reader.onload = () => {
-            this.customCoverImageDataUrl = String(reader.result || "");
+            this.customCoverImageDataUrl = typeof reader.result === "string" ? reader.result : "";
             updateCoverPreview();
           };
           reader.readAsDataURL(f);
-        });
+        })());
       } else {
         const items = COVER_CATALOG.filter((c) => c.category === this.coverCategory);
         for (const opt of items) {
@@ -356,7 +355,7 @@ export class CreateNotebookModal extends Modal {
     cancelBtn.addEventListener("click", () => this.close());
 
     const createBtn = footer.createEl("button", { cls: "mod-cta", text: "Create Notebook" });
-    createBtn.addEventListener("click", async () => {
+    createBtn.addEventListener("click", () => void (async () => {
       const tags = this.tagsInput
         .split(",")
         .map((s) => s.trim())
@@ -402,7 +401,7 @@ export class CreateNotebookModal extends Modal {
       );
       this.close();
       this.onCreated(loaded);
-    });
+    })());
   }
 }
 
@@ -738,7 +737,7 @@ export class ImportFileModal extends Modal {
           const nameWrap = item.createDiv({ cls: "ln-vault-picker-text" });
           nameWrap.createDiv({ cls: "ln-vault-picker-name", text: tf.name });
           nameWrap.createDiv({ cls: "ln-vault-picker-path", text: tf.path });
-          item.addEventListener("click", async () => {
+          item.addEventListener("click", () => void (async () => {
             if (this.isImporting) return;
             this.isImporting = true;
             statusEl.setText(`Importing "${tf.name}" from vault…`);
@@ -765,7 +764,7 @@ export class ImportFileModal extends Modal {
             } finally {
               this.isImporting = false;
             }
-          });
+          })());
         }
       };
 
@@ -934,7 +933,7 @@ export class TrashRecoveryModal extends Modal {
           }),
         )
         .addButton((btn) =>
-          btn.setWarning().setButtonText("Delete Permanently").onClick(async () => {
+          styleDestructive(btn).setButtonText("Delete Permanently").onClick(async () => {
             await this.plugin.store.emptyTrashItem(item.id);
             this.onChanged();
             void this.onOpen();
@@ -1086,7 +1085,7 @@ export class HandwritingTrainerModal extends Modal {
     });
 
     const saveBtn = footer.createEl("button", { cls: "mod-cta", text: "Save Training Sample" });
-    saveBtn.addEventListener("click", async () => {
+    saveBtn.addEventListener("click", () => void (async () => {
       if (!this.label || this.strokes.length === 0) {
         new Notice("Draw the symbol first.");
         return;
@@ -1103,7 +1102,7 @@ export class HandwritingTrainerModal extends Modal {
       );
       this.strokes = [];
       redraw();
-    });
+    })());
   }
 }
 
@@ -1326,7 +1325,7 @@ export class CustomizeFolderModal extends Modal {
     footer.createEl("button", { text: "Cancel" }).addEventListener("click", () => this.close());
     footer
       .createEl("button", { cls: "mod-cta", text: "Save Folder Style" })
-      .addEventListener("click", async () => {
+      .addEventListener("click", () => void (async () => {
         if (!this.plugin.settings.folderColors) this.plugin.settings.folderColors = {};
         if (!this.plugin.settings.folderStyles) this.plugin.settings.folderStyles = {};
         this.plugin.settings.folderColors[this.folderPath] = this.styleState.color;
@@ -1335,7 +1334,7 @@ export class CustomizeFolderModal extends Modal {
         new Notice(`Updated style for "${leaf}".`);
         this.close();
         this.onSaved();
-      });
+      })());
   }
 }
 
@@ -1527,28 +1526,28 @@ export class DeleteFolderModal extends Modal {
         cls: "mod-warning",
         text: "Delete Folder",
       });
-      delBtn.addEventListener("click", async () => {
+      delBtn.addEventListener("click", () => void (async () => {
         this.close();
         await this.onConfirm("keep-notebooks");
-      });
+      })());
     } else {
       const trashAllBtn = footer.createEl("button", {
         cls: "mod-warning",
         text: "Move Notebooks to Trash",
       });
-      trashAllBtn.addEventListener("click", async () => {
+      trashAllBtn.addEventListener("click", () => void (async () => {
         this.close();
         await this.onConfirm("trash-notebooks");
-      });
+      })());
 
       const keepBtn = footer.createEl("button", {
         cls: "mod-cta",
         text: "Keep Notebooks & Delete Folder",
       });
-      keepBtn.addEventListener("click", async () => {
+      keepBtn.addEventListener("click", () => void (async () => {
         this.close();
         await this.onConfirm("keep-notebooks");
-      });
+      })());
     }
   }
 }

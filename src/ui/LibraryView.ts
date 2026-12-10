@@ -75,12 +75,12 @@ export class LibraryView extends ItemView {
   }
 
   async onOpen(): Promise<void> {
-    document.addEventListener("click", this.onDocumentClick);
+    // Registered on the view's own document (popout-window safe) and removed automatically on close
+    this.registerDomEvent(this.containerEl.doc, "click", this.onDocumentClick);
     await this.refresh();
   }
 
   async onClose(): Promise<void> {
-    document.removeEventListener("click", this.onDocumentClick);
     this.pdfImporter.clearCache();
   }
 
@@ -118,8 +118,8 @@ export class LibraryView extends ItemView {
     const logoWrap = brand.createDiv({ cls: "ln-lib-logo-mark" });
     appendIcon(logoWrap, "logo", 34);
     const brandText = brand.createDiv({ cls: "ln-lib-brand-text" });
-    brandText.createEl("div", { cls: "ln-lib-title", text: "LibreNotes" });
-    brandText.createEl("div", { cls: "ln-lib-sub", text: "Local-first notebooks" });
+    brandText.createDiv({ cls: "ln-lib-title", text: "LibreNotes" });
+    brandText.createDiv({ cls: "ln-lib-sub", text: "Local-first notebooks" });
 
     const nav = sidebar.createDiv({ cls: "ln-lib-nav" });
     const addNavItem = (
@@ -758,16 +758,13 @@ export class LibraryView extends ItemView {
         cls: "ln-nb-cover-img",
         attr: { src: nb.metadata.cover.customImageDataUrl, alt: nb.metadata.title },
       });
-      img.style.width = "100%";
-      img.style.height = "100%";
-      img.style.objectFit = "cover";
-      img.style.objectPosition = "center";
+      img.addClass("ln-cover-fill-img");
     } else {
       const svgMarkup = generateCoverSvg(nb.metadata.cover);
       const parser = new DOMParser();
       const doc = parser.parseFromString(svgMarkup, "image/svg+xml");
       if (doc.documentElement && doc.documentElement.nodeName.toLowerCase() === "svg") {
-        artLayer.appendChild(document.importNode(doc.documentElement, true));
+        artLayer.appendChild(activeDocument.importNode(doc.documentElement, true));
       }
     }
 
@@ -850,7 +847,7 @@ export class LibraryView extends ItemView {
         this.folders,
         nb.metadata.folder,
         nb.metadata.title,
-        async (targetFolder) => {
+        (targetFolder) => void (async () => {
           try {
             await this.plugin.store.moveNotebookToFolder(nb, targetFolder);
             new Notice(
@@ -862,7 +859,7 @@ export class LibraryView extends ItemView {
           } catch (err) {
             new Notice(`Move failed: ${err instanceof Error ? err.message : String(err)}`);
           }
-        },
+        })(),
       ).open();
     });
 
@@ -871,25 +868,25 @@ export class LibraryView extends ItemView {
       attr: { type: "button", title: "Toggle Favorite", "aria-label": "Toggle Favorite" },
     });
     appendIcon(favBtn, nb.metadata.isFavorite ? "star-filled" : "star", 14);
-    favBtn.addEventListener("click", async (e) => {
+    favBtn.addEventListener("click", (e) => void (async () => {
       e.stopPropagation();
       const favorite = !nb.metadata.isFavorite;
       await this.plugin.store.updateMetadata(nb.dirPath, (m) => (m.isFavorite = favorite), nb.metadata);
       this.render();
-    });
+    })());
 
     const delBtn = cardActions.createEl("button", {
       cls: "ln-ghost-icon-btn ln-ghost-icon-sm",
       attr: { type: "button", title: "Move to Trash", "aria-label": "Move to Trash" },
     });
     appendIcon(delBtn, "trash", 14);
-    delBtn.addEventListener("click", async (e) => {
+    delBtn.addEventListener("click", (e) => void (async () => {
       e.stopPropagation();
       await this.plugin.store.trashNotebook(nb);
       this.plugin.searchEngine.removeNotebook(nb.metadata.id);
       new Notice(`Moved "${nb.metadata.title}" to Recoverable Trash.`);
       await this.refresh();
-    });
+    })());
   }
 
   private async backfillPdfCover(
@@ -923,10 +920,7 @@ export class LibraryView extends ItemView {
           cls: "ln-nb-cover-img",
           attr: { src: thumb, alt: nb.metadata.title },
         });
-        img.style.width = "100%";
-        img.style.height = "100%";
-        img.style.objectFit = "cover";
-        img.style.objectPosition = "center";
+        img.addClass("ln-cover-fill-img");
         coverEl.addClass("has-custom-cover");
         coverBody.empty();
       } else {

@@ -37,7 +37,7 @@ export class SpeechTranscriber {
     audioBytes: Uint8Array,
     mimeType: string,
     settings: SpeechToTextSettings,
-    fetcher: typeof fetch = globalThis.fetch,
+    fetcher: typeof fetch = window.fetch.bind(window),
   ): Promise<TranscriptSegment[]> {
     const check = this.validateSettings(settings);
     if (!check.ok) {

@@ -83,7 +83,7 @@ export class VersionHistoryManager {
     if (!(await this.fs.exists(mPath))) return [];
     try {
       const raw = await this.fs.readText(mPath);
-      const list = JSON.parse(raw);
+      const list: unknown = JSON.parse(raw);
       return Array.isArray(list) ? (list as PageVersionSnapshot[]) : [];
     } catch {
       return [];

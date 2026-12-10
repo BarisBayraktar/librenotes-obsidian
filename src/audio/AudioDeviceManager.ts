@@ -85,7 +85,7 @@ export async function enumerateAudioDevices(
     }
   }
 
-  let rawDevices: MediaDeviceInfo[] = [];
+  let rawDevices: MediaDeviceInfo[];
   try {
     rawDevices = await navigator.mediaDevices.enumerateDevices();
   } catch {
@@ -316,7 +316,7 @@ export class LiveMicMonitor {
     }
 
     if (!this.monitorAudioEl) {
-      this.monitorAudioEl = document.createElement("audio");
+      this.monitorAudioEl = createEl("audio");
       this.monitorAudioEl.srcObject = this.stream;
       this.monitorAudioEl.volume = 0.85;
     }

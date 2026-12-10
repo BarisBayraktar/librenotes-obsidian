@@ -83,7 +83,7 @@ function sanitizeStroke(raw: unknown, warnings: string[]): Stroke | null {
     if (pt) points.push(pt);
   }
   if (points.length === 0) {
-    warnings.push(`Skipped empty/corrupt stroke ${String(raw.id ?? "unknown")}`);
+    warnings.push(`Skipped empty/corrupt stroke ${typeof raw.id === "string" ? raw.id : "unknown"}`);
     return null;
   }
 
@@ -97,7 +97,7 @@ function sanitizeStroke(raw: unknown, warnings: string[]): Stroke | null {
       : "fountain";
 
   const width = Math.max(0.25, Math.min(200, asFiniteNumber(rawStyle.width, 2.2)));
-  const color = sanitizeHexColor(String(rawStyle.color ?? "#1a1d24"), "#1a1d24");
+  const color = sanitizeHexColor(typeof rawStyle.color === "string" ? rawStyle.color : "#1a1d24", "#1a1d24");
   const isHighlighter = brush.startsWith("highlighter");
   const opacity = Math.max(
     0.05,
@@ -444,7 +444,7 @@ export function parsePageData(
     page.bookmark = {
       id: typeof record.bookmark.id === "string" ? record.bookmark.id : generateId("bm"),
       title: record.bookmark.title,
-      color: sanitizeHexColor(String(record.bookmark.color ?? "#f59e0b"), "#f59e0b"),
+      color: sanitizeHexColor(typeof record.bookmark.color === "string" ? record.bookmark.color : "#f59e0b", "#f59e0b"),
       createdAt: asFiniteNumber(record.bookmark.createdAt, now),
     };
   }
@@ -545,7 +545,7 @@ export function parseNotebookMetadata(
       style: (typeof rawCover.style === "string"
         ? rawCover.style
         : "leather-navy") as NotebookMetadata["cover"]["style"],
-      accentColor: sanitizeHexColor(String(rawCover.accentColor ?? "#38bdf8"), "#38bdf8"),
+      accentColor: sanitizeHexColor(typeof rawCover.accentColor === "string" ? rawCover.accentColor : "#38bdf8", "#38bdf8"),
       customColor:
         typeof rawCover.customColor === "string"
           ? sanitizeHexColor(rawCover.customColor, "#1e293b")

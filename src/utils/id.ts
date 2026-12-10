@@ -14,10 +14,10 @@ export function generateId(prefix = "ln"): string {
   const now = Date.now().toString(36);
   const seq = monotonicCounter.toString(36).padStart(3, "0");
 
-  let rand = "";
-  if (typeof globalThis.crypto !== "undefined" && typeof globalThis.crypto.getRandomValues === "function") {
+  let rand: string;
+  if (typeof crypto !== "undefined" && typeof crypto.getRandomValues === "function") {
     const bytes = new Uint8Array(6);
-    globalThis.crypto.getRandomValues(bytes);
+    crypto.getRandomValues(bytes);
     rand = Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join("");
   } else {
     rand = Math.random().toString(36).slice(2, 10) + Math.random().toString(36).slice(2, 6);

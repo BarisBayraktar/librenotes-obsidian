@@ -140,12 +140,6 @@ export default class LibreNotesPlugin extends Plugin {
     });
   }
 
-  async onunload(): Promise<void> {
-    this.app.workspace.detachLeavesOfType(VIEW_TYPE_LIBRENOTES_CANVAS);
-    this.app.workspace.detachLeavesOfType(VIEW_TYPE_LIBRENOTES_LIBRARY);
-    this.app.workspace.detachLeavesOfType(VIEW_TYPE_LIBRENOTES_SIDEBAR);
-  }
-
   async activateSidebarView(reveal = true): Promise<void> {
     let leaf: WorkspaceLeaf | undefined = this.app.workspace.getLeavesOfType(
       VIEW_TYPE_LIBRENOTES_SIDEBAR,
@@ -157,7 +151,7 @@ export default class LibreNotesPlugin extends Plugin {
       await leaf.setViewState({ type: VIEW_TYPE_LIBRENOTES_SIDEBAR, active: reveal });
     }
     if (reveal) {
-      this.app.workspace.revealLeaf(leaf);
+      await this.app.workspace.revealLeaf(leaf);
     }
     if (leaf.view instanceof SidebarView) {
       await leaf.view.refresh();
@@ -180,7 +174,7 @@ export default class LibreNotesPlugin extends Plugin {
       leaf = this.app.workspace.getLeaf(false);
       await leaf.setViewState({ type: VIEW_TYPE_LIBRENOTES_LIBRARY, active: true });
     }
-    this.app.workspace.revealLeaf(leaf);
+    await this.app.workspace.revealLeaf(leaf);
     if (leaf.view instanceof LibraryView) {
       await leaf.view.refresh();
       if (folderPath !== undefined) {
@@ -192,7 +186,7 @@ export default class LibreNotesPlugin extends Plugin {
   async openNotebook(dirPath: string, pageNumber?: number): Promise<void> {
     const leaf = this.app.workspace.getLeaf(false);
     await leaf.setViewState({ type: VIEW_TYPE_LIBRENOTES_CANVAS, active: true });
-    this.app.workspace.revealLeaf(leaf);
+    await this.app.workspace.revealLeaf(leaf);
     if (leaf.view instanceof CanvasView) {
       await leaf.view.openNotebook(dirPath, pageNumber);
     }
@@ -237,13 +231,16 @@ export default class LibreNotesPlugin extends Plugin {
   }
 
   async loadSettings(): Promise<void> {
-    const saved = await this.loadData();
+    const loaded = (await this.loadData()) as (Partial<LibreNotesSettings> & { localAi?: unknown }) | null;
+    const saved = loaded ?? {};
+    // The local AI bridge was removed; drop its stale settings block from older data.json files.
+    delete saved.localAi;
     this.settings = {
       ...DEFAULT_SETTINGS,
-      ...(saved ?? {}),
-      stylus: { ...DEFAULT_SETTINGS.stylus, ...(saved?.stylus ?? {}) },
-      defaultTemplate: { ...DEFAULT_SETTINGS.defaultTemplate, ...(saved?.defaultTemplate ?? {}) },
-      speechToText: { ...DEFAULT_SETTINGS.speechToText, ...(saved?.speechToText ?? {}) },
+      ...saved,
+      stylus: { ...DEFAULT_SETTINGS.stylus, ...(saved.stylus ?? {}) },
+      defaultTemplate: { ...DEFAULT_SETTINGS.defaultTemplate, ...(saved.defaultTemplate ?? {}) },
+      speechToText: { ...DEFAULT_SETTINGS.speechToText, ...(saved.speechToText ?? {}) },
     };
   }
 

@@ -7,9 +7,13 @@
 import { loadPdfJs } from "obsidian";
 import { PDFDocument } from "pdf-lib";
 import type { LoadedNotebook, NotebookHandle, NotebookStore } from "../notebook/NotebookStore";
-import type { PageData, PdfLinkRegion, PdfOutlineNode } from "../types/notebook";
+import type { PageData, PageOrientation, PdfLinkRegion, PdfOutlineNode } from "../types/notebook";
 import { sanitizeFilename } from "../utils/sanitize";
 import { extractPdfMacrosFromDocument, type ExtractedPdfMacros } from "./PdfMacroParser";
+
+function orientationOf(width: number, height: number): PageOrientation {
+  return width > height ? "landscape" : "portrait";
+}
 
 export interface PdfPageInfo {
   pageNumber: number;
@@ -156,7 +160,7 @@ export class PdfImporter {
     if (info.pages.length > 1) {
       const specs = info.pages.slice(1).map((pi) => ({
         sizePreset: "custom" as const,
-        orientation: (pi.width > pi.height ? "landscape" : "portrait") as "landscape" | "portrait",
+        orientation: orientationOf(pi.width, pi.height),
         customDimensions: { width: pi.width, height: pi.height },
         template: { kind: "pdf" as const, paperTint: "white" as const },
         pdfBackground: {
@@ -197,7 +201,7 @@ export class PdfImporter {
 
     const specs = info.pages.map((pi) => ({
       sizePreset: "custom" as const,
-      orientation: (pi.width > pi.height ? "landscape" : "portrait") as "landscape" | "portrait",
+      orientation: orientationOf(pi.width, pi.height),
       customDimensions: { width: pi.width, height: pi.height },
       template: { kind: "pdf" as const, paperTint: "white" as const },
       pdfBackground: {
@@ -258,7 +262,7 @@ export class PdfImporter {
 
       const page = await pdfDoc.getPage(pageNumber);
       const viewport = page.getViewport({ scale });
-      const canvas = document.createElement("canvas");
+      const canvas = createEl("canvas");
       canvas.width = Math.max(1, Math.round(viewport.width));
       canvas.height = Math.max(1, Math.round(viewport.height));
       const ctx = canvas.getContext("2d");
@@ -299,7 +303,7 @@ export class PdfImporter {
       const baseVp = page.getViewport({ scale: 1.0 });
       const scale = Math.min(1.5, Math.max(0.3, targetWidth / Math.max(1, baseVp.width)));
       const viewport = page.getViewport({ scale });
-      const canvas = document.createElement("canvas");
+      const canvas = createEl("canvas");
       canvas.width = Math.max(1, Math.round(viewport.width));
       canvas.height = Math.max(1, Math.round(viewport.height));
       const ctx = canvas.getContext("2d");

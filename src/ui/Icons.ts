@@ -250,7 +250,7 @@ export function appendIcon(parent: HTMLElement, name: IconName, size = 18): HTML
   const doc = parser.parseFromString(getIconSvg(name, size), "image/svg+xml");
   const svg = doc.documentElement;
   if (svg && svg.nodeName.toLowerCase() === "svg") {
-    wrap.appendChild(document.importNode(svg, true));
+    wrap.appendChild(activeDocument.importNode(svg, true));
   }
   return wrap;
 }
@@ -309,7 +309,7 @@ export function get3dPenSvg(brush: BrushType, color: string, effect?: InkEffect)
     </filter>
   </defs>`;
 
-  let body = "";
+  let body: string;
 
   if (brush.startsWith("highlighter")) {
     // 3D Chunky Beveled Chisel Highlighter (visually unmistakable from pens!)
@@ -397,7 +397,7 @@ export function append3dPenIcon(
   const doc = parser.parseFromString(get3dPenSvg(brush, color, effect), "image/svg+xml");
   const svg = doc.documentElement;
   if (svg && svg.nodeName.toLowerCase() === "svg") {
-    wrap.appendChild(document.importNode(svg, true));
+    wrap.appendChild(activeDocument.importNode(svg, true));
   }
   return wrap;
 }
@@ -455,7 +455,7 @@ export function appendFolderIcon(parent: HTMLElement, id: FolderIconId, size = 2
   const doc = new DOMParser().parseFromString(svgStr, "image/svg+xml");
   const svg = doc.documentElement;
   if (svg && svg.nodeName.toLowerCase() === "svg") {
-    wrap.appendChild(document.importNode(svg, true));
+    wrap.appendChild(activeDocument.importNode(svg, true));
   }
   return wrap;
 }

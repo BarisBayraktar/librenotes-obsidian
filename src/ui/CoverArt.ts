@@ -188,7 +188,7 @@ export function generateCoverSvg(cover: NotebookCover, title?: string): string {
   const accent = cover.accentColor || item.accent;
   const uid = `cv_${cover.style.replace(/[^a-z0-9]/gi, "")}`;
 
-  let art = "";
+  let art: string;
 
   switch (cover.style) {
     case "astro-nebula":

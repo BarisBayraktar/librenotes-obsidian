@@ -332,7 +332,7 @@ export class LassoTool {
     for (const el of page.elements.slice()) {
       if (!this.selectedElementIds.has(el.id)) continue;
       const copy: PageElement = {
-        ...JSON.parse(JSON.stringify(el)),
+        ...(JSON.parse(JSON.stringify(el)) as PageElement),
         id: generateId("el"),
         x: el.x + offsetX,
         y: el.y + offsetY,
@@ -371,7 +371,7 @@ export class LassoTool {
     const newElementIds: string[] = [];
 
     for (const s of this.clipboard.strokes) {
-      const cloned: Stroke = JSON.parse(JSON.stringify(s));
+      const cloned = JSON.parse(JSON.stringify(s)) as Stroke;
       cloned.id = generateId("str");
       for (const pt of cloned.points) {
         pt.x += dx;
@@ -383,7 +383,7 @@ export class LassoTool {
     }
 
     for (const e of this.clipboard.elements) {
-      const cloned: PageElement = JSON.parse(JSON.stringify(e));
+      const cloned = JSON.parse(JSON.stringify(e)) as PageElement;
       cloned.id = generateId("el");
       cloned.x += dx;
       cloned.y += dy;

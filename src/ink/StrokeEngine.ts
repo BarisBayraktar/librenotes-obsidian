@@ -220,7 +220,7 @@ export class StrokeEngine {
       return { polygon: circle, radii: [r] };
     }
 
-    const radii: number[] = new Array(n);
+    const radii: number[] = new Array<number>(n);
     for (let i = 0; i < n; i++) {
       radii[i] = this.pressureCurve.computePointRadius(
         pts[i],

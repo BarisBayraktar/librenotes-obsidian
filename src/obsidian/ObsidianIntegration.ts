@@ -114,7 +114,7 @@ export class ObsidianIntegration {
       const doc = parser.parseFromString(svgMarkup, "image/svg+xml");
       const svgNode = doc.documentElement;
       if (svgNode && svgNode.nodeName.toLowerCase() === "svg") {
-        svgContainer.appendChild(document.importNode(svgNode, true));
+        svgContainer.appendChild(activeDocument.importNode(svgNode, true));
       }
     } catch (err) {
       wrapper.createDiv({

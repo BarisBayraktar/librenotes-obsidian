@@ -204,16 +204,14 @@ export class SidebarView extends ItemView {
         const img = thumb.createEl("img", {
           attr: { src: nb.metadata.cover.customImageDataUrl, alt: nb.metadata.title },
         });
-        img.style.width = "100%";
-        img.style.height = "100%";
-        img.style.objectFit = "cover";
+        img.addClass("ln-cover-fill-img");
       } else {
         const doc = new DOMParser().parseFromString(
           generateCoverSvg(nb.metadata.cover),
           "image/svg+xml",
         );
         if (doc.documentElement && doc.documentElement.nodeName.toLowerCase() === "svg") {
-          thumb.appendChild(document.importNode(doc.documentElement, true));
+          thumb.appendChild(activeDocument.importNode(doc.documentElement, true));
         }
       }
 

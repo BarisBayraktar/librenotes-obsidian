@@ -17,7 +17,6 @@ import {
   TEXT_HIGHLIGHT_COLORS,
   getParagraphs,
   measureRichTextHeight,
-  paragraphIsBold,
   paragraphScale,
   paragraphsToPlainText,
 } from "../canvas/RichText";
@@ -30,6 +29,24 @@ export interface RichTextEditorOptions {
   onDone: () => void;
 }
 
+/** A caret / selection end expressed in the paragraph model (not the DOM). */
+interface ModelPos {
+  para: number;
+  offset: number;
+}
+
+interface ModelSelection {
+  start: ModelPos;
+  end: ModelPos;
+}
+
+interface HistoryEntry {
+  paragraphs: string;
+  selection: ModelSelection | null;
+}
+
+type BoolRunProp = "bold" | "italic" | "underline" | "strike";
+
 const BOX_FILLS: readonly { label: string; color: string }[] = [
   { label: "None", color: "transparent" },
   { label: "Paper", color: "#fffdf5" },
@@ -40,6 +57,20 @@ const BOX_FILLS: readonly { label: string; color: string }[] = [
   { label: "Lilac", color: "#ede9fe" },
   { label: "Slate", color: "#1e293b" },
 ];
+
+const NBSP_RE = /\u00a0/g;
+const ZWSP_RE = /\u200b/g;
+const WORD_CHAR_RE = /[\p{L}\p{N}_'-]/u;
+const HISTORY_LIMIT = 100;
+
+/** Normalizes DOM text exactly the same way for serialization and caret mapping. */
+function normalizeText(text: string): string {
+  return text.replace(NBSP_RE, " ").replace(ZWSP_RE, "");
+}
+
+function isElement(node: Node | null | undefined): node is HTMLElement {
+  return !!node && node.nodeType === Node.ELEMENT_NODE;
+}
 
 function rgbToHex(value: string): string | undefined {
   const v = value.trim();
@@ -64,20 +95,76 @@ function isLightColor(hex: string): boolean {
   return 0.299 * r + 0.587 * g + 0.114 * b > 170;
 }
 
+function paragraphLength(p: RichTextParagraph): number {
+  let n = 0;
+  for (const r of p.runs) n += r.text.length;
+  return n;
+}
+
+function sameRunStyle(a: RichTextRun, b: RichTextRun): boolean {
+  return (
+    !!a.bold === !!b.bold &&
+    !!a.italic === !!b.italic &&
+    !!a.underline === !!b.underline &&
+    !!a.strike === !!b.strike &&
+    a.color === b.color &&
+    a.highlight === b.highlight
+  );
+}
+
+function mergeRuns(runs: RichTextRun[]): RichTextRun[] {
+  const out: RichTextRun[] = [];
+  for (const r of runs) {
+    if (!r.text) continue;
+    const prev = out[out.length - 1];
+    if (prev && sameRunStyle(prev, r)) prev.text += r.text;
+    else out.push({ ...r });
+  }
+  return out;
+}
+
+/** Splits a paragraph's runs so that `offset` falls on a run boundary; returns the boundary index. */
+function splitRunsAt(p: RichTextParagraph, offset: number): number {
+  let pos = 0;
+  for (let i = 0; i < p.runs.length; i++) {
+    const r = p.runs[i];
+    const end = pos + r.text.length;
+    if (offset === pos) return i;
+    if (offset < end) {
+      const left: RichTextRun = { ...r, text: r.text.slice(0, offset - pos) };
+      const right: RichTextRun = { ...r, text: r.text.slice(offset - pos) };
+      p.runs.splice(i, 1, left, right);
+      return i + 1;
+    }
+    pos = end;
+  }
+  return p.runs.length;
+}
+
+function comparePos(a: ModelPos, b: ModelPos): number {
+  return a.para !== b.para ? a.para - b.para : a.offset - b.offset;
+}
+
 /**
  * OneNote-style WYSIWYG text editor mounted inside the inline editor card.
- * Edits are serialized into `TextElement.paragraphs` (+ a plain-text `content` mirror)
- * which PageRenderer draws on the canvas with identical formatting.
+ *
+ * Typing uses the native contenteditable; every formatting command is applied to the
+ * paragraph model (`TextElement.paragraphs`) and re-rendered, so no deprecated
+ * `document.execCommand` is involved and the canvas renderer always matches the editor.
  */
 export class RichTextEditor {
   readonly editable: HTMLDivElement;
-  private savedRange: Range | null = null;
+  private savedSelection: ModelSelection | null = null;
   private lastHighlight = TEXT_HIGHLIGHT_COLORS[0].color;
   private lastTextColor = "#dc2626";
   private readonly onSelectionChange = () => this.captureSelection();
   private readonly ribbon: HTMLDivElement;
-  private styleSelect!: HTMLSelectElement;
-  private stateButtons: { cmd: string; btn: HTMLButtonElement }[] = [];
+  private styleSelect: HTMLSelectElement | null = null;
+  private readonly stateButtons: { prop: BoolRunProp; btn: HTMLButtonElement }[] = [];
+  private undoStack: HistoryEntry[] = [];
+  private redoStack: HistoryEntry[] = [];
+  private lastCommitted: HistoryEntry;
+  private typingBurstTimer: number | null = null;
 
   constructor(
     private readonly host: HTMLElement,
@@ -90,33 +177,27 @@ export class RichTextEditor {
       attr: { contenteditable: "true", spellcheck: "true", role: "textbox", "aria-multiline": "true" },
     });
     this.buildRibbon();
-    this.loadContent();
+    this.renderModel(getParagraphs(this.el));
     this.applyElementLook();
+    this.lastCommitted = { paragraphs: JSON.stringify(getParagraphs(this.el)), selection: null };
 
-    this.editable.addEventListener("input", () => this.commit());
+    this.editable.addEventListener("beforeinput", (ev) => this.onBeforeInput(ev));
+    this.editable.addEventListener("input", () => this.onInput());
     this.editable.addEventListener("keydown", (ev) => this.onKeyDown(ev));
     this.editable.addEventListener("click", (ev) => this.onClick(ev));
     this.editable.addEventListener("paste", (ev) => this.onPaste(ev));
-    document.addEventListener("selectionchange", this.onSelectionChange);
+    activeDocument.addEventListener("selectionchange", this.onSelectionChange);
   }
 
   focus(): void {
     this.editable.focus();
-    const sel = window.getSelection();
-    if (sel && this.editable.lastChild) {
-      const r = document.createRange();
-      r.selectNodeContents(this.editable);
-      r.collapse(false);
-      sel.removeAllRanges();
-      sel.addRange(r);
-    }
+    const paragraphs = this.serialize();
+    const last = paragraphs.length - 1;
+    const end: ModelPos = { para: last, offset: paragraphLength(paragraphs[last]) };
+    this.setDomSelection({ start: end, end });
   }
 
   // ─── Ribbon ────────────────────────────────────────────────────────────────
-
-  private noFocusSteal(btn: HTMLElement): void {
-    btn.addEventListener("mousedown", (e) => e.preventDefault());
-  }
 
   private btn(parent: HTMLElement, label: string, title: string, fn: () => void, extraCls = ""): HTMLButtonElement {
     const b = parent.createEl("button", {
@@ -124,12 +205,19 @@ export class RichTextEditor {
       text: label,
       attr: { type: "button", title, "aria-label": title },
     });
-    this.noFocusSteal(b);
+    // Keep focus (and the text selection) in the editor while clicking ribbon buttons
+    b.addEventListener("mousedown", (e) => e.preventDefault());
     b.addEventListener("click", (e) => {
       e.preventDefault();
       fn();
     });
     return b;
+  }
+
+  private dot(parent: HTMLElement, color: string, title: string, fn: () => void): HTMLButtonElement {
+    const d = this.btn(parent, "", title, fn, "ln-rich-dot");
+    d.setCssProps({ "--ln-dot-color": color });
+    return d;
   }
 
   private group(row: HTMLElement): HTMLDivElement {
@@ -149,6 +237,7 @@ export class RichTextEditor {
     }
     fontSel.value = this.el.fontFamily || "sans-serif";
     fontSel.addEventListener("change", () => {
+      this.pushHistory();
       this.el.fontFamily = fontSel.value;
       this.applyElementLook();
       this.commit();
@@ -161,6 +250,7 @@ export class RichTextEditor {
     for (const sz of sizes) sizeSel.createEl("option", { value: String(sz), text: String(sz) });
     sizeSel.value = String(this.el.fontSize);
     sizeSel.addEventListener("change", () => {
+      this.pushHistory();
       this.el.fontSize = parseInt(sizeSel.value, 10) || 15;
       this.applyElementLook();
       this.commit();
@@ -168,68 +258,69 @@ export class RichTextEditor {
 
     // Inline formatting
     const fmtG = this.group(row1);
-    const stateBtn = (label: string, title: string, cmd: string, cls: string) => {
-      const b = this.btn(fmtG, label, title, () => this.exec(cmd), cls);
-      this.stateButtons.push({ cmd, btn: b });
+    const stateBtn = (label: string, title: string, prop: BoolRunProp, cls: string) => {
+      const b = this.btn(fmtG, label, title, () => this.toggleRunProp(prop), cls);
+      this.stateButtons.push({ prop, btn: b });
     };
     stateBtn("B", "Bold (Ctrl+B)", "bold", "is-bold");
     stateBtn("I", "Italic (Ctrl+I)", "italic", "is-italic");
     stateBtn("U", "Underline (Ctrl+U)", "underline", "is-underline");
-    stateBtn("S", "Strikethrough (Ctrl+-)", "strikeThrough", "is-strike");
+    stateBtn("S", "Strikethrough (Ctrl+-)", "strike", "is-strike");
 
     // Highlighter
     const hlG = this.group(row1);
     hlG.addClass("ln-rich-swatches");
-    const hlMain = this.btn(hlG, "ab", "Highlight (Ctrl+Alt+H)", () => this.highlight(this.lastHighlight), "ln-rich-hl-main");
-    hlMain.style.setProperty("--ln-hl", this.lastHighlight);
+    const hlMain = this.btn(hlG, "ab", "Highlight (Ctrl+Alt+H)", () => this.setRunColor("highlight", this.lastHighlight), "ln-rich-hl-main");
+    hlMain.setCssProps({ "--ln-hl": this.lastHighlight });
     for (const hl of TEXT_HIGHLIGHT_COLORS) {
-      const dot = this.btn(hlG, "", `Highlight ${hl.label}`, () => {
+      this.dot(hlG, hl.color, `Highlight ${hl.label}`, () => {
         this.lastHighlight = hl.color;
-        hlMain.style.setProperty("--ln-hl", hl.color);
-        this.highlight(hl.color);
-      }, "ln-rich-dot");
-      dot.style.backgroundColor = hl.color;
+        hlMain.setCssProps({ "--ln-hl": hl.color });
+        this.setRunColor("highlight", hl.color);
+      });
     }
-    this.btn(hlG, "⌀", "Remove highlight", () => this.highlight(null), "ln-rich-dot is-none");
+    this.btn(hlG, "⌀", "Remove highlight", () => this.setRunColor("highlight", null), "ln-rich-dot is-none");
 
     // Text color
     const colG = this.group(row1);
     colG.addClass("ln-rich-swatches");
-    const colMain = this.btn(colG, "A", "Font color", () => this.exec("foreColor", this.lastTextColor), "ln-rich-color-main");
-    colMain.style.setProperty("--ln-fc", this.lastTextColor);
+    const colMain = this.btn(colG, "A", "Font color", () => this.setRunColor("color", this.lastTextColor), "ln-rich-color-main");
+    colMain.setCssProps({ "--ln-fc": this.lastTextColor });
     const flyout = colG.createDiv({ cls: "ln-rich-flyout" });
     this.btn(colG, "▾", "More font colors", () => flyout.toggleClass("is-open", !flyout.hasClass("is-open")), "ln-rich-caret");
     for (const c of TEXT_COLORS) {
-      const dot = this.btn(flyout, "", c, () => {
+      this.dot(flyout, c, c, () => {
         this.lastTextColor = c;
-        colMain.style.setProperty("--ln-fc", c);
-        this.exec("foreColor", c);
+        colMain.setCssProps({ "--ln-fc": c });
+        this.setRunColor("color", c);
         flyout.removeClass("is-open");
-      }, "ln-rich-dot");
-      dot.style.backgroundColor = c;
+      });
     }
+    this.btn(flyout, "Automatic", "Use the box's text color", () => {
+      this.setRunColor("color", null);
+      flyout.removeClass("is-open");
+    }, "ln-rich-auto-color");
     const customCol = flyout.createEl("input", {
       cls: "ln-rich-custom-color",
       attr: { type: "color", value: this.lastTextColor, title: "Custom color" },
     });
     customCol.addEventListener("change", () => {
       this.lastTextColor = customCol.value;
-      colMain.style.setProperty("--ln-fc", customCol.value);
-      this.restoreSelection();
-      this.exec("foreColor", customCol.value);
+      colMain.setCssProps({ "--ln-fc": customCol.value });
+      this.setRunColor("color", customCol.value);
       flyout.removeClass("is-open");
     });
 
     // Row 2: paragraph styles, lists, indent, align, box options
     const styleG = this.group(row2);
-    this.styleSelect = styleG.createEl("select", { cls: "ln-rich-select", attr: { title: "Paragraph style" } });
-    for (const st of PARAGRAPH_STYLES) this.styleSelect.createEl("option", { value: st.id, text: st.label });
-    this.styleSelect.addEventListener("change", () => {
-      this.restoreSelection();
-      const style = this.styleSelect.value as RichParagraphStyle;
-      this.forSelectedBlocks((b) => {
-        if (style === "normal") delete b.dataset.style;
-        else b.dataset.style = style;
+    const styleSelect = styleG.createEl("select", { cls: "ln-rich-select", attr: { title: "Paragraph style" } });
+    this.styleSelect = styleSelect;
+    for (const st of PARAGRAPH_STYLES) styleSelect.createEl("option", { value: st.id, text: st.label });
+    styleSelect.addEventListener("change", () => {
+      const style = styleSelect.value as RichParagraphStyle;
+      this.updateSelectedParagraphs((p) => {
+        if (style === "normal") delete p.style;
+        else p.style = style;
       });
       this.editable.focus();
     });
@@ -248,9 +339,9 @@ export class RichTextEditor {
       ["right", "≡⯈"],
     ] as const) {
       this.btn(alignG, glyph, `Align ${al}`, () =>
-        this.forSelectedBlocks((b) => {
-          if (al === "left") delete b.dataset.align;
-          else b.dataset.align = al;
+        this.updateSelectedParagraphs((p) => {
+          if (al === "left") delete p.align;
+          else p.align = al;
         }),
       );
     }
@@ -260,6 +351,7 @@ export class RichTextEditor {
     for (const v of [1, 1.15, 1.38, 1.6, 2]) spacing.createEl("option", { value: String(v), text: `↕ ${v}` });
     spacing.value = String(this.el.lineSpacing ?? 1.38);
     spacing.addEventListener("change", () => {
+      this.pushHistory();
       this.el.lineSpacing = parseFloat(spacing.value);
       this.applyElementLook();
       this.commit();
@@ -270,142 +362,417 @@ export class RichTextEditor {
       ? this.el.backgroundColor
       : "transparent";
     fillSel.addEventListener("change", () => {
+      this.pushHistory();
       this.el.backgroundColor = fillSel.value;
       this.applyElementLook();
       this.commit();
     });
-    this.btn(boxG, "⨯A", "Clear formatting", () => {
-      this.exec("removeFormat");
-      this.exec("hiliteColor", "transparent");
-      this.forSelectedBlocks((b) => {
-        delete b.dataset.style;
-        delete b.dataset.list;
-        delete b.dataset.checked;
-        delete b.dataset.indent;
-        delete b.dataset.align;
-      });
-    });
+    this.btn(boxG, "⨯A", "Clear formatting", () => this.clearFormatting());
   }
 
-  // ─── Commands ──────────────────────────────────────────────────────────────
+  // ─── Model ↔ DOM selection mapping ─────────────────────────────────────────
 
-  private exec(cmd: string, value?: string): void {
-    this.restoreSelection();
-    try {
-      document.execCommand("styleWithCSS", false, "true");
-      document.execCommand(cmd, false, value);
-    } catch {
-      // execCommand unsupported in this WebView; ignore gracefully
-    }
-    this.commit();
-  }
-
-  private highlight(color: string | null): void {
-    this.exec("hiliteColor", color ?? "transparent");
-  }
-
-  private captureSelection(): void {
-    if (!this.editable.isConnected) {
-      document.removeEventListener("selectionchange", this.onSelectionChange);
-      return;
-    }
-    const sel = window.getSelection();
-    if (!sel || sel.rangeCount === 0) return;
-    const r = sel.getRangeAt(0);
-    if (this.editable.contains(r.commonAncestorContainer)) {
-      this.savedRange = r.cloneRange();
-      this.refreshRibbonState();
-    }
-  }
-
-  private restoreSelection(): void {
-    const sel = window.getSelection();
-    if (!sel) return;
-    if (sel.rangeCount > 0 && this.editable.contains(sel.getRangeAt(0).commonAncestorContainer)) return;
-    if (this.savedRange) {
-      sel.removeAllRanges();
-      sel.addRange(this.savedRange);
-    } else {
-      this.focus();
-    }
-  }
-
-  private refreshRibbonState(): void {
-    for (const { cmd, btn } of this.stateButtons) {
-      let on = false;
-      try {
-        on = document.queryCommandState(cmd);
-      } catch {
-        on = false;
-      }
-      btn.toggleClass("is-active", on);
-    }
-    const block = this.selectedBlocks()[0];
-    if (block && this.styleSelect) this.styleSelect.value = block.dataset.style ?? "normal";
-  }
-
-  private blockOf(node: Node | null): HTMLElement | null {
-    let n: Node | null = node;
-    while (n && n.parentNode !== this.editable) n = n.parentNode;
-    return n instanceof HTMLElement ? n : null;
-  }
-
-  private selectedBlocks(): HTMLElement[] {
-    this.normalizeBlocks();
-    const sel = window.getSelection();
-    const range =
-      sel && sel.rangeCount > 0 && this.editable.contains(sel.getRangeAt(0).commonAncestorContainer)
-        ? sel.getRangeAt(0)
-        : this.savedRange;
-    if (!range) return [];
-    const start = this.blockOf(range.startContainer === this.editable
-      ? this.editable.childNodes[range.startOffset] ?? this.editable.lastChild
-      : range.startContainer);
-    const end = this.blockOf(range.endContainer === this.editable
-      ? this.editable.childNodes[Math.max(0, range.endOffset - 1)] ?? this.editable.lastChild
-      : range.endContainer);
-    if (!start) return [];
+  private blocks(): HTMLElement[] {
     const out: HTMLElement[] = [];
-    let cur: Element | null = start;
-    while (cur) {
-      if (cur instanceof HTMLElement) out.push(cur);
-      if (cur === end || !end) break;
-      cur = cur.nextElementSibling;
+    for (const child of Array.from(this.editable.children)) {
+      if (isElement(child)) out.push(child);
     }
     return out;
   }
 
-  private forSelectedBlocks(fn: (b: HTMLElement) => void): void {
-    const blocks = this.selectedBlocks();
-    if (blocks.length === 0) return;
-    for (const b of blocks) fn(b);
-    this.decorateBlocks();
+  private blockIndexOf(node: Node): number {
+    let n: Node | null = node;
+    while (n && n.parentNode !== this.editable) n = n.parentNode;
+    return n ? this.blocks().indexOf(n as HTMLElement) : -1;
+  }
+
+  private domPointToModel(container: Node, offset: number): ModelPos | null {
+    const blocks = this.blocks();
+    if (blocks.length === 0) return null;
+    if (container === this.editable) {
+      if (offset >= blocks.length) {
+        const last = blocks.length - 1;
+        return { para: last, offset: normalizeText(blocks[last].textContent ?? "").length };
+      }
+      return { para: Math.max(0, offset), offset: 0 };
+    }
+    const para = this.blockIndexOf(container);
+    if (para < 0) return null;
+    const range = activeDocument.createRange();
+    range.setStart(blocks[para], 0);
+    range.setEnd(container, offset);
+    return { para, offset: normalizeText(range.toString()).length };
+  }
+
+  private readDomSelection(): ModelSelection | null {
+    const sel = activeDocument.getSelection();
+    if (!sel || sel.rangeCount === 0) return null;
+    const range = sel.getRangeAt(0);
+    if (!this.editable.contains(range.commonAncestorContainer)) return null;
+    const start = this.domPointToModel(range.startContainer, range.startOffset);
+    const end = this.domPointToModel(range.endContainer, range.endOffset);
+    if (!start || !end) return null;
+    return comparePos(start, end) <= 0 ? { start, end } : { start: end, end: start };
+  }
+
+  private modelPointToDom(pos: ModelPos): { node: Node; offset: number } | null {
+    const blocks = this.blocks();
+    if (blocks.length === 0) return null;
+    const block = blocks[Math.max(0, Math.min(blocks.length - 1, pos.para))];
+    let remaining = pos.offset;
+    const walker = activeDocument.createTreeWalker(block, NodeFilter.SHOW_TEXT);
+    let lastText: Text | null = null;
+    for (let n = walker.nextNode(); n; n = walker.nextNode()) {
+      const text = n as Text;
+      const raw = text.data;
+      const len = normalizeText(raw).length;
+      if (remaining <= len) {
+        // Map the normalized offset back to a raw offset (skipping zero-width chars)
+        let rawI = 0;
+        let normI = 0;
+        while (rawI < raw.length && normI < remaining) {
+          if (raw[rawI] !== "\u200b") normI++;
+          rawI++;
+        }
+        return { node: text, offset: rawI };
+      }
+      remaining -= len;
+      lastText = text;
+    }
+    if (lastText) return { node: lastText, offset: lastText.data.length };
+    return { node: block, offset: 0 };
+  }
+
+  private setDomSelection(selection: ModelSelection): void {
+    const a = this.modelPointToDom(selection.start);
+    const b = this.modelPointToDom(selection.end);
+    const sel = activeDocument.getSelection();
+    if (!a || !b || !sel) return;
+    const range = activeDocument.createRange();
+    range.setStart(a.node, a.offset);
+    range.setEnd(b.node, b.offset);
+    sel.removeAllRanges();
+    sel.addRange(range);
+    this.savedSelection = selection;
+  }
+
+  private currentSelection(): ModelSelection | null {
+    return this.readDomSelection() ?? this.savedSelection;
+  }
+
+  private captureSelection(): void {
+    if (!this.editable.isConnected) {
+      activeDocument.removeEventListener("selectionchange", this.onSelectionChange);
+      return;
+    }
+    const sel = this.readDomSelection();
+    if (sel) {
+      this.savedSelection = sel;
+      this.refreshRibbonState();
+    }
+  }
+
+  // ─── Formatting commands (model based) ─────────────────────────────────────
+
+  /** Expands a collapsed caret to the word around it (OneNote behavior). */
+  private effectiveRange(paragraphs: RichTextParagraph[], sel: ModelSelection): ModelSelection | null {
+    if (comparePos(sel.start, sel.end) !== 0) return sel;
+    const p = paragraphs[sel.start.para];
+    if (!p) return null;
+    const text = p.runs.map((r) => r.text).join("");
+    let a = sel.start.offset;
+    let b = sel.start.offset;
+    while (a > 0 && WORD_CHAR_RE.test(text[a - 1])) a--;
+    while (b < text.length && WORD_CHAR_RE.test(text[b])) b++;
+    if (a === b) return null;
+    return { start: { para: sel.start.para, offset: a }, end: { para: sel.start.para, offset: b } };
+  }
+
+  /** Splits runs at the range boundaries and returns the runs inside the range. */
+  private runsInRange(paragraphs: RichTextParagraph[], range: ModelSelection): RichTextRun[] {
+    const out: RichTextRun[] = [];
+    for (let pi = range.start.para; pi <= range.end.para; pi++) {
+      const p = paragraphs[pi];
+      if (!p) continue;
+      const from = pi === range.start.para ? range.start.offset : 0;
+      const to = pi === range.end.para ? range.end.offset : paragraphLength(p);
+      if (to <= from) continue;
+      splitRunsAt(p, from);
+      splitRunsAt(p, to);
+      // After both splits every run lies entirely inside or outside [from, to)
+      let pos = 0;
+      for (const r of p.runs) {
+        const end = pos + r.text.length;
+        if (r.text && pos >= from && end <= to) out.push(r);
+        pos = end;
+      }
+    }
+    return out;
+  }
+
+  private applyToSelection(mutate: (runs: RichTextRun[]) => void): void {
+    const sel = this.currentSelection();
+    if (!sel) return;
+    const paragraphs = this.serialize();
+    const range = this.effectiveRange(paragraphs, sel);
+    if (!range) return;
+    const runs = this.runsInRange(paragraphs, range);
+    if (runs.length === 0) return;
+    this.pushHistory();
+    mutate(runs);
+    for (const p of paragraphs) p.runs = mergeRuns(p.runs);
+    this.renderModel(paragraphs);
     this.commit();
+    this.setDomSelection(sel);
+    this.refreshRibbonState();
+  }
+
+  private toggleRunProp(prop: BoolRunProp): void {
+    this.applyToSelection((runs) => {
+      const allOn = runs.every((r) => r[prop] === true);
+      for (const r of runs) {
+        if (allOn) delete r[prop];
+        else r[prop] = true;
+      }
+    });
+  }
+
+  private setRunColor(prop: "color" | "highlight", color: string | null): void {
+    this.applyToSelection((runs) => {
+      for (const r of runs) {
+        if (color) r[prop] = color;
+        else delete r[prop];
+      }
+    });
+  }
+
+  private clearFormatting(): void {
+    const sel = this.currentSelection();
+    if (!sel) return;
+    const paragraphs = this.serialize();
+    this.pushHistory();
+    const range = this.effectiveRange(paragraphs, sel);
+    if (range) {
+      for (const r of this.runsInRange(paragraphs, range)) {
+        delete r.bold;
+        delete r.italic;
+        delete r.underline;
+        delete r.strike;
+        delete r.color;
+        delete r.highlight;
+      }
+    }
+    for (let i = sel.start.para; i <= sel.end.para; i++) {
+      const p = paragraphs[i];
+      if (!p) continue;
+      delete p.style;
+      delete p.list;
+      delete p.checked;
+      delete p.indent;
+      delete p.align;
+    }
+    for (const p of paragraphs) p.runs = mergeRuns(p.runs);
+    this.renderModel(paragraphs);
+    this.commit();
+    this.setDomSelection(sel);
+  }
+
+  private updateSelectedParagraphs(fn: (p: RichTextParagraph) => void): void {
+    const sel = this.currentSelection();
+    if (!sel) return;
+    const paragraphs = this.serialize();
+    this.pushHistory();
+    for (let i = sel.start.para; i <= sel.end.para; i++) {
+      if (paragraphs[i]) fn(paragraphs[i]);
+    }
+    this.renderModel(paragraphs);
+    this.commit();
+    this.setDomSelection(sel);
+    this.refreshRibbonState();
   }
 
   private toggleList(kind: "bullet" | "number" | "check"): void {
-    const blocks = this.selectedBlocks();
-    const allOn = blocks.length > 0 && blocks.every((b) => b.dataset.list === kind);
-    this.forSelectedBlocks((b) => {
+    const sel = this.currentSelection();
+    if (!sel) return;
+    const paragraphs = this.serialize();
+    let allOn = true;
+    for (let i = sel.start.para; i <= sel.end.para; i++) {
+      if (paragraphs[i] && paragraphs[i].list !== kind) allOn = false;
+    }
+    this.updateSelectedParagraphs((p) => {
       if (allOn) {
-        delete b.dataset.list;
-        delete b.dataset.checked;
+        delete p.list;
+        delete p.checked;
       } else {
-        b.dataset.list = kind;
-        if (kind !== "check") delete b.dataset.checked;
+        p.list = kind;
+        if (kind !== "check") delete p.checked;
       }
     });
   }
 
   private indent(delta: number): void {
-    this.forSelectedBlocks((b) => {
-      const next = Math.max(0, Math.min(6, (parseInt(b.dataset.indent ?? "0", 10) || 0) + delta));
-      if (next === 0) delete b.dataset.indent;
-      else b.dataset.indent = String(next);
+    this.updateSelectedParagraphs((p) => {
+      const next = Math.max(0, Math.min(6, (p.indent ?? 0) + delta));
+      if (next === 0) delete p.indent;
+      else p.indent = next;
     });
   }
 
+  private refreshRibbonState(): void {
+    const sel = this.savedSelection;
+    if (!sel) return;
+    const paragraphs = this.serialize();
+    const state = (prop: BoolRunProp): boolean => {
+      if (comparePos(sel.start, sel.end) === 0) {
+        const p = paragraphs[sel.start.para];
+        if (!p) return false;
+        // Style of the character before the caret (or after it at the paragraph start)
+        let pos = 0;
+        for (const r of p.runs) {
+          const end = pos + r.text.length;
+          if ((sel.start.offset > pos && sel.start.offset <= end) || (sel.start.offset === 0 && pos === 0)) {
+            return r[prop] === true;
+          }
+          pos = end;
+        }
+        return false;
+      }
+      const clone = paragraphs.map((p) => ({ ...p, runs: p.runs.map((r) => ({ ...r })) }));
+      const runs = this.runsInRange(clone, sel);
+      return runs.length > 0 && runs.every((r) => r[prop] === true);
+    };
+    for (const { prop, btn } of this.stateButtons) btn.toggleClass("is-active", state(prop));
+    const p = paragraphs[sel.start.para];
+    if (p && this.styleSelect) this.styleSelect.value = p.style ?? "normal";
+  }
+
+  // ─── Text insertion (paste / Shift+Enter) ──────────────────────────────────
+
+  private insertPlainText(text: string): ModelPos | null {
+    const sel = this.currentSelection();
+    if (!sel) return null;
+    this.pushHistory();
+    const paragraphs = this.serialize();
+    const { start, end } = sel;
+
+    // Delete the selected range, joining the start and end paragraphs
+    const first = paragraphs[start.para];
+    const last = paragraphs[end.para];
+    if (!first || !last) return null;
+    const firstCut = splitRunsAt(first, start.offset);
+    const head = first.runs.slice(0, firstCut);
+    const tailIdx = splitRunsAt(last, end.offset);
+    const tail = last.runs.slice(tailIdx);
+    const styleRun: RichTextRun = head.length > 0 ? { ...head[head.length - 1], text: "" } : tail.length > 0 ? { ...tail[0], text: "" } : { text: "" };
+
+    const lines = text.replace(/\r\n?/g, "\n").split("\n");
+    const built: RichTextParagraph[] = [];
+    lines.forEach((line, i) => {
+      const runs: RichTextRun[] = [];
+      if (i === 0) runs.push(...head);
+      if (line) runs.push({ ...styleRun, text: line });
+      if (i === lines.length - 1) runs.push(...tail);
+      // New paragraphs keep the block formatting (list, indent, align) of the first one
+      const para: RichTextParagraph = { ...first, runs: mergeRuns(runs) };
+      if (i > 0) delete para.checked;
+      built.push(para);
+    });
+    paragraphs.splice(start.para, end.para - start.para + 1, ...built);
+
+    const caretPara = start.para + lines.length - 1;
+    const caretOffset = (lines.length === 1 ? start.offset : 0) + lines[lines.length - 1].length;
+    this.renderModel(paragraphs);
+    this.commit();
+    const caret = { para: caretPara, offset: caretOffset };
+    this.setDomSelection({ start: caret, end: caret });
+    return caret;
+  }
+
+  // ─── History (own stack; native undo cannot follow model re-renders) ───────
+
+  private snapshot(): HistoryEntry {
+    return { paragraphs: JSON.stringify(this.serialize()), selection: this.currentSelection() };
+  }
+
+  private pushHistory(): void {
+    this.undoStack.push(this.lastCommitted);
+    if (this.undoStack.length > HISTORY_LIMIT) this.undoStack.shift();
+    this.redoStack = [];
+  }
+
+  private restoreEntry(entry: HistoryEntry): void {
+    const paragraphs = JSON.parse(entry.paragraphs) as RichTextParagraph[];
+    this.renderModel(paragraphs);
+    this.commit();
+    if (entry.selection) this.setDomSelection(entry.selection);
+  }
+
+  private undo(): void {
+    const entry = this.undoStack.pop();
+    if (!entry) return;
+    this.redoStack.push(this.snapshot());
+    this.restoreEntry(entry);
+  }
+
+  private redo(): void {
+    const entry = this.redoStack.pop();
+    if (!entry) return;
+    this.undoStack.push(this.snapshot());
+    this.restoreEntry(entry);
+  }
+
+  // ─── Events ────────────────────────────────────────────────────────────────
+
+  private onInput(): void {
+    this.normalizeBlocksKeepingCaret();
+    // Group a burst of typing into a single undo step
+    if (this.typingBurstTimer === null) this.pushHistory();
+    else window.clearTimeout(this.typingBurstTimer);
+    this.typingBurstTimer = window.setTimeout(() => {
+      this.typingBurstTimer = null;
+    }, 700);
+    this.commit();
+  }
+
+  private onBeforeInput(ev: InputEvent): void {
+    switch (ev.inputType) {
+      case "historyUndo":
+        ev.preventDefault();
+        this.undo();
+        return;
+      case "historyRedo":
+        ev.preventDefault();
+        this.redo();
+        return;
+      case "formatBold":
+        ev.preventDefault();
+        this.toggleRunProp("bold");
+        return;
+      case "formatItalic":
+        ev.preventDefault();
+        this.toggleRunProp("italic");
+        return;
+      case "formatUnderline":
+        ev.preventDefault();
+        this.toggleRunProp("underline");
+        return;
+      case "formatStrikeThrough":
+        ev.preventDefault();
+        this.toggleRunProp("strike");
+        return;
+      case "insertLineBreak":
+      case "insertParagraph":
+        // Enter / Shift+Enter (incl. soft keyboards that skip keydown): new model paragraph
+        ev.preventDefault();
+        if (!ev.isComposing) this.handleEnter();
+        return;
+      default:
+        if (ev.inputType.startsWith("format")) ev.preventDefault();
+    }
+  }
+
   private onKeyDown(ev: KeyboardEvent): void {
+    if (ev.isComposing) return;
     const mod = ev.ctrlKey || ev.metaKey;
     if (ev.key === "Escape") {
       ev.preventDefault();
@@ -417,40 +784,30 @@ export class RichTextEditor {
       this.indent(ev.shiftKey ? -1 : 1);
       return;
     }
-    if (ev.key === "Enter" && !ev.shiftKey) {
-      const block = this.selectedBlocks()[0];
-      if (block && block.dataset.list && !(block.textContent ?? "").trim()) {
-        // Enter on an empty list item ends the list (OneNote / Word behavior)
-        ev.preventDefault();
-        delete block.dataset.list;
-        delete block.dataset.checked;
-        this.decorateBlocks();
-        this.commit();
-        return;
-      }
-      if (block && block.dataset.style && block.dataset.style !== "code" && block.dataset.style !== "quote") {
-        // After a heading, continue with a Normal paragraph
-        window.setTimeout(() => {
-          const nb = this.selectedBlocks()[0];
-          if (nb && nb !== block && !(nb.textContent ?? "").trim()) {
-            delete nb.dataset.style;
-            this.decorateBlocks();
-            this.commit();
-          }
-        }, 0);
-      }
+    if (ev.key === "Enter" && !mod) {
+      ev.preventDefault();
+      this.handleEnter();
+      return;
     }
     if (!mod) return;
     const k = ev.key.toLowerCase();
-    if (ev.altKey && k === "h") {
+    if (k === "z" && !ev.shiftKey) {
       ev.preventDefault();
-      this.highlight(this.lastHighlight);
+      this.undo();
+    } else if ((k === "z" && ev.shiftKey) || k === "y") {
+      ev.preventDefault();
+      this.redo();
+    } else if (ev.altKey && k === "h") {
+      ev.preventDefault();
+      this.setRunColor("highlight", this.lastHighlight);
     } else if (ev.altKey && (k === "1" || k === "2" || k === "3")) {
       ev.preventDefault();
       const style = `h${k}` as RichParagraphStyle;
-      this.forSelectedBlocks((b) => {
-        if (b.dataset.style === style) delete b.dataset.style;
-        else b.dataset.style = style;
+      const sel = this.currentSelection();
+      const current = sel ? this.serialize()[sel.start.para]?.style : undefined;
+      this.updateSelectedParagraphs((p) => {
+        if (current === style) delete p.style;
+        else p.style = style;
       });
     } else if (!ev.altKey && k === "1") {
       ev.preventDefault();
@@ -463,27 +820,56 @@ export class RichTextEditor {
       this.toggleList("number");
     } else if (k === "-") {
       ev.preventDefault();
-      this.exec("strikeThrough");
+      this.toggleRunProp("strike");
     } else if (k === "b" || k === "i" || k === "u") {
-      // native contenteditable handles these; refresh after
-      window.setTimeout(() => {
-        this.commit();
-        this.refreshRibbonState();
-      }, 0);
+      ev.preventDefault();
+      this.toggleRunProp(k === "b" ? "bold" : k === "i" ? "italic" : "underline");
+    }
+  }
+
+  /** Enter / Shift+Enter: split into a new model paragraph with OneNote list & heading rules. */
+  private handleEnter(): void {
+    const sel = this.currentSelection();
+    const before = this.serialize();
+    const p = sel ? before[sel.start.para] : undefined;
+    if (sel && p && p.list && paragraphLength(p) === 0 && comparePos(sel.start, sel.end) === 0) {
+      // Enter on an empty list item ends the list (OneNote / Word behavior)
+      this.updateSelectedParagraphs((para) => {
+        delete para.list;
+        delete para.checked;
+      });
+      return;
+    }
+    const caret = this.insertPlainText("\n");
+    if (!caret) return;
+    // Enter at the end of a heading/title continues with a Normal paragraph
+    const after = this.serialize();
+    const next = after[caret.para];
+    if (next && paragraphLength(next) === 0 && next.style && next.style !== "code" && next.style !== "quote") {
+      delete next.style;
+      this.renderModel(after);
+      this.commit();
+      this.setDomSelection({ start: caret, end: caret });
     }
   }
 
   private onClick(ev: MouseEvent): void {
-    const block = this.blockOf(ev.target as Node);
+    const target = ev.target as Node | null;
+    if (!target) return;
+    const para = this.blockIndexOf(target);
+    const block = this.blocks()[para];
     if (!block || block.dataset.list !== "check") return;
     const rect = block.getBoundingClientRect();
     const padLeft = parseFloat(getComputedStyle(block).paddingLeft) || 0;
-    if (ev.clientX - rect.left <= padLeft + 2) {
-      if (block.dataset.checked === "true") delete block.dataset.checked;
-      else block.dataset.checked = "true";
-      this.decorateBlocks();
-      this.commit();
-    }
+    if (ev.clientX - rect.left > padLeft + 2) return;
+    const paragraphs = this.serialize();
+    const p = paragraphs[para];
+    if (!p) return;
+    this.pushHistory();
+    if (p.checked) delete p.checked;
+    else p.checked = true;
+    this.renderModel(paragraphs);
+    this.commit();
   }
 
   private onPaste(ev: ClipboardEvent): void {
@@ -491,61 +877,79 @@ export class RichTextEditor {
     const text = ev.clipboardData?.getData("text/plain");
     if (text === undefined) return;
     ev.preventDefault();
-    try {
-      document.execCommand("insertText", false, text);
-    } catch {
-      // ignore
-    }
-    this.commit();
+    this.insertPlainText(text);
   }
 
-  // ─── DOM <-> model ─────────────────────────────────────────────────────────
+  // ─── DOM rendering & serialization ─────────────────────────────────────────
 
-  private loadContent(): void {
+  private renderModel(paragraphs: RichTextParagraph[]): void {
     this.editable.empty();
-    for (const para of getParagraphs(this.el)) {
+    for (const para of paragraphs.length > 0 ? paragraphs : [{ runs: [] }]) {
       const div = this.editable.createDiv();
       if (para.style && para.style !== "normal") div.dataset.style = para.style;
       if (para.list) div.dataset.list = para.list;
       if (para.checked) div.dataset.checked = "true";
       if (para.indent) div.dataset.indent = String(para.indent);
       if (para.align && para.align !== "left") div.dataset.align = para.align;
-      if (para.runs.length === 0 || para.runs.every((r) => !r.text)) {
+      const runs = para.runs.filter((r) => r.text);
+      if (runs.length === 0) {
         div.createEl("br");
         continue;
       }
-      for (const run of para.runs) {
-        const span = div.createSpan({ text: run.text });
-        if (run.bold) span.style.fontWeight = "700";
-        if (run.italic) span.style.fontStyle = "italic";
-        const deco = [run.underline ? "underline" : "", run.strike ? "line-through" : ""].filter(Boolean);
-        if (deco.length) span.style.textDecoration = deco.join(" ");
-        if (run.color) span.style.color = run.color;
-        if (run.highlight) span.style.backgroundColor = run.highlight;
+      for (const run of runs) {
+        // Underline + strikethrough together: nest spans (decorations propagate to descendants)
+        const parent = run.underline && run.strike ? div.createSpan({ cls: "ln-rt-underline" }) : div;
+        const span = parent.createSpan({ text: run.text });
+        if (run.bold) span.addClass("ln-rt-bold");
+        if (run.italic) span.addClass("ln-rt-italic");
+        if (run.underline && !run.strike) span.addClass("ln-rt-underline");
+        if (run.strike) span.addClass("ln-rt-strike");
+        if (run.color) {
+          span.addClass("ln-rt-color");
+          span.setCssProps({ "--ln-run-color": run.color });
+        }
+        if (run.highlight) {
+          span.addClass("ln-rt-hl");
+          span.setCssProps({ "--ln-run-hl": run.highlight });
+        }
       }
     }
-    if (!this.editable.firstChild) this.editable.createDiv().createEl("br");
     this.decorateBlocks();
   }
 
+  private normalizeBlocksKeepingCaret(): void {
+    const sel = activeDocument.getSelection();
+    const anchor = sel?.anchorNode ?? null;
+    const anchorOffset = sel?.anchorOffset ?? 0;
+    const focus = sel?.focusNode ?? null;
+    const focusOffset = sel?.focusOffset ?? 0;
+    if (!this.normalizeBlocks()) return;
+    // Re-parenting a node collapses live ranges onto its old parent; put the caret back
+    if (sel && anchor && focus && this.editable.contains(anchor) && this.editable.contains(focus)) {
+      sel.setBaseAndExtent(anchor, anchorOffset, focus, focusOffset);
+    }
+  }
+
   /** Wrap stray top-level nodes (Chrome sometimes leaves text / <br> at root) into block divs. */
-  private normalizeBlocks(): void {
+  private normalizeBlocks(): boolean {
+    let changed = false;
     let pending: Node[] = [];
     const flush = (before: Node | null) => {
       if (pending.length === 0) return;
-      const div = document.createElement("div");
+      changed = true;
+      const div = createDiv();
       this.editable.insertBefore(div, before);
       for (const n of pending) div.appendChild(n);
       pending = [];
     };
+    const blockTags = ["DIV", "P", "LI", "H1", "H2", "H3", "UL", "OL", "BLOCKQUOTE", "PRE"];
     for (const node of Array.from(this.editable.childNodes)) {
-      const isBlock =
-        node instanceof HTMLElement && ["DIV", "P", "LI", "H1", "H2", "H3", "UL", "OL", "BLOCKQUOTE", "PRE"].includes(node.tagName);
-      if (isBlock) {
+      if (isElement(node) && blockTags.includes(node.tagName)) {
         flush(node);
-        if (node instanceof HTMLElement && node.tagName !== "DIV") {
+        if (node.tagName !== "DIV") {
+          changed = true;
           // Convert foreign blocks to our div model
-          const div = document.createElement("div");
+          const div = createDiv();
           for (const [k, v] of Object.entries(node.dataset)) if (v !== undefined) div.dataset[k] = v;
           if (node.tagName === "H1") div.dataset.style = "h1";
           if (node.tagName === "H2") div.dataset.style = "h2";
@@ -558,34 +962,33 @@ export class RichTextEditor {
       }
     }
     flush(null);
+    return changed;
   }
 
   /** Visual block formatting inside the editor (mirrors the canvas renderer). */
   private decorateBlocks(): void {
     const base = this.editorFontPx();
     let num = 0;
-    for (const child of Array.from(this.editable.children)) {
-      if (!(child instanceof HTMLElement)) continue;
-      const style = child.dataset.style as RichParagraphStyle | undefined;
-      const list = child.dataset.list;
-      const indent = parseInt(child.dataset.indent ?? "0", 10) || 0;
+    for (const block of this.blocks()) {
+      const style = block.dataset.style as RichParagraphStyle | undefined;
+      const list = block.dataset.list;
+      const indent = parseInt(block.dataset.indent ?? "0", 10) || 0;
       const size = base * paragraphScale(style);
-      child.style.fontSize = `${size}px`;
-      child.style.fontWeight = paragraphIsBold(style) ? "700" : "";
-      child.style.fontStyle = style === "quote" ? "italic" : "";
-      child.style.fontFamily = style === "code" ? "ui-monospace, Menlo, Consolas, monospace" : "";
-      child.style.textAlign = child.dataset.align ?? "";
-      const markerW = list ? size * 1.35 : 0;
-      child.style.paddingLeft = `${indent * size * 1.4 + markerW + (style === "quote" ? 12 : 0)}px`;
-      child.style.setProperty("--ln-marker-left", `${indent * size * 1.4 + (style === "quote" ? 12 : 0)}px`);
+      const markerLeft = indent * size * 1.4 + (style === "quote" ? 12 : 0);
+      const pad = markerLeft + (list ? size * 1.35 : 0);
+      block.setCssProps({
+        "--ln-block-size": `${size}px`,
+        "--ln-block-pad": `${pad}px`,
+        "--ln-marker-left": `${markerLeft}px`,
+      });
       if (list === "number") {
         num++;
-        child.dataset.marker = `${num}.`;
+        block.dataset.marker = `${num}.`;
       } else {
         num = 0;
-        if (list === "bullet") child.dataset.marker = ["•", "◦", "▪"][indent % 3];
-        else if (list === "check") child.dataset.marker = child.dataset.checked === "true" ? "☑" : "☐";
-        else delete child.dataset.marker;
+        if (list === "bullet") block.dataset.marker = ["•", "◦", "▪"][indent % 3];
+        else if (list === "check") block.dataset.marker = block.dataset.checked === "true" ? "☑" : "☐";
+        else delete block.dataset.marker;
       }
     }
   }
@@ -598,125 +1001,86 @@ export class RichTextEditor {
     const fill = this.el.backgroundColor && this.el.backgroundColor !== "transparent" ? this.el.backgroundColor : null;
     const textColor = this.el.color || "#111827";
     const bg = fill ?? (isLightColor(textColor) ? "#1f2937" : "#fffef8");
-    this.editable.style.backgroundColor = bg;
-    this.editable.style.color = textColor;
-    this.editable.style.fontFamily = this.el.fontFamily || "sans-serif";
-    this.editable.style.lineHeight = String(this.el.lineSpacing ?? 1.38);
-    this.editable.style.fontWeight = this.el.bold ? "700" : "";
-    this.editable.style.fontStyle = this.el.italic ? "italic" : "";
+    this.editable.setCssProps({
+      "--ln-rt-bg": bg,
+      "--ln-rt-fg": textColor,
+      "--ln-rt-font": this.el.fontFamily || "sans-serif",
+      "--ln-rt-line": String(this.el.lineSpacing ?? 1.38),
+    });
+    this.editable.toggleClass("is-bold", !!this.el.bold);
+    this.editable.toggleClass("is-italic", !!this.el.italic);
     this.decorateBlocks();
   }
 
   private serialize(): RichTextParagraph[] {
-    this.normalizeBlocks();
     const baseColor = rgbToHex(getComputedStyle(this.editable).color);
     const paragraphs: RichTextParagraph[] = [];
 
-    for (const block of Array.from(this.editable.children)) {
-      if (!(block instanceof HTMLElement)) continue;
-      const makePara = (): RichTextParagraph => {
-        const p: RichTextParagraph = { runs: [] };
-        const st = block.dataset.style as RichParagraphStyle | undefined;
-        if (st && st !== "normal") p.style = st;
-        const list = block.dataset.list;
-        if (list === "bullet" || list === "number" || list === "check") p.list = list;
-        if (block.dataset.checked === "true") p.checked = true;
-        const ind = parseInt(block.dataset.indent ?? "0", 10);
-        if (ind > 0) p.indent = ind;
-        const al = block.dataset.align;
-        if (al === "center" || al === "right") p.align = al;
-        return p;
-      };
-      let para = makePara();
-      const blockBold = paragraphIsBold(block.dataset.style as RichParagraphStyle | undefined);
+    for (const block of this.blocks()) {
+      const p: RichTextParagraph = { runs: [] };
+      const st = block.dataset.style as RichParagraphStyle | undefined;
+      if (st && st !== "normal") p.style = st;
+      const list = block.dataset.list;
+      if (list === "bullet" || list === "number" || list === "check") p.list = list;
+      if (block.dataset.checked === "true") p.checked = true;
+      const ind = parseInt(block.dataset.indent ?? "0", 10);
+      if (ind > 0) p.indent = ind;
+      const al = block.dataset.align;
+      if (al === "center" || al === "right") p.align = al;
 
-      const walk = (node: Node) => {
-        if (node.nodeType === Node.TEXT_NODE) {
-          const text = (node.textContent ?? "").replace(/ /g, " ").replace(/​/g, "");
-          if (!text) return;
-          const run = this.runStyleFor(node, block, baseColor, blockBold);
-          run.text = text;
-          para.runs.push(run);
-          return;
-        }
-        if (node instanceof HTMLElement && node.tagName === "BR") {
-          // A <br> that is not the trailing placeholder splits the paragraph (Shift+Enter)
-          const isTrailing = !node.nextSibling && node.parentNode === block;
-          if (!isTrailing) {
-            paragraphs.push(para);
-            para = makePara();
-            if (para.list === "number") para.list = undefined;
-          }
-          return;
-        }
-        for (const c of Array.from(node.childNodes)) walk(c);
-      };
-      for (const c of Array.from(block.childNodes)) walk(c);
-      paragraphs.push(para);
-    }
-
-    // Merge adjacent runs with identical styling
-    for (const p of paragraphs) {
-      const merged: RichTextRun[] = [];
-      for (const r of p.runs) {
-        const prev = merged[merged.length - 1];
-        if (
-          prev &&
-          !!prev.bold === !!r.bold &&
-          !!prev.italic === !!r.italic &&
-          !!prev.underline === !!r.underline &&
-          !!prev.strike === !!r.strike &&
-          prev.color === r.color &&
-          prev.highlight === r.highlight
-        ) {
-          prev.text += r.text;
-        } else merged.push({ ...r });
+      const walker = activeDocument.createTreeWalker(block, NodeFilter.SHOW_TEXT);
+      for (let n = walker.nextNode(); n; n = walker.nextNode()) {
+        const text = normalizeText(n.textContent ?? "");
+        if (!text) continue;
+        const run = this.runStyleFor(n, block, baseColor);
+        run.text = text;
+        p.runs.push(run);
       }
-      p.runs = merged;
+      p.runs = mergeRuns(p.runs);
+      paragraphs.push(p);
     }
-    // Drop trailing empty paragraphs beyond the first
-    while (paragraphs.length > 1 && paragraphs[paragraphs.length - 1].runs.length === 0 && !paragraphs[paragraphs.length - 1].list) {
-      paragraphs.pop();
-    }
+    if (paragraphs.length === 0) paragraphs.push({ runs: [] });
     return paragraphs;
   }
 
-  private runStyleFor(node: Node, block: HTMLElement, baseColor: string | undefined, blockBold: boolean): RichTextRun {
+  /** Reads run styling from our classes, plus inline styles/tags the browser may create while typing. */
+  private runStyleFor(node: Node, block: HTMLElement, baseColor: string | undefined): RichTextRun {
     const run: RichTextRun = { text: "" };
     let bold: boolean | undefined;
     let italic: boolean | undefined;
     let color: string | undefined;
     let highlight: string | undefined;
     let n: Node | null = node.parentNode;
-    while (n && n !== block && n instanceof HTMLElement) {
+    while (n && n !== block && isElement(n)) {
       const tag = n.tagName;
       const st = n.style;
       if (bold === undefined) {
-        if (tag === "B" || tag === "STRONG") bold = true;
+        if (n.hasClass("ln-rt-bold") || tag === "B" || tag === "STRONG") bold = true;
         else if (st.fontWeight) bold = st.fontWeight === "bold" || st.fontWeight === "bolder" || parseInt(st.fontWeight, 10) >= 600;
       }
       if (italic === undefined) {
-        if (tag === "I" || tag === "EM") italic = true;
+        if (n.hasClass("ln-rt-italic") || tag === "I" || tag === "EM") italic = true;
         else if (st.fontStyle) italic = st.fontStyle === "italic" || st.fontStyle === "oblique";
       }
       const deco = `${st.textDecoration} ${st.textDecorationLine}`;
-      if (tag === "U" || deco.includes("underline")) run.underline = true;
-      if (tag === "S" || tag === "STRIKE" || tag === "DEL" || deco.includes("line-through")) run.strike = true;
+      if (n.hasClass("ln-rt-underline") || tag === "U" || deco.includes("underline")) run.underline = true;
+      if (n.hasClass("ln-rt-strike") || tag === "S" || tag === "STRIKE" || tag === "DEL" || deco.includes("line-through")) {
+        run.strike = true;
+      }
       if (color === undefined) {
-        const c = st.color || (tag === "FONT" ? n.getAttribute("color") ?? "" : "");
+        const varColor = st.getPropertyValue("--ln-run-color").trim();
+        const c = varColor || st.color || (tag === "FONT" ? n.getAttribute("color") ?? "" : "");
         if (c) color = rgbToHex(c);
       }
       if (highlight === undefined) {
-        if (st.backgroundColor) {
-          const h = rgbToHex(st.backgroundColor);
-          highlight = h ?? "";
-        } else if (tag === "MARK") highlight = TEXT_HIGHLIGHT_COLORS[0].color;
+        const varHl = st.getPropertyValue("--ln-run-hl").trim();
+        if (varHl) highlight = rgbToHex(varHl) ?? "";
+        else if (st.backgroundColor) highlight = rgbToHex(st.backgroundColor) ?? "";
+        else if (tag === "MARK") highlight = TEXT_HIGHLIGHT_COLORS[0].color;
       }
       n = n.parentNode;
     }
-    // Bold coming only from a heading style is a paragraph property, not a run property
-    if (bold && !blockBold) run.bold = true;
-    if (bold === true && blockBold) run.bold = undefined;
+    if (bold) run.bold = true;
     if (italic) run.italic = true;
     if (color && color !== baseColor) run.color = color;
     if (highlight) run.highlight = highlight;
@@ -730,6 +1094,7 @@ export class RichTextEditor {
     this.el.content = paragraphsToPlainText(paragraphs);
     this.el.updatedAt = Date.now();
     this.el.height = Math.max(32, Math.ceil(measureRichTextHeight(this.el)));
+    this.lastCommitted = { paragraphs: JSON.stringify(paragraphs), selection: this.currentSelection() };
     this.opts.onChange();
   }
 }
