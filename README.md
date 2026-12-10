@@ -10,7 +10,7 @@
 
 **A libre, local-first handwritten notebook for Obsidian.**
 
-Noteshelf + Notability + OneNote — rebuilt as a free/libre, cross-platform Obsidian plugin that stores everything as open, documented files directly inside your vault. No mandatory account. No proprietary cloud. No telemetry. No silent network requests.
+A free/libre, cross-platform Obsidian plugin inspired by Noteshelf, Notability, and OneNote that stores everything as open, documented files directly inside your vault. No mandatory account. No proprietary cloud. No telemetry. No silent network requests.
 
 - **Canonical Repository:** [https://codefloe.com/BarisBayraktar/librenotes-obsidian](https://codefloe.com/BarisBayraktar/librenotes-obsidian)
 - **GitHub Mirror & Releases:** [https://github.com/BarisBayraktar/librenotes-obsidian](https://github.com/BarisBayraktar/librenotes-obsidian)
