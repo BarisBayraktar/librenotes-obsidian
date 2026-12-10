@@ -14,6 +14,10 @@ import { computeBBox } from "../utils/math";
 import { joinVaultPath, sanitizeFilename } from "../utils/sanitize";
 import type { Stroke, StrokePoint } from "../types/ink";
 
+/** Upper bounds on uncompressed archive contents (guards against zip bombs exhausting memory). */
+export const MAX_ARCHIVE_ENTRY_BYTES = 512 * 1024 * 1024;
+export const MAX_ARCHIVE_TOTAL_BYTES = 1024 * 1024 * 1024;
+
 export interface ImportReport {
   notebook: LoadedNotebook;
   detectedFormat:
@@ -189,10 +193,28 @@ export class ArchiveImporter {
     folder: string,
   ): Promise<ImportReport> {
     let files: Record<string, Uint8Array>;
+    let declaredTotal = 0;
+    let oversized: string | null = null;
     try {
-      files = unzipSync(bytes);
+      files = unzipSync(bytes, {
+        // Reject zip bombs before inflating: fflate reports each entry's declared size up front.
+        filter: (entry) => {
+          declaredTotal += entry.originalSize;
+          if (entry.originalSize > MAX_ARCHIVE_ENTRY_BYTES || declaredTotal > MAX_ARCHIVE_TOTAL_BYTES) {
+            oversized ??= entry.name;
+          }
+          return oversized === null;
+        },
+      });
     } catch (err) {
       throw new Error(`Invalid or corrupted ZIP archive "${filename}": ${err instanceof Error ? err.message : String(err)}`);
+    }
+    if (oversized !== null) {
+      throw new Error(
+        `Archive "${filename}" is too large to import safely (entry "${oversized}"; limit ${Math.round(
+          MAX_ARCHIVE_TOTAL_BYTES / (1024 * 1024),
+        )} MB uncompressed).`,
+      );
     }
 
     const keys = Object.keys(files).filter((k) => !k.endsWith("/") && !k.includes(".."));
@@ -228,10 +250,16 @@ export class ArchiveImporter {
         loaded.handle.metadata.pageOrder = [];
         loaded.handle.metadata.pageFiles = {};
         let pageNum = 1;
+        const usedNames = new Set<string>();
         for (const ik of inkKeys) {
           const parsed = parsePageData(strFromU8(files[ik]), { pageNumber: pageNum });
           parsed.data.pageNumber = pageNum;
-          const fname = ik.split("/").pop()!;
+          // Pages are stored flat; nested entries sharing a basename (pages/a/x.ink, pages/b/x.ink)
+          // must not overwrite each other, so de-duplicate the sanitized filename.
+          const stem = sanitizeFilename((ik.split("/").pop() ?? "").replace(/\.ink$/i, ""), `page-${pageNum}`);
+          let fname = `${stem}.ink`;
+          for (let n = 2; usedNames.has(fname.toLowerCase()); n++) fname = `${stem}-${n}.ink`;
+          usedNames.add(fname.toLowerCase());
           loaded.pages.push(parsed.data);
           loaded.handle.metadata.pageOrder.push(parsed.data.id);
           loaded.handle.metadata.pageFiles[parsed.data.id] = fname;

@@ -72,6 +72,8 @@ export interface StylusSettings {
   doubleTapZoom: boolean;
   /** Default stabilization / smoothing [0..1] */
   defaultSmoothing: number;
+  /** Show live on-canvas raw PointerEvent debugger for S Pen / Wacom troubleshooting */
+  showStylusDebugger?: boolean;
 }
 
 export type FolderIconId =
@@ -353,6 +355,7 @@ export const DEFAULT_SETTINGS: LibreNotesSettings = {
     touchUndoRedoGestures: true,
     doubleTapZoom: true,
     defaultSmoothing: 0.4,
+    showStylusDebugger: false,
   },
   autoIndexHandwriting: true,
   localAi: {

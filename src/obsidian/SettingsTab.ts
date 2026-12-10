@@ -665,6 +665,18 @@ function renderFilesSection(containerEl: HTMLElement, plugin: LibreNotesPlugin):
 
 function renderTroubleshootingSection(containerEl: HTMLElement, plugin: LibreNotesPlugin): void {
   new Setting(containerEl)
+    .setName("Stylus input debugger")
+    .setDesc(
+      "Show raw PointerEvent data and event history for S Pen / Wacom input on the canvas. No data leaves the device.",
+    )
+    .addToggle((toggle) =>
+      toggle.setValue(Boolean(plugin.settings.stylus.showStylusDebugger)).onChange(async (v) => {
+        plugin.settings.stylus.showStylusDebugger = v;
+        await plugin.saveSettings();
+      }),
+    );
+
+  new Setting(containerEl)
     .setName("Re-index offline search library")
     .setDesc("Rescans all notebooks in your vault to refresh full-text, tag, LaTeX, and handwriting search.")
     .addButton((btn) =>

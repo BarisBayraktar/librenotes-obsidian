@@ -873,8 +873,8 @@ export class LibraryView extends ItemView {
     appendIcon(favBtn, nb.metadata.isFavorite ? "star-filled" : "star", 14);
     favBtn.addEventListener("click", async (e) => {
       e.stopPropagation();
-      nb.metadata.isFavorite = !nb.metadata.isFavorite;
-      await this.plugin.store.saveMetadata(nb.dirPath, nb.metadata);
+      const favorite = !nb.metadata.isFavorite;
+      await this.plugin.store.updateMetadata(nb.dirPath, (m) => (m.isFavorite = favorite), nb.metadata);
       this.render();
     });
 
@@ -909,12 +909,11 @@ export class LibraryView extends ItemView {
       const thumb = await this.pdfImporter.renderPdfCoverThumbnail(bytes, 440);
       if (!thumb) return;
 
-      nb.metadata.cover = {
-        ...nb.metadata.cover,
-        style: "custom",
-        customImageDataUrl: thumb,
-      };
-      await this.plugin.store.saveMetadata(nb.dirPath, nb.metadata);
+      await this.plugin.store.updateMetadata(
+        nb.dirPath,
+        (m) => (m.cover = { ...m.cover, style: "custom", customImageDataUrl: thumb }),
+        nb.metadata,
+      );
       this.completedCoverBackfills.add(nb.dirPath);
 
       // Update live card DOM immediately if still mounted, or re-render if library refreshed

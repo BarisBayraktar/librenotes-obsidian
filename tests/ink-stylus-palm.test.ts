@@ -149,6 +149,372 @@ describe("StylusInputManager — S Pen, Wacom Pen & Multi-Layered Palm Rejection
     expect(tail2.kind).toBe("erase-override");
   });
 
+  it("still detects Wacom tail eraser (button === 5) after eraser-end hover latched the barrel", () => {
+    // Barrel mapped to lasso, so a misclassification would surface as a lasso override.
+    const mgr = new StylusInputManager({
+      ...DEFAULT_SETTINGS.stylus,
+      stylusPrimaryButtonAction: "lasso-hold",
+    });
+    // Wacom eraser end hovering reports buttons=32, pressure=0 (indistinguishable from S Pen barrel hover)
+    mgr.onPointerHover(makeInput({ pointerType: "pen", button: -1, buttons: 32, pressure: 0 }), 3000);
+    expect(mgr.getStateSnapshot().barrelDown).toBe(true);
+
+    const down = mgr.evaluatePointerDown(
+      makeInput({ pointerType: "pen", button: 5, buttons: 32, pressure: 0.5 }),
+      3050,
+    );
+    expect(down.kind).toBe("erase-override");
+    expect(down.reason).toBe("wacom-tail-eraser");
+  });
+
+  it("does not re-latch the barrel from the `button` field on release (button=2 means 'changed', not 'held')", () => {
+    const mgr = new StylusInputManager(DEFAULT_SETTINGS.stylus);
+    // Hover with S Pen barrel held (Chromium Android maps BUTTON_STYLUS_PRIMARY -> buttons & 2)
+    mgr.onPointerHover(makeInput({ pointerType: "pen", button: -1, buttons: 2, pressure: 0 }), 4000);
+    expect(mgr.getStateSnapshot().barrelDown).toBe(true);
+    // Barrel released while hovering: pointerup reports button=2 (the changed button), buttons=0
+    mgr.onPointerUp(makeInput({ pointerType: "pen", button: 2, buttons: 0, pressure: 0 }), 4100);
+    expect(mgr.getStateSnapshot().barrelDown).toBe(false);
+    // Normal stroke right after must draw, not erase
+    const next = mgr.evaluatePointerDown(makeInput({ pointerType: "pen", button: 0, buttons: 1, pressure: 0.5 }), 4300);
+    expect(next.kind).toBe("draw");
+
+    // Mid-stroke barrel release: pointermove has button=2, buttons=1 -> override must clear
+    mgr.evaluatePointerDown(makeInput({ pointerType: "pen", button: 0, buttons: 3, pressure: 0.5 }), 5000);
+    expect(
+      mgr.evaluateMidStrokeOverride(makeInput({ pointerType: "pen", button: 2, buttons: 1, pressure: 0.5 }), 5050),
+    ).toBeNull();
+  });
+
+  it("erases with S Pen barrel reported as buttons & 2 (hover press, then chorded nib contact)", () => {
+    const mgr = new StylusInputManager(DEFAULT_SETTINGS.stylus);
+    // Hover-only pointerdown for the barrel itself
+    expect(mgr.isPrimaryBarrelDown(makeInput({ pointerType: "pen", button: 2, buttons: 2, pressure: 0 }))).toBe(true);
+    mgr.onPointerHover(makeInput({ pointerType: "pen", button: 2, buttons: 2, pressure: 0 }), 6000);
+    // Nib lands while barrel held -> chorded pointermove buttons=3 routed to evaluatePointerDown
+    const contact = mgr.evaluatePointerDown(makeInput({ pointerType: "pen", button: 0, buttons: 3, pressure: 0.4 }), 6100);
+    expect(contact.kind).toBe("erase-override");
+    expect(contact.reason).toBe("primary-barrel");
+  });
+
+  it("Samsung quirk: side button reported as buttons=1 + pressure=0 while hovering erases on contact", () => {
+    const mgr = new StylusInputManager(DEFAULT_SETTINGS.stylus, { zeroPressureBarrelQuirk: true });
+    const hoverHeld = makeInput({ pointerType: "pen", button: 0, buttons: 1, pressure: 0 });
+    // Not treated as nib contact; counts as barrel held
+    expect(mgr.isPenContact(hoverHeld)).toBe(false);
+    expect(mgr.isPrimaryBarrelDown(hoverHeld)).toBe(true);
+    mgr.onPointerHover(hoverHeld, 7000);
+    mgr.onPointerHover({ ...hoverHeld, button: -1 }, 7100);
+    expect(mgr.getStateSnapshot().barrelDown).toBe(true);
+
+    // Nib lands: same pointer session, pressure rises, buttons still 1 -> eraser
+    const contact = makeInput({ pointerType: "pen", button: -1, buttons: 1, pressure: 0.5 });
+    expect(mgr.isPenContact(contact)).toBe(true);
+    const down = mgr.evaluatePointerDown(contact, 7300);
+    expect(down.kind).toBe("erase-override");
+    // Ambiguous pressured samples must not drop the latch mid-stroke
+    expect(mgr.evaluateMidStrokeOverride(contact, 7350)).toBe("eraser");
+    expect(mgr.getStateSnapshot().barrelDown).toBe(true);
+
+    // Nib lifts with button still held, then button released (pointerup buttons=0)
+    mgr.onPointerUp(hoverHeld, 7400);
+    expect(mgr.getStateSnapshot().barrelDown).toBe(true);
+    mgr.onPointerUp(makeInput({ pointerType: "pen", button: 0, buttons: 0, pressure: 0 }), 7500);
+    expect(mgr.getStateSnapshot().barrelDown).toBe(false);
+    expect(mgr.evaluatePointerDown(contact, 7700).kind).toBe("draw");
+  });
+
+  it("Samsung quirk: a normal stroke whose first sample has pressure 0 still draws", () => {
+    const mgr = new StylusInputManager(DEFAULT_SETTINGS.stylus, { zeroPressureBarrelQuirk: true });
+    mgr.onPointerHover(makeInput({ pointerType: "pen", button: 0, buttons: 1, pressure: 0 }), 8000);
+    // Pressured sample arrives a few ms later -> too soon to be a deliberate button hold
+    const down = mgr.evaluatePointerDown(makeInput({ pointerType: "pen", button: -1, buttons: 1, pressure: 0.4 }), 8008);
+    expect(down.kind).toBe("draw");
+  });
+
+  it("without the quirk (desktop / iPad), buttons=1 + pressure=0 is plain contact, not a barrel", () => {
+    const mgr = new StylusInputManager(DEFAULT_SETTINGS.stylus);
+    const sample = makeInput({ pointerType: "pen", button: 0, buttons: 1, pressure: 0 });
+    expect(mgr.isPenContact(sample)).toBe(true);
+    expect(mgr.isPrimaryBarrelButton(sample)).toBe(false);
+  });
+
+  it("Samsung quirk: S Pen nib reported as a finger touch right under the hover point erases", () => {
+    const mgr = new StylusInputManager(DEFAULT_SETTINGS.stylus, { zeroPressureBarrelQuirk: true });
+    const ev = (o: Record<string, unknown>) =>
+      ({
+        pointerId: 20, pointerType: "touch", clientX: 300, clientY: 400, pressure: 0.07,
+        tiltX: 0, tiltY: 0, twist: 0, width: 4, height: 4, button: 0, buttons: 1,
+        timeStamp: 0, isPrimary: true, ...o,
+      }) as unknown as PointerEvent;
+    // S Pen hovering at (300, 400)
+    mgr.onPointerHover(makeInput({ pointerType: "pen", buttons: 0, pressure: 0, clientX: 302, clientY: 398 }), 9000);
+
+    const down = mgr.extractSingleSample(ev({ type: "pointerdown" }), 9050);
+    expect(down.pointerType).toBe("pen");
+    expect(down.spenViaTouch).toBe(true);
+    expect(mgr.evaluatePointerDown(down, 9050).kind).toBe("erase-override");
+
+    // Moves of the same touch stay mapped to the pen with barrel held
+    const move = mgr.extractSamples(ev({ type: "pointermove", clientX: 320 }), 9080)[0];
+    expect(move.pointerType).toBe("pen");
+    expect(mgr.evaluateMidStrokeOverride(move, 9080)).toBe("eraser");
+
+    // Up releases the mapping; the next touch with that id is a finger again
+    const up = mgr.extractSingleSample(ev({ type: "pointerup", buttons: 0 }), 9100);
+    expect(up.pointerType).toBe("pen");
+    expect(up.buttons).toBe(0);
+    expect(mgr.extractSamples(ev({ type: "pointermove" }), 9110)[0].pointerType).toBe("touch");
+  });
+
+  it("Samsung quirk: a finger touch away from the hovering pen (or long after) stays a touch", () => {
+    const mgr = new StylusInputManager(DEFAULT_SETTINGS.stylus, { zeroPressureBarrelQuirk: true });
+    mgr.onPointerHover(makeInput({ pointerType: "pen", buttons: 0, pressure: 0, clientX: 100, clientY: 100 }), 10000);
+    const base = { pointerId: 30, pointerType: "touch", pressure: 0.5, buttons: 1, button: 0, type: "pointerdown" };
+    const far = mgr.extractSingleSample({ ...base, clientX: 600, clientY: 500 } as unknown as PointerEvent, 10050);
+    expect(far.pointerType).toBe("touch");
+    const late = mgr.extractSingleSample(
+      { ...base, pointerId: 31, clientX: 100, clientY: 100 } as unknown as PointerEvent,
+      10000 + 5000,
+    );
+    expect(late.pointerType).toBe("touch");
+    // Without the quirk (desktop / iPad) nothing is ever remapped
+    const plain = new StylusInputManager(DEFAULT_SETTINGS.stylus);
+    plain.onPointerHover(makeInput({ pointerType: "pen", buttons: 0, pressure: 0, clientX: 100, clientY: 100 }), 10000);
+    expect(
+      plain.extractSingleSample({ ...base, clientX: 100, clientY: 100 } as unknown as PointerEvent, 10010).pointerType,
+    ).toBe("touch");
+  });
+
+  it("Samsung quirk: with eraser-toggle, clicking the side button while hovering toggles, despite flicker", () => {
+    const mgr = new StylusInputManager(
+      { ...DEFAULT_SETTINGS.stylus, stylusPrimaryButtonAction: "eraser-toggle" },
+      { zeroPressureBarrelQuirk: true },
+    );
+    const hover = (buttons: number, t: number) =>
+      mgr.onPointerHover(makeInput({ pointerType: "pen", button: -1, buttons, pressure: 0 }), t);
+    hover(0, 1000);
+    // Press ~150ms, with a 1-sample flicker to btns=0 in the middle (seen in real S Pen logs)
+    hover(1, 1010);
+    hover(1, 1050);
+    hover(0, 1060); // flicker, shorter than the release debounce
+    hover(1, 1080);
+    hover(1, 1160);
+    hover(0, 1170); // real release
+    expect(mgr.getToggledOverride()).toBeNull(); // not confirmed until release is stable
+    hover(0, 1260);
+    expect(mgr.getToggledOverride()).toBe("eraser");
+    expect(mgr.getToggleVersion()).toBe(1);
+    // Next stroke erases without holding anything
+    expect(mgr.evaluatePointerDown(makeInput({ pointerType: "pen", buttons: 1, pressure: 0.5 }), 1400).kind).toBe(
+      "erase-override",
+    );
+    mgr.onPointerUp(makeInput({ pointerType: "pen", buttons: 0, pressure: 0 }), 1500);
+
+    // Click again -> back to pen
+    hover(1, 2000);
+    hover(1, 2100);
+    hover(0, 2110);
+    hover(0, 2300);
+    expect(mgr.getToggledOverride()).toBeNull();
+    expect(mgr.evaluatePointerDown(makeInput({ pointerType: "pen", buttons: 1, pressure: 0.5 }), 2400).kind).toBe("draw");
+  });
+
+  it("hover-click ignores long holds, single-sample glitches, and holds that touched the screen", () => {
+    const mgr = new StylusInputManager(
+      { ...DEFAULT_SETTINGS.stylus, stylusPrimaryButtonAction: "eraser-toggle" },
+      { zeroPressureBarrelQuirk: true },
+    );
+    const hover = (buttons: number, t: number) =>
+      mgr.onPointerHover(makeInput({ pointerType: "pen", button: -1, buttons, pressure: 0 }), t);
+    // Long hold (> 700ms)
+    hover(1, 1000);
+    hover(1, 2000);
+    hover(0, 2010);
+    hover(0, 2200);
+    // Single glitch sample
+    hover(1, 3000);
+    hover(0, 3010);
+    hover(0, 3200);
+    // Short press that included a contact
+    hover(1, 4000);
+    mgr.evaluatePointerDown(makeInput({ pointerType: "pen", buttons: 1, pressure: 0.5 }), 4050);
+    mgr.onPointerUp(makeInput({ pointerType: "pen", buttons: 0, pressure: 0 }), 4100);
+    hover(1, 4120);
+    hover(0, 4150);
+    hover(0, 4300);
+    expect(mgr.getToggledOverride()).toBeNull();
+    expect(mgr.getToggleVersion()).toBe(0);
+  });
+
+  it("Samsung quirk: hover barrel survives pointerrawupdate/pointermove disagreeing for one sample", () => {
+    const mgr = new StylusInputManager(DEFAULT_SETTINGS.stylus, { zeroPressureBarrelQuirk: true });
+    const hover = (buttons: number, t: number) =>
+      mgr.onPointerHover(makeInput({ pointerType: "pen", button: -1, buttons, pressure: 0 }), t);
+    hover(0, 1000);
+    hover(1, 1010); // pointerrawupdate: barrel pressed
+    expect(mgr.getStateSnapshot().lastTransition).toBe("barrel-down");
+    hover(0, 1016); // stale pointermove says released
+    expect(mgr.getStateSnapshot().barrelDown).toBe(true);
+    expect(mgr.getStateSnapshot().lastTransition).not.toBe("barrel-up");
+    hover(1, 1030);
+    expect(mgr.getStateSnapshot().barrelDown).toBe(true);
+    expect(mgr.getStateSnapshot().lastTransition).toBe("hover");
+    // A release that stays released is honoured
+    hover(0, 1040);
+    hover(0, 1200);
+    expect(mgr.getStateSnapshot().barrelDown).toBe(false);
+    expect(mgr.getStateSnapshot().lastTransition).toBe("barrel-up");
+  });
+
+  it("Samsung quirk: button held on the glass streams as zero-pressure hover right after the contact -> eraser drag", () => {
+    const mgr = new StylusInputManager(DEFAULT_SETTINGS.stylus, { zeroPressureBarrelQuirk: true });
+    const hover = (buttons: number, t: number) =>
+      mgr.onPointerHover(makeInput({ pointerType: "pen", button: -1, buttons, pressure: 0 }), t);
+    // Real log: short normal contact, pointerup, then btns=1 p=0 "hover" while the nib scribbles
+    expect(mgr.evaluatePointerDown(makeInput({ pointerType: "pen", buttons: 1, pressure: 0.27 }), 5000).kind).toBe("draw");
+    mgr.onPointerUp(makeInput({ pointerType: "pen", buttons: 0, pressure: 0 }), 5030);
+    mgr.onPointerLeave(makeInput({ pointerType: "pen", buttons: 0, pressure: 0 }), 5032); // Android noise
+    hover(1, 5040);
+    expect(mgr.isBarrelDragActive()).toBe(true);
+    for (let t = 5050; t <= 7500; t += 16) hover(1, t);
+    expect(mgr.isBarrelDragActive()).toBe(true);
+    expect(mgr.getToggleVersion()).toBe(0);
+    // Android's contextmenu: from here buttons reads 0 although the button is held and the nib moves.
+    // The recurring burst + contextmenu cycle keeps the drag alive.
+    for (let t = 7510; t <= 8200; t += 16) hover(0, t);
+    expect(mgr.isBarrelDragActive()).toBe(true);
+    hover(1, 8210); // burst
+    mgr.noteHoverBarrelContextMenu(8250);
+    for (let t = 8260; t <= 9000; t += 16) hover(0, t);
+    expect(mgr.isBarrelDragActive()).toBe(true);
+    // Button released: the cycle stops and the drag ends once the hold window lapses
+    for (let t = 9016; t <= 9300; t += 16) hover(0, t);
+    expect(mgr.isBarrelDragActive()).toBe(false);
+  });
+
+  it("Samsung quirk: button pressed first then pen over ink (no contact is ever reported) erases once the press is confirmed", () => {
+    const mgr = new StylusInputManager(DEFAULT_SETTINGS.stylus, { zeroPressureBarrelQuirk: true });
+    // A single short glitch sample is not a press
+    mgr.onPointerHover(makeInput({ pointerType: "pen", button: -1, buttons: 0, pressure: 0 }), 1000);
+    mgr.onPointerHover(makeInput({ pointerType: "pen", button: -1, buttons: 1, pressure: 0 }), 1100);
+    expect(mgr.isBarrelDragActive()).toBe(false);
+    mgr.onPointerHover(makeInput({ pointerType: "pen", button: -1, buttons: 0, pressure: 0 }), 1110);
+    for (let t = 1200; t <= 2500; t += 50) mgr.onPointerHover(makeInput({ pointerType: "pen", button: -1, buttons: 0, pressure: 0 }), t);
+    expect(mgr.isBarrelDragActive()).toBe(false);
+    // Held: burst lasting past the debounce -> erasing
+    mgr.onPointerHover(makeInput({ pointerType: "pen", button: -1, buttons: 1, pressure: 0 }), 3000);
+    mgr.onPointerHover(makeInput({ pointerType: "pen", button: -1, buttons: 1, pressure: 0 }), 3100);
+    expect(mgr.isBarrelDragActive()).toBe(true);
+    // Android's contextmenu alone also confirms the press
+    const viaMenu = new StylusInputManager(DEFAULT_SETTINGS.stylus, { zeroPressureBarrelQuirk: true });
+    viaMenu.onPointerHover(makeInput({ pointerType: "pen", button: -1, buttons: 0, pressure: 0 }), 1000);
+    viaMenu.noteHoverBarrelContextMenu(1010);
+    expect(viaMenu.isBarrelDragActive()).toBe(true);
+    // ...but with eraser-toggle a hover press is a click, never an erase drag
+    const toggle = new StylusInputManager(
+      { ...DEFAULT_SETTINGS.stylus, stylusPrimaryButtonAction: "eraser-toggle" },
+      { zeroPressureBarrelQuirk: true },
+    );
+    toggle.onPointerHover(makeInput({ pointerType: "pen", button: -1, buttons: 1, pressure: 0 }), 3000);
+    toggle.onPointerHover(makeInput({ pointerType: "pen", button: -1, buttons: 1, pressure: 0 }), 3100);
+    toggle.noteHoverBarrelContextMenu(3110);
+    expect(toggle.isBarrelDragActive()).toBe(false);
+    // A drag whose samples stop (pen left range) does not resume across the gap
+    mgr.evaluatePointerDown(makeInput({ pointerType: "pen", buttons: 1, pressure: 0.4 }), 3000);
+    mgr.onPointerUp(makeInput({ pointerType: "pen", buttons: 0, pressure: 0 }), 3020);
+    mgr.onPointerHover(makeInput({ pointerType: "pen", button: -1, buttons: 1, pressure: 0 }), 3030);
+    expect(mgr.isBarrelDragActive()).toBe(true);
+    mgr.onPointerHover(makeInput({ pointerType: "pen", button: -1, buttons: 1, pressure: 0 }), 4000);
+    expect(mgr.isBarrelDragActive()).toBe(false);
+    // Lasso/none actions never erase
+    const lasso = new StylusInputManager(
+      { ...DEFAULT_SETTINGS.stylus, stylusPrimaryButtonAction: "lasso-hold" },
+      { zeroPressureBarrelQuirk: true },
+    );
+    lasso.evaluatePointerDown(makeInput({ pointerType: "pen", buttons: 1, pressure: 0.4 }), 1000);
+    lasso.onPointerUp(makeInput({ pointerType: "pen", buttons: 0, pressure: 0 }), 1020);
+    lasso.onPointerHover(makeInput({ pointerType: "pen", button: -1, buttons: 1, pressure: 0 }), 1030);
+    expect(lasso.isBarrelDragActive()).toBe(false);
+  });
+
+  it("contextmenu during a pen contact means the side button is held -> eraser (but not a long-press)", () => {
+    const mgr = new StylusInputManager(DEFAULT_SETTINGS.stylus, { zeroPressureBarrelQuirk: true });
+    // Not in contact -> ignored
+    expect(mgr.onContactContextMenu(100, 30, 900)).toBeNull();
+    mgr.evaluatePointerDown(makeInput({ pointerType: "pen", buttons: 1, pressure: 0.3 }), 1000);
+    expect(mgr.onContactContextMenu(150, 2, 1150)).toBe("eraser"); // quick -> side button
+    mgr.onPointerUp(makeInput({ pointerType: "pen", buttons: 0, pressure: 0 }), 1300);
+    expect(mgr.getStateSnapshot().barrelDown).toBe(false);
+
+    mgr.evaluatePointerDown(makeInput({ pointerType: "pen", buttons: 1, pressure: 0.3 }), 2000);
+    expect(mgr.onContactContextMenu(600, 3, 2600)).toBeNull(); // still pen, long wait -> long-press
+    expect(mgr.onContactContextMenu(600, 40, 2600)).toBe("eraser"); // moved -> long-press impossible
+    mgr.onPointerUp(makeInput({ pointerType: "pen", buttons: 0, pressure: 0 }), 2700);
+
+    const noAction = new StylusInputManager({ ...DEFAULT_SETTINGS.stylus, stylusPrimaryButtonAction: "none" });
+    noAction.evaluatePointerDown(makeInput({ pointerType: "pen", buttons: 1, pressure: 0.3 }), 1000);
+    expect(noAction.onContactContextMenu(100, 20, 1100)).toBeNull();
+  });
+
+  it("Samsung quirk: holding the button (bursts + contextmenu, buttons=0 at contact) erases, never toggles", () => {
+    const mgr = new StylusInputManager(DEFAULT_SETTINGS.stylus, { zeroPressureBarrelQuirk: true });
+    const hover = (buttons: number, t: number) =>
+      mgr.onPointerHover(makeInput({ pointerType: "pen", button: -1, buttons, pressure: 0 }), t);
+    // Real log rhythm: burst, Android contextmenu, buttons drop to 0, next burst...
+    hover(0, 1000);
+    hover(1, 1100);
+    hover(1, 1200);
+    mgr.noteHoverBarrelContextMenu(1210);
+    hover(0, 1220);
+    hover(0, 1400);
+    hover(1, 1500);
+    mgr.noteHoverBarrelContextMenu(1560);
+    hover(0, 1570);
+    hover(0, 1900);
+    expect(mgr.getToggledOverride()).toBeNull(); // hold never flips a toggle
+    expect(mgr.getToggleVersion()).toBe(0);
+    expect(mgr.isBarrelArmed(1900)).toBe(true);
+    expect(mgr.getHoverState().primaryButtonHeld).toBe(true); // eraser ring stays up
+    // Nib lands: plain buttons=1 with pressure, no button bit at all
+    expect(mgr.evaluatePointerDown(makeInput({ pointerType: "pen", buttons: 1, pressure: 0.5 }), 2000).kind).toBe(
+      "erase-override",
+    );
+    mgr.onPointerUp(makeInput({ pointerType: "pen", buttons: 0, pressure: 0 }), 2400);
+    // Button released: the next stroke right away draws
+    hover(0, 2450);
+    expect(mgr.evaluatePointerDown(makeInput({ pointerType: "pen", buttons: 1, pressure: 0.5 }), 2600).kind).toBe("draw");
+    mgr.onPointerUp(makeInput({ pointerType: "pen", buttons: 0, pressure: 0 }), 2700);
+    // Evidence goes stale: no erase long after the last burst
+    hover(1, 3000);
+    hover(1, 3100);
+    hover(0, 3110);
+    hover(0, 4500);
+    expect(mgr.evaluatePointerDown(makeInput({ pointerType: "pen", buttons: 1, pressure: 0.5 }), 4500).kind).toBe("draw");
+  });
+
+  it("contextmenu alone (buttons never showed the press) arms the eraser for the next contact", () => {
+    const mgr = new StylusInputManager(DEFAULT_SETTINGS.stylus, { zeroPressureBarrelQuirk: true });
+    mgr.onPointerHover(makeInput({ pointerType: "pen", button: -1, buttons: 0, pressure: 0 }), 1000);
+    mgr.noteHoverBarrelContextMenu(1050);
+    expect(mgr.evaluatePointerDown(makeInput({ pointerType: "pen", buttons: 1, pressure: 0.5 }), 1300).kind).toBe(
+      "erase-override",
+    );
+    // Without the quirk (desktop), contextmenu never arms anything
+    const plain = new StylusInputManager(DEFAULT_SETTINGS.stylus);
+    plain.noteHoverBarrelContextMenu(1050);
+    expect(plain.evaluatePointerDown(makeInput({ pointerType: "pen", buttons: 1, pressure: 0.5 }), 1300).kind).toBe("draw");
+  });
+
+  it("without the quirk, eraser-hold does not toggle on hover click (hold works on those devices)", () => {
+    const mgr = new StylusInputManager(DEFAULT_SETTINGS.stylus);
+    mgr.onPointerHover(makeInput({ pointerType: "pen", button: -1, buttons: 2, pressure: 0 }), 1000);
+    mgr.onPointerHover(makeInput({ pointerType: "pen", button: -1, buttons: 2, pressure: 0 }), 1100);
+    mgr.onPointerHover(makeInput({ pointerType: "pen", button: -1, buttons: 0, pressure: 0 }), 1110);
+    mgr.onPointerHover(makeInput({ pointerType: "pen", button: -1, buttons: 0, pressure: 0 }), 1300);
+    expect(mgr.getToggledOverride()).toBeNull();
+  });
+
   it("handles Samsung S Pen side barrel button (buttons & 2 or buttons & 33) and Wacom secondary button", () => {
     const mgr = new StylusInputManager(DEFAULT_SETTINGS.stylus);
     // S Pen side button held during contact
@@ -156,10 +522,106 @@ describe("StylusInputManager — S Pen, Wacom Pen & Multi-Layered Palm Rejection
     expect(spenHold.kind).toBe("erase-override");
     expect(spenHold.reason).toBe("primary-barrel");
 
+    // S Pen hover-hold before touching screen (Android Chromium WebView pattern: hover buttons=32, then contact pressure>0)
+    mgr.onPointerHover(makeInput({ pointerType: "pen", buttons: 32, pressure: 0 }), 1010);
+    const spenAfterHover = mgr.evaluatePointerDown(
+      makeInput({ pointerType: "pen", buttons: 1, pressure: 0.45 }),
+      1400,
+    );
+    expect(spenAfterHover.kind).toBe("erase-override");
+    expect(spenAfterHover.reason).toBe("primary-barrel");
+
+    // Coalesced events with stripped buttons still inherit parent event buttons bitmask
+    const fakeParentEvent = {
+      pointerId: 7,
+      pointerType: "pen",
+      clientX: 50,
+      clientY: 60,
+      pressure: 0.5,
+      tiltX: 0,
+      tiltY: 0,
+      twist: 0,
+      width: 1,
+      height: 1,
+      button: 2,
+      buttons: 33,
+      timeStamp: 1500,
+      isPrimary: true,
+      getCoalescedEvents: () => [
+        {
+          pointerId: 7,
+          pointerType: "pen",
+          clientX: 48,
+          clientY: 58,
+          pressure: 0.4,
+          tiltX: 0,
+          tiltY: 0,
+          twist: 0,
+          width: 1,
+          height: 1,
+          button: -1,
+          buttons: 1,
+          timeStamp: 1495,
+          isPrimary: true,
+        },
+      ],
+    } as unknown as PointerEvent;
+    const extracted = mgr.extractSamples(fakeParentEvent);
+    expect(extracted[0].buttons & 32).toBe(32);
+    expect(extracted[0].button).toBe(2);
+
     // Wacom secondary barrel button -> lasso-hold
-    const wacomSec = mgr.evaluatePointerDown(makeInput({ pointerType: "pen", buttons: 4 }), 1050);
+    mgr.onPointerUp(makeInput({ pointerType: "pen", buttons: 0 }), 1510);
+    const wacomSec = mgr.evaluatePointerDown(makeInput({ pointerType: "pen", buttons: 4 }), 1550);
     expect(wacomSec.kind).toBe("lasso-override");
     expect(wacomSec.reason).toBe("secondary-barrel");
+  });
+
+  it("tracks full multi-step S Pen state sequence: hover -> barrel down -> nib down -> erase -> barrel up mid-stroke -> nib up", () => {
+    const mgr = new StylusInputManager(DEFAULT_SETTINGS.stylus);
+
+    // 1. Plain hover
+    mgr.onPointerHover(makeInput({ pointerType: "pen", buttons: 0, pressure: 0 }), 2000);
+    expect(mgr.getStateSnapshot().lastTransition).toBe("hover");
+    expect(mgr.getStateSnapshot().barrelDown).toBe(false);
+
+    // 2. Press S Pen side button while hovering (0x20 / 32)
+    mgr.onPointerHover(makeInput({ pointerType: "pen", buttons: 32, pressure: 0 }), 2050);
+    expect(mgr.getStateSnapshot().lastTransition).toBe("barrel-down");
+    expect(mgr.getStateSnapshot().barrelDown).toBe(true);
+    expect(mgr.getStateSnapshot().tailEraserActive).toBe(false);
+
+    // 3. Nib touches screen while side button still held (even if 0x20 arrives without bit 1!)
+    const contact = mgr.evaluatePointerDown(
+      makeInput({ pointerType: "pen", buttons: 32, pressure: 0.4 }),
+      2120,
+    );
+    expect(contact.kind).toBe("erase-override");
+    expect(contact.reason).toBe("primary-barrel");
+    expect(mgr.getStateSnapshot().nibDown).toBe(true);
+
+    // 4. Move while holding side button -> stays eraser
+    expect(
+      mgr.evaluateMidStrokeOverride(
+        makeInput({ pointerType: "pen", buttons: 33, pressure: 0.5 }),
+        2150,
+      ),
+    ).toBe("eraser");
+
+    // 5. Release side button while nib stays touching -> barrel-up transition, override clears
+    expect(
+      mgr.evaluateMidStrokeOverride(
+        makeInput({ pointerType: "pen", buttons: 1, pressure: 0.45 }),
+        2200,
+      ),
+    ).toBeNull();
+    expect(mgr.getStateSnapshot().lastTransition).toBe("barrel-up");
+    expect(mgr.getStateSnapshot().barrelDown).toBe(false);
+
+    // 6. Lift nib cleanly
+    mgr.onPointerUp(makeInput({ pointerType: "pen", buttons: 0, pressure: 0 }), 2250);
+    expect(mgr.getStateSnapshot().nibDown).toBe(false);
+    expect(mgr.getStateSnapshot().lastTransition).toBe("nib-up");
   });
 
   it("enforces all 4 layers of palm rejection (hover lock, cooldown, contact radius, pen-only mode)", () => {

@@ -71,6 +71,59 @@ describe("NotebookStore, Open Format & Trash/History", () => {
     expect(reloaded.pages).toHaveLength(2);
   });
 
+  it("never reports a missing page file when the page was trashed and a stale notebook.json still lists it", async () => {
+    const fs = new InMemoryFileSystemAdapter();
+    const store = new NotebookStore(fs, "Notebooks");
+    const loaded = await store.createNotebook({ title: "Stale", initialPageCount: 3 });
+    const dir = loaded.handle.dirPath;
+    // The Library cached the metadata while the notebook still had 3 pages...
+    const libraryCopy = (await store.listNotebooks()).find((h) => h.dirPath === dir)!;
+    expect(libraryCopy.metadata.pageOrder).toHaveLength(3);
+    // ...then page 3 was trashed in the canvas (003.ink moves to .trash/)
+    await store.trashPage(loaded.handle, loaded.pages, loaded.pages[2].id);
+    expect(await fs.exists(`${dir}/pages/003.ink`)).toBe(false);
+    // Favoriting from the Library no longer writes the stale page list back
+    await store.updateMetadata(dir, (m) => (m.isFavorite = true), libraryCopy.metadata);
+    expect(libraryCopy.metadata.pageOrder).toHaveLength(2);
+    expect(libraryCopy.metadata.isFavorite).toBe(true);
+
+    // Older builds already wrote the stale list: loading drops the trashed page instead of a blank one
+    const stale = JSON.parse(await fs.readText(`${dir}/notebook.json`));
+    const trash = await store.listTrash();
+    const trashedPage = parsePageData(await fs.readText(trash[0].trashPath)).data;
+    stale.pageOrder.push(trashedPage.id);
+    stale.pageFiles[trashedPage.id] = "003.ink";
+    await fs.writeText(`${dir}/notebook.json`, JSON.stringify(stale));
+
+    const reopened = await store.loadNotebook(dir);
+    expect(reopened.pages).toHaveLength(2);
+    expect(reopened.warnings.some((w) => w.includes("recreated empty placeholder"))).toBe(false);
+    // The repair is persisted: the next open is clean
+    const again = await store.loadNotebook(dir);
+    expect(again.warnings).toHaveLength(0);
+    expect(again.pages).toHaveLength(2);
+  });
+
+  it("re-attaches a page whose file was renamed (sync conflict copy) instead of a blank placeholder", async () => {
+    const fs = new InMemoryFileSystemAdapter();
+    const store = new NotebookStore(fs, "Notebooks");
+    const loaded = await store.createNotebook({ title: "Synced", initialPageCount: 3 });
+    const dir = loaded.handle.dirPath;
+    const p3 = loaded.pages[2];
+    p3.strokes.push(makeSampleStroke());
+    await store.savePage(loaded.handle, p3, loaded.pages);
+    // A sync tool renamed 003.ink
+    await fs.writeText(`${dir}/pages/003 (conflict).ink`, await fs.readText(`${dir}/pages/003.ink`));
+    await fs.remove(`${dir}/pages/003.ink`);
+
+    const reopened = await store.loadNotebook(dir);
+    expect(reopened.pages).toHaveLength(3); // not 4 (no duplicate) and not blank
+    expect(reopened.pages[2].id).toBe(p3.id);
+    expect(reopened.pages[2].strokes).toHaveLength(1);
+    expect(reopened.warnings.some((w) => w.includes("recreated empty placeholder"))).toBe(false);
+    expect((await store.loadNotebook(dir)).warnings).toHaveLength(0);
+  });
+
   it("recovers unsaved page automatically from crash recovery journal after simulated write failure", async () => {
     const fs = new InMemoryFileSystemAdapter();
     const store = new NotebookStore(fs, "Notebooks");

@@ -729,12 +729,18 @@ export class PageRenderer {
   ): void {
     ctx.save();
     const isEraser = hover.isEraserEnd || hover.primaryButtonHeld;
-    const r = Math.max(3, isEraser ? Math.max(8, brushRadius * 2) : brushRadius);
+    const r = Math.max(3, isEraser ? Math.max(10, brushRadius) : brushRadius);
     ctx.strokeStyle = isEraser ? "#ef4444" : "#3b82f6";
-    ctx.lineWidth = 1.2;
+    ctx.lineWidth = isEraser ? 1.5 : 1.2;
+    if (isEraser) {
+      ctx.fillStyle = "rgba(239, 68, 68, 0.12)";
+      ctx.setLineDash([4, 3]);
+    }
     ctx.beginPath();
     ctx.arc(pos.x, pos.y, r, 0, Math.PI * 2);
+    if (isEraser) ctx.fill();
     ctx.stroke();
+    ctx.setLineDash([]);
 
     // Tilt vector indicator for Wacom / S Pen calligraphy awareness
     if (Math.hypot(hover.tiltX, hover.tiltY) > 6) {

@@ -563,9 +563,37 @@ export class NotebookStore {
 
     const pages: PageData[] = [];
     let pageNum = 1;
+    let metadataRepaired = false;
+    const consumedFiles = new Set<string>();
+    const keptOrder: string[] = [];
+    let untrackedById: Map<string, string> | null = null;
+    let trashedPageIds: Set<string> | null = null;
     for (const pageId of metadata.pageOrder) {
-      const filename = metadata.pageFiles[pageId] ?? formatPageFilename(pageNum);
-      const pPath = joinVaultPath(pagesDir, filename);
+      let filename = metadata.pageFiles[pageId] ?? formatPageFilename(pageNum);
+      let pPath = joinVaultPath(pagesDir, filename);
+      if (!(await this.fs.exists(pPath))) {
+        // The page's file may live under another name (sync conflict copy, manual rename): match by id.
+        untrackedById ??= await this.indexUntrackedPageFiles(existingFiles.files, knownFiles);
+        const relocated = untrackedById.get(pageId);
+        if (relocated) {
+          warnings.push(`Page file ${filename} was missing; re-attached it from ${relocated}.`);
+          filename = relocated;
+          pPath = joinVaultPath(pagesDir, filename);
+          metadata.pageFiles[pageId] = filename;
+          consumedFiles.add(filename);
+          metadataRepaired = true;
+        } else {
+          // A stale notebook.json can list a page the user already moved to Trash: keep it deleted.
+          trashedPageIds ??= await this.trashedPageIdsFor(metadata.id);
+          if (trashedPageIds.has(pageId)) {
+            warnings.push(`Page file ${filename} is in Trash; removed the stale entry from the notebook.`);
+            delete metadata.pageFiles[pageId];
+            metadataRepaired = true;
+            continue;
+          }
+        }
+      }
+      keptOrder.push(pageId);
       if (await this.fs.exists(pPath)) {
         const raw = await this.fs.readText(pPath);
         const parsed: ParseResult<PageData> = parsePageData(raw, {
@@ -597,10 +625,12 @@ export class NotebookStore {
       pageNum++;
     }
 
+    if (metadataRepaired) metadata.pageOrder = keptOrder;
+
     // Salvage any untracked .ink files in pages/ (e.g. from sync conflict or manual copy)
     for (const fPath of existingFiles.files) {
       const name = fPath.split("/").pop() ?? "";
-      if (!name.endsWith(".ink") || knownFiles.has(name)) continue;
+      if (!name.endsWith(".ink") || knownFiles.has(name) || consumedFiles.has(name)) continue;
       try {
         const raw = await this.fs.readText(fPath);
         const parsed = parsePageData(raw, { pageNumber: pageNum });
@@ -666,6 +696,66 @@ export class NotebookStore {
   async saveMetadata(dirPath: string, metadata: NotebookMetadata): Promise<void> {
     metadata.updatedAt = Date.now();
     await this.fs.writeText(this.notebookMetadataPath(dirPath), JSON.stringify(metadata, null, 2));
+  }
+
+  /** Page id → filename for `.ink` files in pages/ that notebook.json does not reference. */
+  private async indexUntrackedPageFiles(
+    files: readonly string[],
+    knownFiles: ReadonlySet<string>,
+  ): Promise<Map<string, string>> {
+    const byId = new Map<string, string>();
+    for (const fPath of files) {
+      const name = fPath.split("/").pop() ?? "";
+      if (!name.endsWith(".ink") || knownFiles.has(name)) continue;
+      try {
+        const parsed = parsePageData(await this.fs.readText(fPath));
+        if (parsed.data.id && !byId.has(parsed.data.id)) byId.set(parsed.data.id, name);
+      } catch {
+        // Unreadable: left for the salvage pass
+      }
+    }
+    return byId;
+  }
+
+  /** Ids of this notebook's pages currently sitting in `.trash/`. */
+  private async trashedPageIdsFor(notebookId: string): Promise<Set<string>> {
+    const ids = new Set<string>();
+    try {
+      for (const entry of await this.listTrash()) {
+        if (entry.kind !== "page" || entry.parentNotebookId !== notebookId) continue;
+        if (!(await this.fs.exists(entry.trashPath))) continue;
+        try {
+          ids.add(parsePageData(await this.fs.readText(entry.trashPath)).data.id);
+        } catch {
+          // Unreadable trash file
+        }
+      }
+    } catch {
+      // No trash manifest
+    }
+    return ids;
+  }
+
+  /**
+   * Read-modify-write of `notebook.json` for callers holding a possibly stale copy (e.g. the Library's
+   * cached handles). Writing a stale copy wholesale would resurrect trashed pages (their files are gone)
+   * or drop newly added ones, so only the mutated fields are applied on top of what is on disk.
+   * The caller's copy is updated to the fresh result.
+   */
+  async updateMetadata(
+    dirPath: string,
+    mutate: (metadata: NotebookMetadata) => void,
+    cached?: NotebookMetadata,
+  ): Promise<NotebookMetadata> {
+    const metaPath = this.notebookMetadataPath(dirPath);
+    const fresh = (await this.fs.exists(metaPath))
+      ? parseNotebookMetadata(await this.fs.readText(metaPath), dirPath.split("/").pop() || "Notebook").data
+      : cached;
+    if (!fresh) throw new Error(`Notebook metadata not found: ${metaPath}`);
+    mutate(fresh);
+    await this.saveMetadata(dirPath, fresh);
+    if (cached && cached !== fresh) Object.assign(cached, fresh);
+    return fresh;
   }
 
   /**

@@ -4,7 +4,7 @@
  * SPDX-License-Identifier: GPL-3.0-or-later
  */
 
-import { ItemView, Notice, WorkspaceLeaf } from "obsidian";
+import { ItemView, Notice, Platform, WorkspaceLeaf } from "obsidian";
 import type LibreNotesPlugin from "../main";
 import type { LoadedNotebook } from "../notebook/NotebookStore";
 import type { BrushType, EraserMode, PenPreset, Point2D, Stroke, StrokeStyle } from "../types/ink";
@@ -78,6 +78,11 @@ export type ActiveTool =
 /**
  * Full LibreNotes Studio Canvas View — Noteshelf + Notability + OneNote UX inside Obsidian.
  */
+/** Stylus debugger history kept for Copy (the HUD itself only shows the last few lines). */
+const SPEN_DEBUG_LOG_MAX = 400;
+/** Android's S Pen secondary-click `contextmenu` counts as ours if the pen was active this recently. */
+const PEN_CONTEXTMENU_WINDOW_MS = 1500;
+
 export class CanvasView extends ItemView {
   private notebook: LoadedNotebook | null = null;
   private currentPageIndex = 0;
@@ -125,6 +130,18 @@ export class CanvasView extends ItemView {
   private insertTemplateCategory: "All" | TemplateMetadata["category"] = "All";
   private showStickerDrawer = false;
   private showPdfLinkOverlays = false;
+  private showSpenDebugHud = false;
+  private spenDebugEl: HTMLElement | null = null;
+  private spenDebugLiveEl: HTMLElement | null = null;
+  private spenDebugHistoryEl: HTMLElement | null = null;
+  private spenDebugLog: string[] = [];
+  private spenLastLogMs: number | null = null;
+  private spenSkippedSamples = 0;
+  private spenLastSignature = "";
+  /** Last StylusInputManager toggle version shown to the user (S Pen button click feedback). */
+  private stylusToggleSeen = 0;
+  /** Pending window-level drag/resize "up" handlers; run on close so listeners never leak. */
+  private readonly windowDragCleanups = new Set<() => void>();
   private readOnlyMode = false;
   private instructorMode = false;
   private instructorSpotlight = false;
@@ -180,6 +197,14 @@ export class CanvasView extends ItemView {
   private lastWorldPoint: Point2D | null = null;
   private pointerDownClientPos: Point2D | null = null;
   private pointerMovedDistance = 0;
+  /** Live pen contact bookkeeping, used to tell an S Pen side-button `contextmenu` from a long-press. */
+  private penContactStartMs = 0;
+  private penContactMaxDistPx = 0;
+  private activePointerIsPen = false;
+  /** The pen contact that just ended, so a Samsung button drag that follows it can wipe its ink blip. */
+  private lastPenContact: { endMs: number; durationMs: number; path: Point2D[] } | null = null;
+  /** Live Samsung button-held drag erase session (zero-pressure "hover" stream with the nib on glass). */
+  private barrelEraseLast: Point2D | null = null;
   private hoverWorldPos: Point2D | null = null;
   private draggingRuler = false;
   private rotatingRuler = false;
@@ -242,7 +267,10 @@ export class CanvasView extends ItemView {
     });
 
     this.strokeEngine.getPressureCurve().setGamma(plugin.settings.stylus.pressureGamma);
-    this.stylusManager = new StylusInputManager(plugin.settings.stylus);
+    this.stylusManager = new StylusInputManager(plugin.settings.stylus, {
+      // Samsung S Pen side button arrives as buttons=1 + pressure=0 in Android WebView
+      zeroPressureBarrelQuirk: Platform.isAndroidApp,
+    });
     this.undoManager = new UndoManager(plugin.settings.maxUndoSteps);
     this.mdConverter = new MarkdownConverter(plugin.recognizer);
 
@@ -332,6 +360,16 @@ export class CanvasView extends ItemView {
   async onOpen(): Promise<void> {
     this.registerDomEvent(window, "keydown", (ev: KeyboardEvent) => this.handleKeyDown(ev));
     this.registerDomEvent(window, "resize", () => this.resizeCanvas());
+    // Stylus debugger: record where press events land window-wide (capture phase), to spot a
+    // platform redirecting S Pen contacts away from the canvas. No-op unless the debugger is on.
+    for (const type of ["pointerdown", "touchstart", "mousedown", "contextmenu", "selectstart"] as const) {
+      this.registerDomEvent(window, type, (ev: Event) => this.logWindowEventForStylusDebug(ev), { capture: true });
+    }
+    // Samsung S Pen: pressing the side button while hovering makes Android fire a mouse `contextmenu`
+    // that lands on Obsidian's workspace, not the canvas. Keep it away from Obsidian.
+    this.registerDomEvent(window, "contextmenu", (ev: MouseEvent) => this.swallowHoverBarrelContextMenu(ev), {
+      capture: true,
+    });
     if (!this.notebook) {
       this.contentEl.empty();
       const empty = this.contentEl.createDiv({ cls: "ln-empty-state" });
@@ -346,6 +384,9 @@ export class CanvasView extends ItemView {
   }
 
   async onClose(): Promise<void> {
+    // End any in-flight element drag/resize so its window listeners are removed (and it autosaves)
+    for (const finish of [...this.windowDragCleanups]) finish();
+    this.windowDragCleanups.clear();
     await this.flushAutosave();
     this.audioEngine.destroy();
     this.videoRecorder.destroy();
@@ -932,6 +973,61 @@ export class CanvasView extends ItemView {
       this.calculatorPanel.mount(this.stageEl);
     }
 
+    // Optional S Pen / Stylus Live Hardware Transition Recorder HUD (controlled by Troubleshooting toggle or sliders bar)
+    const debugActive = this.showSpenDebugHud || Boolean(this.plugin.settings.stylus.showStylusDebugger);
+    if (debugActive) {
+      const hud = this.stageEl.createDiv({ cls: "ln-spen-debug-hud" });
+      this.spenDebugEl = hud;
+      const hudHead = hud.createDiv({ cls: "ln-spen-debug-head" });
+      hudHead.createSpan({ cls: "ln-spen-debug-title", text: "STYLUS DEBUG (Offline)" });
+      const hudBtns = hudHead.createDiv({ cls: "ln-spen-debug-btns" });
+
+      const copyBtn = hudBtns.createEl("button", {
+        cls: "ln-spen-debug-btn",
+        text: "Copy",
+        attr: { type: "button" },
+      });
+      copyBtn.addEventListener("pointerdown", (e) => e.stopPropagation());
+      copyBtn.addEventListener("click", (e) => {
+        e.stopPropagation();
+        const header = `librenotes-stylus-log zeroPressureBarrelQuirk=${this.stylusManager.isZeroPressureBarrelQuirkEnabled()}`;
+        const text = this.spenDebugLog.length
+          ? [header, ...this.spenDebugLog].join("\n")
+          : "No stylus events captured yet.";
+        if (navigator.clipboard && typeof navigator.clipboard.writeText === "function") {
+          void navigator.clipboard.writeText(text).then(() => new Notice("Copied S Pen log!"));
+        } else {
+          new Notice(text, 6000);
+        }
+      });
+
+      const clrBtn = hudBtns.createEl("button", {
+        cls: "ln-spen-debug-btn",
+        text: "Clear",
+        attr: { type: "button" },
+      });
+      clrBtn.addEventListener("pointerdown", (e) => e.stopPropagation());
+      clrBtn.addEventListener("click", (e) => {
+        e.stopPropagation();
+        this.spenDebugLog = [];
+        this.spenLastLogMs = null;
+        this.spenSkippedSamples = 0;
+        this.spenLastSignature = "";
+        this.renderSpenDebugLog();
+      });
+
+      this.spenDebugLiveEl = hud.createDiv({
+        cls: "ln-spen-debug-live",
+        text: "Hover, hold S Pen button, touch, move, release…",
+      });
+      this.spenDebugHistoryEl = hud.createDiv({ cls: "ln-spen-debug-history" });
+      this.renderSpenDebugLog();
+    } else {
+      this.spenDebugEl = null;
+      this.spenDebugLiveEl = null;
+      this.spenDebugHistoryEl = null;
+    }
+
     // Floating sleek Pen / Highlighter Studio Popover Card
     if (!this.readOnlyMode && this.showPenPopover) {
       this.renderPenCustomizerBar(this.stageEl);
@@ -1325,6 +1421,27 @@ export class CanvasView extends ItemView {
     palmBtn.addEventListener("click", async () => {
       this.plugin.settings.stylus.palmRejection = !this.plugin.settings.stylus.palmRejection;
       this.stylusManager.updateSettings(this.plugin.settings.stylus);
+      await this.plugin.saveSettings();
+      this.buildWorkspaceDom();
+      this.resizeCanvas();
+      this.scheduleRender();
+    });
+
+    // Live S Pen / Stylus Event Inspector toggle (synced with Settings -> Troubleshooting -> Stylus input debugger)
+    const debugOn = this.showSpenDebugHud || Boolean(this.plugin.settings.stylus.showStylusDebugger);
+    const spenDbgBtn = bar.createEl("button", {
+      cls: `ln-btn-sm ${debugOn ? "is-active" : ""}`,
+      attr: {
+        type: "button",
+        title: "Show live S Pen / Stylus hardware signal overlay on canvas",
+      },
+    });
+    appendIcon(spenDbgBtn, "bug", 14);
+    spenDbgBtn.createSpan({ text: "S Pen Debug" });
+    spenDbgBtn.addEventListener("click", async () => {
+      const next = !debugOn;
+      this.showSpenDebugHud = next;
+      this.plugin.settings.stylus.showStylusDebugger = next;
       await this.plugin.saveSettings();
       this.buildWorkspaceDom();
       this.resizeCanvas();
@@ -2624,15 +2741,41 @@ export class CanvasView extends ItemView {
   // ─── Pointer, S Pen, Wacom & Multi-Touch Handling ──────────────────────────
 
   private bindCanvasEvents(canvas: HTMLCanvasElement): void {
+    canvas.addEventListener("pointerover", (ev) => {
+      if (ev.pointerType === "pen") {
+        this.updateSpenDebugHud("pointerover", this.stylusManager.extractSingleSample(ev), true);
+      }
+    });
     canvas.addEventListener("pointerdown", (ev) => this.onPointerDown(ev));
     canvas.addEventListener("pointermove", (ev) => this.onPointerMove(ev));
+    canvas.addEventListener("pointerrawupdate" as keyof HTMLElementEventMap, (rawEv) => {
+      const ev = rawEv as PointerEvent;
+      if (ev.pointerType === "pen") {
+        const sample = this.stylusManager.extractSingleSample(ev);
+        // Only feed hover state while no stroke is active; mid-stroke button changes are handled
+        // by evaluateMidStrokeOverride() on pointermove (onPointerHover would reset nibDown).
+        if (
+          this.activePointerId === null &&
+          (this.stylusManager.isPrimaryBarrelButton(sample) || this.stylusManager.isWacomTailEraser(sample))
+        ) {
+          this.stylusManager.onPointerHover(sample);
+        }
+        this.updateSpenDebugHud("pointerrawupdate", sample);
+      }
+    });
     canvas.addEventListener("pointerup", (ev) => this.onPointerUp(ev));
     canvas.addEventListener("pointercancel", (ev) => this.onPointerUp(ev));
     canvas.addEventListener("pointerleave", (ev) => {
-      const sample = this.stylusManager.extractSamples(ev)[0];
+      const sample = this.stylusManager.extractSingleSample(ev);
       this.stylusManager.onPointerLeave(sample);
+      if (!this.stylusManager.isBarrelDragActive()) this.endBarrelDragErase(this.getCurrentPage());
       this.hoverWorldPos = null;
       this.scheduleRender();
+    });
+    // Suppress right-click / auxclick / non-primary mouse events so S Pen & Wacom barrel buttons never trigger OS popups
+    canvas.addEventListener("auxclick", (ev) => ev.preventDefault());
+    canvas.addEventListener("mousedown", (ev) => {
+      if (ev.button !== 0) ev.preventDefault();
     });
     canvas.addEventListener(
       "wheel",
@@ -2659,7 +2802,81 @@ export class CanvasView extends ItemView {
       { passive: false },
     );
     // Suppress right-click menu on canvas so Wacom/S Pen barrel button works cleanly without popup clutter
-    canvas.addEventListener("contextmenu", (ev) => ev.preventDefault());
+    canvas.addEventListener("contextmenu", (ev) => {
+      ev.preventDefault();
+      this.onCanvasContextMenu();
+    });
+  }
+
+  /**
+   * A `contextmenu` during a live pen contact = S Pen side button held (Android WebView never puts it
+   * in `buttons`). Turn the contact into the button's eraser/lasso, wiping the ink it already laid.
+   */
+  private onCanvasContextMenu(): void {
+    if (this.activePointerId === null) {
+      this.noteHoverBarrelContextMenu();
+      return;
+    }
+    if (this.readOnlyMode || !this.activePointerIsPen) return;
+    if (this.tempOverrideTool !== null) return;
+    const stroke = this.strokeEngine.getActiveStroke();
+    const page = this.getCurrentPage();
+    if (!stroke || !page) return; // only ink strokes convert; other tools keep their gesture
+    const override = this.stylusManager.onContactContextMenu(
+      Date.now() - this.penContactStartMs,
+      this.penContactMaxDistPx,
+    );
+    if (this.isStylusDebugEnabled()) this.pushSpenDebugLine(`ctxmenu     → ${override ?? "long-press (ignored)"}`);
+    if (!override) return;
+
+    const path: Point2D[] = stroke.points.map((p) => ({ x: p.x, y: p.y }));
+    this.strokeEngine.cancelStroke();
+    this.clearHoldToSnapTimer();
+    this.tempOverrideTool = override;
+    if (override === "eraser") {
+      this.pendingEraseRemoved = [];
+      this.pendingEraseAdded = [];
+      for (let i = 0; i < path.length; i++) {
+        this.applyEraserSegment(page, path[Math.max(0, i - 1)], path[i]);
+      }
+    } else if (path.length > 0) {
+      this.lassoTool.clearSelection();
+      this.lassoTool.beginLasso(path[0]);
+      for (let i = 1; i < path.length; i++) this.lassoTool.updateLasso(path[i]);
+    }
+    const last = path[path.length - 1];
+    if (last) {
+      this.lastWorldPoint = last;
+      this.hoverWorldPos = last;
+    }
+    this.syncStylusToggleFeedback();
+    this.tileRenderer.markDirty();
+    this.scheduleRender();
+  }
+
+  private swallowHoverBarrelContextMenu(ev: MouseEvent): void {
+    if (!this.canvasEl || ev.target === this.canvasEl) return; // the canvas listener handles its own
+    // Android may send pointerleave just before this event, so go by recent pen activity on this canvas
+    if (Date.now() - this.stylusManager.getLastPenActivityMs() > PEN_CONTEXTMENU_WINDOW_MS) return;
+    ev.preventDefault();
+    ev.stopPropagation();
+    if (this.activePointerId === null) this.noteHoverBarrelContextMenu();
+  }
+
+  /** Android's secondary click while the S Pen hovers = side button pressed (Samsung hold-to-erase). */
+  private noteHoverBarrelContextMenu(): void {
+    if (this.readOnlyMode) return;
+    const idle = Date.now() - this.stylusManager.getLastPenActivityMs();
+    if (idle > PEN_CONTEXTMENU_WINDOW_MS) {
+      if (this.isStylusDebugEnabled()) this.pushSpenDebugLine(`ctxmenu     → ignored (pen idle ${idle}ms)`);
+      return;
+    }
+    this.stylusManager.noteHoverBarrelContextMenu();
+    if (this.isStylusDebugEnabled()) {
+      const how = this.stylusManager.isBarrelDragActive() ? "drag kept alive" : "barrel armed";
+      this.pushSpenDebugLine(`ctxmenu     → ${how} (pen idle ${idle}ms)`);
+    }
+    this.scheduleRender();
   }
 
   private clientToWorld(clientX: number, clientY: number): Point2D {
@@ -2672,10 +2889,43 @@ export class CanvasView extends ItemView {
     const page = this.getCurrentPage();
     if (!page || !this.canvasEl) return;
 
-    const sample = this.stylusManager.extractSamples(ev)[0];
+    const sample = this.stylusManager.extractSingleSample(ev);
+    try {
+      this.handlePointerDown(ev, sample, page);
+    } finally {
+      // Log after the decision, so the line shows the tool this contact actually got (e.g. "eraser"),
+      // not the pre-contact "eraser-armed" state.
+      this.updateSpenDebugHud("down", sample);
+    }
+  }
+
+  private handlePointerDown(ev: PointerEvent, sample: NormalizedPointerInput, page: PageData): void {
     if (sample.pointerType === "pen") {
       ev.preventDefault(); // Prevent Android WebView / browser from hijacking S Pen side button for context menus
+      // On Samsung Galaxy Tab Android WebView, pressing the S Pen side button WHILE HOVERING can
+      // fire pointerdown with pressure === 0 and (buttons & 1) === 0 before the nib touches glass.
+      // Arm the hover barrel latch & show the red eraser ring, and wait for actual nib contact!
+      const isHoverOnlyBarrelPress =
+        !this.stylusManager.isPenContact(sample) &&
+        (this.stylusManager.isPrimaryBarrelDown(sample) ||
+          this.stylusManager.isWacomTailEraser(sample));
+      if (isHoverOnlyBarrelPress) {
+        this.stylusManager.onPointerHover(sample);
+        this.hoverWorldPos = this.clientToWorld(sample.clientX, sample.clientY);
+        this.scheduleRender();
+        return;
+      }
     }
+    this.beginPointerContact(ev, sample, page);
+  }
+
+  private beginPointerContact(
+    ev: PointerEvent,
+    sample: NormalizedPointerInput,
+    page: PageData,
+  ): void {
+    if (!this.canvasEl) return;
+    this.endBarrelDragErase(page);
     if (this.showInsertMenu) {
       this.showInsertMenu = false;
       this.buildWorkspaceDom();
@@ -2732,7 +2982,14 @@ export class CanvasView extends ItemView {
 
     const world = this.clientToWorld(sample.clientX, sample.clientY);
     this.activePointerId = sample.pointerId;
-    this.canvasEl.setPointerCapture(sample.pointerId);
+    this.activePointerIsPen = sample.pointerType === "pen";
+    this.penContactStartMs = Date.now();
+    this.penContactMaxDistPx = 0;
+    try {
+      this.canvasEl.setPointerCapture(sample.pointerId);
+    } catch {
+      // Synthesized pen contact from pointermove may not always allow setPointerCapture on Android WebView
+    }
     this.lastWorldPoint = world;
 
     // Hardware S Pen / Wacom overrides (tail eraser or barrel button)
@@ -2913,6 +3170,27 @@ export class CanvasView extends ItemView {
 
     const samples = this.stylusManager.extractSamples(ev);
     const latest = samples[samples.length - 1];
+    try {
+      this.handlePointerMove(ev, page, samples, latest);
+    } finally {
+      // Log after the state machine consumed this sample, so the [transition] label is current
+      if (latest.pointerType === "pen") this.updateSpenDebugHud("move", latest);
+    }
+  }
+
+  private handlePointerMove(
+    ev: PointerEvent,
+    page: PageData,
+    samples: NormalizedPointerInput[],
+    latest: NormalizedPointerInput,
+  ): void {
+    if (!this.canvasEl) return;
+    if (this.activePointerId === latest.pointerId && this.pointerDownClientPos) {
+      this.penContactMaxDistPx = Math.max(
+        this.penContactMaxDistPx,
+        Math.hypot(latest.clientX - this.pointerDownClientPos.x, latest.clientY - this.pointerDownClientPos.y),
+      );
+    }
 
     // Track spotlight cursor position in Instructor Mode (works for mouse, S Pen hover, and touch!)
     if (this.instructorSpotlight && this.canvasEl) {
@@ -2921,14 +3199,64 @@ export class CanvasView extends ItemView {
       this.scheduleRender();
     }
 
-    // Hover tracking: S Pen / Wacom hover ring + S Pen hover barrel button + PDF link cursor
-    // Note: On Samsung Galaxy Tab Android, holding the S Pen side button while hovering sends
-    // `pressure === 0` with `buttons === 2` or `buttons === 32` — so check `activePointerId === null`!
-    if (this.activePointerId === null && (latest.buttons === 0 || (latest.pointerType === "pen" && latest.pressure === 0))) {
+    // Hover tracking: S Pen / Wacom hover ring + S Pen hover barrel button + PDF link cursor.
+    // CRITICAL ANDROID S PEN FIX:
+    // On Samsung Galaxy Tab (Android Chromium WebView), when the user holds the S Pen side button
+    // while hovering (buttons=2 or 32, pressure=0) and THEN touches the nib to the screen,
+    // Chromium does NOT fire `pointerdown` — it transitions directly to `pointermove` with
+    // pressure > 0 (or buttons & 1)! Similarly, lifting the nib while still holding the side button
+    // drops pressure back to 0 on `pointermove` without firing `pointerup`.
+    const isPenTipTouching = latest.pointerType === "pen" && this.stylusManager.isPenContact(latest);
+
+    // 1. Android S Pen nib lifted while side button still held (no pointerup fired!) -> finalize stroke cleanly
+    if (
+      this.activePointerId === latest.pointerId &&
+      latest.pointerType === "pen" &&
+      !isPenTipTouching
+    ) {
+      // A bare `buttons=0, pressure=0` sample mid-contact is a WebView glitch (seen right after
+      // Android's side-button contextmenu), not a lift: a real lift sends pointerup. Ending the
+      // stroke here used to cut it to a dot and drop the rest of the contact.
+      if (!this.stylusManager.isPrimaryBarrelButton(latest) && (latest.buttons & ~1) === 0) return;
+      this.finalizeActivePointer(latest, page);
+      // No pointerup will follow for this contact, so close out stylus state + capture here.
+      this.stylusManager.onPointerUp(latest);
+      try {
+        if (this.canvasEl.hasPointerCapture(latest.pointerId)) {
+          this.canvasEl.releasePointerCapture(latest.pointerId);
+        }
+      } catch {
+        // Capture may already be gone on some WebViews
+      }
+      this.stylusManager.onPointerHover(latest);
+      this.hoverWorldPos = this.clientToWorld(latest.clientX, latest.clientY);
+      this.syncBarrelDragErase(page, [latest]);
+      this.scheduleRender();
+      return;
+    }
+
+    // 2. Android S Pen nib landed while side button already held (no pointerdown fired!) -> begin contact immediately!
+    // Per Pointer Events "chorded buttons", pointerdown is skipped ONLY when another button was
+    // already down, so require a non-tip bit; a plain pressed pen dragged in from the toolbar
+    // (buttons === 1) must not start a stroke.
+    const penSnap = this.stylusManager.getStateSnapshot();
+    if (
+      this.activePointerId === null &&
+      isPenTipTouching &&
+      ((latest.buttons & ~1) !== 0 || penSnap.barrelDown || penSnap.tailEraserActive)
+    ) {
+      ev.preventDefault();
+      this.beginPointerContact(ev, latest, page);
+      return;
+    }
+
+    if (this.activePointerId === null && (latest.buttons === 0 || (latest.pointerType === "pen" && !isPenTipTouching))) {
       const hoverWorld = this.clientToWorld(latest.clientX, latest.clientY);
       if (latest.pointerType === "pen") {
         this.stylusManager.onPointerHover(latest);
         this.hoverWorldPos = hoverWorld;
+        this.syncBarrelDragErase(page, samples);
+        this.syncStylusToggleFeedback();
       }
       const inspectLinks =
         this.readOnlyMode ||
@@ -3056,6 +3384,7 @@ export class CanvasView extends ItemView {
     }
 
     if (effectiveTool === "eraser" && this.lastWorldPoint) {
+      this.hoverWorldPos = world;
       this.applyEraserSegment(page, this.lastWorldPoint, world);
       this.lastWorldPoint = world;
       return;
@@ -3086,6 +3415,7 @@ export class CanvasView extends ItemView {
     // Feed all coalesced high-Hz S Pen / Wacom samples into StrokeEngine
     if (this.strokeEngine.getActiveStroke()) {
       for (const s of samples) {
+        if (s.pointerType === "pen" && !this.stylusManager.isPenContact(s)) continue; // glitch samples
         const pt = this.rulerTool.constrainStrokePoint(this.clientToWorld(s.clientX, s.clientY));
         this.strokeEngine.appendPoint(pt.x, pt.y, s.pressure, s.tiltX, s.tiltY, {
           twist: s.twist,
@@ -3099,7 +3429,9 @@ export class CanvasView extends ItemView {
 
   private onPointerUp(ev: PointerEvent): void {
     const page = this.getCurrentPage();
-    const sample = this.stylusManager.extractSamples(ev)[0];
+    const sample = this.stylusManager.extractSingleSample(ev);
+    // Log every pointer type here so a pen re-identified as a finger touch shows up in the debugger
+    this.updateSpenDebugHud(ev.type === "pointercancel" ? "cancel" : "up", sample, true);
     this.stylusManager.onPointerUp(sample);
 
     if (sample.pointerType === "touch" && this.activePointerId !== sample.pointerId) {
@@ -3108,7 +3440,21 @@ export class CanvasView extends ItemView {
     }
 
     if (this.activePointerId !== sample.pointerId) return;
+    this.finalizeActivePointer(sample, page);
+  }
+
+  private finalizeActivePointer(sample: NormalizedPointerInput, page: PageData | null): void {
+    if (this.activePointerId !== sample.pointerId) return;
     this.activePointerId = null;
+    if (this.activePointerIsPen) {
+      const live = this.strokeEngine.getActiveStroke();
+      const now = Date.now();
+      this.lastPenContact = {
+        endMs: now,
+        durationMs: now - this.penContactStartMs,
+        path: live ? live.points.map((p) => ({ x: p.x, y: p.y })) : [],
+      };
+    }
     this.clearHoldToSnapTimer();
 
     if (this.panningWithMouse) {
@@ -3171,27 +3517,7 @@ export class CanvasView extends ItemView {
     }
 
     if (effectiveTool === "eraser") {
-      if (this.pendingEraseRemoved.length > 0) {
-        const removed = this.pendingEraseRemoved.slice();
-        const added = this.pendingEraseAdded.slice();
-        this.undoManager.pushExecuted({
-          label: "Erase ink",
-          timestamp: Date.now(),
-          execute: () => {
-            const remSet = new Set(removed.map((s) => s.id));
-            page.strokes = page.strokes.filter((s) => !remSet.has(s.id));
-            page.strokes.push(...added);
-          },
-          undo: () => {
-            const addSet = new Set(added.map((s) => s.id));
-            page.strokes = page.strokes.filter((s) => !addSet.has(s.id));
-            page.strokes.push(...removed);
-          },
-        });
-        this.queueAutosave();
-      }
-      this.pendingEraseRemoved = [];
-      this.pendingEraseAdded = [];
+      this.commitPendingErase(page);
       return;
     }
 
@@ -3247,6 +3573,76 @@ export class CanvasView extends ItemView {
   }
 
   // ─── Tool & Action Helpers ─────────────────────────────────────────────────
+
+  /** Push the erase gathered in pendingEraseRemoved/Added as one undo step. */
+  private commitPendingErase(page: PageData): void {
+    if (this.pendingEraseRemoved.length > 0) {
+      const removed = this.pendingEraseRemoved.slice();
+      const added = this.pendingEraseAdded.slice();
+      this.undoManager.pushExecuted({
+        label: "Erase ink",
+        timestamp: Date.now(),
+        execute: () => {
+          const remSet = new Set(removed.map((s) => s.id));
+          page.strokes = page.strokes.filter((s) => !remSet.has(s.id));
+          page.strokes.push(...added);
+        },
+        undo: () => {
+          const addSet = new Set(added.map((s) => s.id));
+          page.strokes = page.strokes.filter((s) => !addSet.has(s.id));
+          page.strokes.push(...removed);
+        },
+      });
+      this.queueAutosave();
+    }
+    this.pendingEraseRemoved = [];
+    this.pendingEraseAdded = [];
+  }
+
+  /**
+   * Samsung S Pen, side button held with the nib on the glass: the WebView ends the contact after a
+   * couple of samples and streams the rest as zero-pressure "hover" samples. Erase along them.
+   */
+  private applyBarrelDragErase(page: PageData, samples: NormalizedPointerInput[]): void {
+    if (this.readOnlyMode) return;
+    if (!this.barrelEraseLast) {
+      this.pendingEraseRemoved = [];
+      this.pendingEraseAdded = [];
+      const contact = this.lastPenContact;
+      // Only a drag that starts straight out of a contact continues it (BARREL_DRAG_START_MS window).
+      if (contact && Date.now() - contact.endMs <= 250 && contact.path.length > 0) {
+        // A short contact is the start of this same gesture: wipe the ink blip it left. A long one was
+        // real writing with the button pressed mid-stroke, so erasing starts from where it ended.
+        if (contact.durationMs <= 250 || contact.path.length <= 8) {
+          for (let i = 0; i < contact.path.length; i++) {
+            this.applyEraserSegment(page, contact.path[Math.max(0, i - 1)], contact.path[i]);
+          }
+        }
+        this.barrelEraseLast = contact.path[contact.path.length - 1];
+      }
+      if (this.isStylusDebugEnabled()) this.pushSpenDebugLine("drag        → eraser (button held on glass)");
+    }
+    // Every pen sample counts: after Android's contextmenu the held button reads buttons=0.
+    for (const s of samples) {
+      if (s.pointerType !== "pen") continue;
+      const w = this.clientToWorld(s.clientX, s.clientY);
+      this.applyEraserSegment(page, this.barrelEraseLast ?? w, w);
+      this.barrelEraseLast = w;
+    }
+    this.hoverWorldPos = this.barrelEraseLast;
+  }
+
+  private endBarrelDragErase(page: PageData | null): void {
+    if (!this.barrelEraseLast) return;
+    this.barrelEraseLast = null;
+    this.lastPenContact = null;
+    if (page) this.commitPendingErase(page);
+  }
+
+  private syncBarrelDragErase(page: PageData, samples: NormalizedPointerInput[]): void {
+    if (this.stylusManager.isBarrelDragActive()) this.applyBarrelDragErase(page, samples);
+    else this.endBarrelDragErase(page);
+  }
 
   private applyEraserSegment(page: PageData, from: Point2D, to: Point2D): void {
     const res = this.eraserEngine.eraseAlongSegment(
@@ -3556,6 +3952,8 @@ export class CanvasView extends ItemView {
       dragging = false;
       window.removeEventListener("pointermove", onMove);
       window.removeEventListener("pointerup", onUp);
+      window.removeEventListener("pointercancel", onUp);
+      this.windowDragCleanups.delete(onUp);
       this.queueAutosave();
     };
     dragHandle.addEventListener("pointerdown", (ev) => {
@@ -3567,6 +3965,8 @@ export class CanvasView extends ItemView {
       origY = el.y;
       window.addEventListener("pointermove", onMove);
       window.addEventListener("pointerup", onUp);
+      window.addEventListener("pointercancel", onUp);
+      this.windowDragCleanups.add(onUp);
     });
 
     if (el.type === "sticky-note") {
@@ -3780,6 +4180,8 @@ export class CanvasView extends ItemView {
       resizing = false;
       window.removeEventListener("pointermove", onResizeMove);
       window.removeEventListener("pointerup", onResizeUp);
+      window.removeEventListener("pointercancel", onResizeUp);
+      this.windowDragCleanups.delete(onResizeUp);
       this.queueAutosave();
     };
     resizer.addEventListener("pointerdown", (ev) => {
@@ -3792,6 +4194,8 @@ export class CanvasView extends ItemView {
       origH = el.height;
       window.addEventListener("pointermove", onResizeMove);
       window.addEventListener("pointerup", onResizeUp);
+      window.addEventListener("pointercancel", onResizeUp);
+      this.windowDragCleanups.add(onResizeUp);
     });
 
     this.syncInteractiveEditorPosition();
@@ -4665,10 +5069,14 @@ export class CanvasView extends ItemView {
         ruler: this.rulerTool,
         searchHighlights: this.searchHighlights,
         audioPlayback: this.audioEngine.getPlaybackState(),
-        stylusHover: this.stylusManager.getHoverState(),
+        stylusHover: this.getRenderStylusHover(),
         hoverWorldPos: this.hoverWorldPos,
         activeToolBrushRadius:
-          this.activeTool === "eraser" ? this.eraserRadius : this.activeStyle.width * 0.5,
+          this.activeTool === "eraser" ||
+          this.tempOverrideTool === "eraser" ||
+          this.stylusManager.getToggledOverride() === "eraser"
+            ? this.eraserRadius
+            : this.activeStyle.width * 0.5,
         pdfBackgroundImage: pdfKey ? this.pdfCanvasCache.get(pdfKey) ?? null : null,
         coverBackgroundImage: page.template.kind === "cover" ? this.coverBgImage : null,
         imageCache: this.imageCache,
@@ -4738,11 +5146,152 @@ export class CanvasView extends ItemView {
     }
   }
 
+  /** Hover ring: show the red eraser ring while the S Pen button toggle has the eraser armed. */
+  private getRenderStylusHover(): ReturnType<StylusInputManager["getHoverState"]> {
+    const hover = this.stylusManager.getHoverState();
+    if (this.stylusManager.getToggledOverride() === "eraser") hover.isEraserEnd = true;
+    return hover;
+  }
+
+  /** Tell the user when an S Pen button click toggled the eraser/lasso (otherwise invisible). */
+  private syncStylusToggleFeedback(): void {
+    const version = this.stylusManager.getToggleVersion();
+    if (version === this.stylusToggleSeen) return;
+    this.stylusToggleSeen = version;
+    const mode = this.stylusManager.getToggledOverride();
+    new Notice(mode === "eraser" ? "S Pen: eraser" : mode === "lasso" ? "S Pen: lasso" : "S Pen: pen", 1200);
+    if (this.isStylusDebugEnabled()) {
+      this.pushSpenDebugLine(`toggle      → ${mode ?? "pen"}`);
+    }
+    this.scheduleRender();
+  }
+
+  /**
+   * Append a debugger line prefixed with the ms elapsed since the previous line, and how many samples
+   * were collapsed (deduplicated) in between, so a copied log shows real timing.
+   */
+  private pushSpenDebugLine(line: string): void {
+    const now = Math.round(performance.now());
+    const delta = this.spenLastLogMs === null ? 0 : now - this.spenLastLogMs;
+    this.spenLastLogMs = now;
+    const skipped = this.spenSkippedSamples > 0 ? ` (×${this.spenSkippedSamples} same)` : "";
+    this.spenSkippedSamples = 0;
+    this.spenDebugLog.push(`+${String(delta).padStart(4)}ms${skipped} ${line}`);
+    if (this.spenDebugLog.length > SPEN_DEBUG_LOG_MAX) this.spenDebugLog.shift();
+    this.renderSpenDebugLog();
+  }
+
+  private logWindowEventForStylusDebug(ev: Event): void {
+    if (!this.isStylusDebugEnabled() || !this.spenDebugEl) return;
+    if (ev.target === this.canvasEl && ev.type === "pointerdown") return; // already logged as "down"
+    const target = ev.target as HTMLElement | null;
+    const where = target
+      ? `${target.tagName?.toLowerCase() ?? "?"}${target.classList?.length ? "." + target.classList[0] : ""}`
+      : "?";
+    let detail = "";
+    if (typeof PointerEvent !== "undefined" && ev instanceof PointerEvent) {
+      detail = ` type=${ev.pointerType} btn=${ev.button} btns=${ev.buttons} p=${ev.pressure.toFixed(2)} w=${Math.round(ev.width)}`;
+    } else if (typeof TouchEvent !== "undefined" && ev instanceof TouchEvent && ev.touches.length > 0) {
+      const t = ev.touches[0] as Touch & { touchType?: string };
+      detail = ` touches=${ev.touches.length} force=${(t.force ?? 0).toFixed(2)} r=${Math.round(t.radiusX ?? 0)}${t.touchType ? " kind=" + t.touchType : ""}`;
+    } else if (ev instanceof MouseEvent) {
+      detail = ` btn=${ev.button} btns=${ev.buttons}`;
+    }
+    this.pushSpenDebugLine(`win:${ev.type.padEnd(11)} @${where}${detail}`);
+  }
+
+  private isStylusDebugEnabled(): boolean {
+    return this.showSpenDebugHud || Boolean(this.plugin.settings.stylus.showStylusDebugger);
+  }
+
+  private updateSpenDebugHud(
+    phase: string,
+    sample: NormalizedPointerInput,
+    forceLog = false,
+  ): void {
+    if (!this.isStylusDebugEnabled() || !this.spenDebugEl) return;
+    const snap = this.stylusManager.getStateSnapshot();
+    const tipDown = this.stylusManager.isPenContact(sample);
+    const barrelDown =
+      snap.barrelDown || this.stylusManager.isPrimaryBarrelButton(sample) || this.stylusManager.isBarrelArmed();
+    const eraserActive =
+      this.tempOverrideTool === "eraser" ||
+      snap.tailEraserActive ||
+      barrelDown ||
+      this.stylusManager.getToggledOverride() === "eraser";
+    const override = this.tempOverrideTool ?? (eraserActive ? "eraser-armed" : "none");
+
+    const liveSummary =
+      `${phase} | type=${sample.pointerType}${sample.spenViaTouch ? "(from touch)" : ""} id=${sample.pointerId} primary=${sample.isPrimary ? "T" : "F"} ` +
+      `btn=${sample.button} btns=${sample.buttons} p=${sample.pressure.toFixed(2)} ` +
+      `tilt=(${Math.round(sample.tiltX)},${Math.round(sample.tiltY)}) | ` +
+      `tip:${tipDown ? "✓" : "·"} barrel:${barrelDown ? "✓" : "·"} eraser:${eraserActive ? "✓" : "·"}`;
+
+    if (this.spenDebugLiveEl) {
+      this.spenDebugLiveEl.setText(liveSummary);
+    }
+
+    const histLine =
+      `${phase.padEnd(11)}${sample.spenViaTouch ? " [spen-touch]" : ""} btn=${sample.button} btns=${sample.buttons} ` +
+      `p=${sample.pressure.toFixed(2)} w=${Math.round(sample.width)} tilt=${Math.round(sample.tiltX)},${Math.round(sample.tiltY)} ` +
+      `[${snap.lastTransition}] → ${override}`;
+    // move + pointerrawupdate carry the same data; collapse them so repeats don't flood the history
+    const phaseKey = phase === "move" || phase === "pointerrawupdate" ? "move" : phase;
+    const sig = `${phaseKey}|${sample.pointerType}|${sample.button}|${sample.buttons}|${tipDown ? 1 : 0}|${override}|${snap.lastTransition}`;
+    if (
+      forceLog ||
+      phase === "down" ||
+      phase === "up" ||
+      phase === "cancel" ||
+      phase === "pointerover" ||
+      sig !== this.spenLastSignature
+    ) {
+      this.spenLastSignature = sig;
+      this.pushSpenDebugLine(histLine);
+    } else {
+      this.spenSkippedSamples++;
+    }
+  }
+
+  private renderSpenDebugLog(): void {
+    if (!this.spenDebugHistoryEl) return;
+    this.spenDebugHistoryEl.empty();
+    const recent = this.spenDebugLog.slice(-8);
+    for (const entry of recent) {
+      this.spenDebugHistoryEl.createDiv({ cls: "ln-spen-debug-entry", text: entry });
+    }
+  }
+
   private handleKeyDown(ev: KeyboardEvent): void {
-    // Only handle shortcuts when this canvas view is active and not typing in an input
+    // Only handle keys when this canvas view is active and not typing in an input.
+    // The listener is window-wide, so everything below must stay behind these guards
+    // (otherwise every open canvas reacts, and debug logging would capture typing in notes).
     if (this.app.workspace.activeLeaf !== this.leaf) return;
     const target = ev.target as HTMLElement | null;
-    if (target && (target.tagName === "INPUT" || target.tagName === "TEXTAREA" || target.tagName === "SELECT")) {
+    if (
+      target &&
+      (target.tagName === "INPUT" ||
+        target.tagName === "TEXTAREA" ||
+        target.tagName === "SELECT" ||
+        target.isContentEditable)
+    ) {
+      return;
+    }
+
+    if (this.isStylusDebugEnabled()) {
+      const kLine = `keydown     key=${ev.key} code=${ev.code} keyCode=${ev.keyCode}`;
+      if (this.spenDebugLiveEl) this.spenDebugLiveEl.setText(kLine);
+      this.spenDebugLog.push(kLine);
+      if (this.spenDebugLog.length > SPEN_DEBUG_LOG_MAX) this.spenDebugLog.shift();
+      this.renderSpenDebugLog();
+    }
+    // Android S Pen Bluetooth / Air Action stylus button key fallback
+    if (ev.key === "F20" || ev.keyCode === 211 || ev.keyCode === 212) {
+      ev.preventDefault();
+      this.activeTool = this.activeTool === "eraser" ? "pen" : "eraser";
+      this.buildWorkspaceDom();
+      this.resizeCanvas();
+      this.scheduleRender();
       return;
     }
 
