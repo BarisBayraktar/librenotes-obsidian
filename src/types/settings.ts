@@ -87,6 +87,8 @@ export interface FolderStyle {
   color?: string;
   icon?: FolderIconId;
   pattern?: FolderPattern;
+  /** Optional free-text description ("What is it for?") */
+  description?: string;
 }
 
 export interface LibreNotesSettings {

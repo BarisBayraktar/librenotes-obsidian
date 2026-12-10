@@ -5158,6 +5158,16 @@ export class CanvasView extends ItemView {
       return;
     }
 
+    if (action.kind === "page") {
+      const targetIdx = this.notebook.pages.findIndex((p) => p.id === action.pageId);
+      if (targetIdx === -1) {
+        new Notice("The linked page is no longer in this notebook.");
+        return;
+      }
+      await this.goToPage(targetIdx, { recordHistory: true });
+      return;
+    }
+
     if (action.kind === "remote-goto") {
       const targetName = action.file.replace(/\.pdf$/i, "");
       await this.plugin.obsidianIntegration.openWikilink(

@@ -13,6 +13,7 @@ import {
   StandardFonts,
   degrees,
   rgb,
+  type PDFFont,
   type PDFImage,
   type PDFPage,
   type PDFRef,
@@ -22,6 +23,7 @@ import type { HandwritingIndex, NotebookCover, NotebookMetadata, PageData } from
 import type { Stroke } from "../types/ink";
 import { getInkEffectDef } from "../ink/BrushEngine";
 import { resolvePaperPalette } from "../templates/TemplateRenderer";
+import { isPlannerKind, linePaper, plannerPaper } from "../templates/PlannerLayout";
 import { formatLatexForCanvas } from "../tools/ScientificCalculator";
 import { generateCoverSvg, getCoverCatalogItem } from "../ui/CoverArt";
 import { computeChecksum } from "../utils/checksum";
@@ -101,7 +103,7 @@ export class PdfExporter {
         if (page.template.kind === "cover") {
           await this.drawCoverBackground(outDoc, pdfPage, fs, notebookDir, meta.cover);
         } else if (options?.includeTemplates !== false) {
-          this.drawTemplateBackground(pdfPage, page);
+          this.drawTemplateBackground(pdfPage, page, font);
         }
       }
 
@@ -346,6 +348,13 @@ export class PdfExporter {
             const destArr = outDoc.context.obj([targetRef, PDFName.of("Fit")]);
             actionObj = outDoc.context.obj({ S: PDFName.of("GoTo"), D: destArr });
           }
+        } else if (link.action.kind === "page") {
+          const targetPageId = link.action.pageId;
+          const target = exportedPages.find((ep) => ep.page.id === targetPageId);
+          if (target) {
+            const destArr = outDoc.context.obj([target.pdfPage.ref, PDFName.of("Fit")]);
+            actionObj = outDoc.context.obj({ S: PDFName.of("GoTo"), D: destArr });
+          }
         } else if (link.action.kind === "named") {
           actionObj = outDoc.context.obj({ S: PDFName.of("Named"), N: PDFName.of(link.action.action) });
         } else if (link.action.kind === "uri") {
@@ -479,7 +488,7 @@ export class PdfExporter {
     });
   }
 
-  private drawTemplateBackground(pdfPage: PDFPage, page: PageData): void {
+  private drawTemplateBackground(pdfPage: PDFPage, page: PageData, font: PDFFont): void {
     const palette = resolvePaperPalette(page.template);
     const w = pdfPage.getWidth();
     const h = pdfPage.getHeight();
@@ -536,6 +545,34 @@ export class PdfExporter {
         for (let y = step; y < h; y += step) {
           pdfPage.drawCircle({ x, y: h - y, size: 0.7, color: lineCol });
         }
+      }
+    } else if (kind === "millimetre" || kind === "hexagonal" || kind === "calligraphy") {
+      for (const ln of linePaper(kind, w, h)) {
+        pdfPage.drawLine({
+          start: { x: ln.x1, y: h - ln.y1 },
+          end: { x: ln.x2, y: h - ln.y2 },
+          thickness: ln.width,
+          color: lineCol,
+          opacity: ln.alpha,
+        });
+      }
+    } else if (isPlannerKind(kind)) {
+      const paper = plannerPaper(kind, w, h);
+      const textCol = hexToPdfRgb(palette.subtleText);
+      for (const b of paper.boxes) {
+        pdfPage.drawRectangle({ x: b.x, y: h - b.y - b.h, width: b.w, height: b.h, borderColor: lineCol, borderWidth: 0.9 });
+      }
+      for (const seg of paper.segments) {
+        pdfPage.drawLine({
+          start: { x: seg.x1, y: h - seg.y1 },
+          end: { x: seg.x2, y: h - seg.y2 },
+          thickness: seg.weight === "frame" ? 0.9 : 0.5,
+          color: lineCol,
+          opacity: seg.weight === "frame" ? 1 : 0.75,
+        });
+      }
+      for (const label of paper.labels) {
+        pdfPage.drawText(label.text, { x: label.x, y: h - label.y, size: label.size, font, color: textCol });
       }
     }
   }

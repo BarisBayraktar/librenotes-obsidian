@@ -22,6 +22,7 @@ export type CoverCategory =
   | "Grids & Gradients"
   | "Classic Leather"
   | "Botanical & Art"
+  | "Patterns"
   | "Custom";
 
 export interface CoverCatalogItem {
@@ -167,6 +168,16 @@ export const COVER_CATALOG: CoverCatalogItem[] = [
   { style: "art-arch", label: "Terracotta Arch", category: "Botanical & Art", bg: "#efe5dc", spine: "#8c4a32", accent: "#c76d4f", lightText: false },
   { style: "art-sunburst", label: "Art Deco Sunburst", category: "Botanical & Art", bg: "#121826", spine: "#090d16", accent: "#f5c542", lightText: true },
 
+  // ─── Pattern × Colour covers (white line art over any chosen colour) ────────
+  { style: "pattern-topo", label: "Topography", category: "Patterns", bg: "#22c55e", spine: "#15803d", accent: "#ffffff", lightText: true },
+  { style: "pattern-cells", label: "Cells", category: "Patterns", bg: "#22c55e", spine: "#15803d", accent: "#ffffff", lightText: true },
+  { style: "pattern-graph", label: "Graph", category: "Patterns", bg: "#22c55e", spine: "#15803d", accent: "#ffffff", lightText: true },
+  { style: "pattern-botanical", label: "Botanical", category: "Patterns", bg: "#22c55e", spine: "#15803d", accent: "#ffffff", lightText: true },
+  { style: "pattern-flow", label: "Flow", category: "Patterns", bg: "#22c55e", spine: "#15803d", accent: "#ffffff", lightText: true },
+  { style: "pattern-ripple", label: "Ripples", category: "Patterns", bg: "#22c55e", spine: "#15803d", accent: "#ffffff", lightText: true },
+  { style: "pattern-function", label: "Function", category: "Patterns", bg: "#22c55e", spine: "#15803d", accent: "#ffffff", lightText: true },
+  { style: "pattern-leaf", label: "Leaf", category: "Patterns", bg: "#22c55e", spine: "#15803d", accent: "#ffffff", lightText: true },
+
   { style: "custom", label: "Custom Cover", category: "Custom", bg: "#1e293b", spine: "#0f172a", accent: "#38bdf8", lightText: true },
 ];
 
@@ -183,8 +194,15 @@ export function getCoverCatalogItem(style: CoverStyle): CoverCatalogItem {
  */
 export function generateCoverSvg(cover: NotebookCover, title?: string): string {
   const item = getCoverCatalogItem(cover.style);
-  const bg = cover.style === "custom" && cover.customColor ? cover.customColor : item.bg;
-  const spine = cover.style === "custom" && cover.customSpineColor ? cover.customSpineColor : item.spine;
+  const isPattern = cover.style.startsWith("pattern-");
+  const tinted = cover.style === "custom" || isPattern;
+  const bg = tinted && cover.customColor ? cover.customColor : item.bg;
+  const spine =
+    cover.style === "custom" && cover.customSpineColor
+      ? cover.customSpineColor
+      : isPattern
+        ? shadeHex(bg, -0.28)
+        : item.spine;
   const accent = cover.accentColor || item.accent;
   const uid = `cv_${cover.style.replace(/[^a-z0-9]/gi, "")}`;
 
@@ -590,6 +608,18 @@ export function generateCoverSvg(cover: NotebookCover, title?: string): string {
       `;
       break;
 
+    case "pattern-topo":
+    case "pattern-cells":
+    case "pattern-graph":
+    case "pattern-botanical":
+    case "pattern-flow":
+    case "pattern-ripple":
+    case "pattern-function":
+    case "pattern-leaf":
+      // Colour is part of the id: inline SVGs share one document, so ids must be unique per colour
+      art = patternCoverArt(cover.style, `${uid}_${bg.replace(/[^0-9a-z]/gi, "")}`, bg);
+      break;
+
     default: {
       const stemArt = generateStemCoverArt(cover.style, uid, bg);
       art =
@@ -610,7 +640,9 @@ export function generateCoverSvg(cover: NotebookCover, title?: string): string {
 
   let labelBlock = "";
   if (title) {
-    if (isMarbleWrap) {
+    if (isPattern) {
+      labelBlock = `<text x="26" y="222" font-family="sans-serif" font-weight="700" font-size="13" fill="#ffffff" fill-opacity="0.96" stroke="#000000" stroke-opacity="0.18" stroke-width="0.6" paint-order="stroke">${escapeXml(title.slice(0, 20))}</text>`;
+    } else if (isMarbleWrap) {
       labelBlock = `<text x="118" y="102" text-anchor="middle" font-family="sans-serif" font-weight="700" font-size="11.5" fill="#1e293b">${escapeXml(title.slice(0, 18))}</text>`;
     } else if (cover.style === "astro-hubble-udf") {
       labelBlock = `<text x="102" y="67" text-anchor="middle" font-family="sans-serif" font-weight="700" font-size="11" fill="#090d16">${escapeXml(title.slice(0, 18))}</text>`;
@@ -1439,5 +1471,111 @@ function astroChalkboardSvg(uid: string, bg: string): string {
     <circle cx="154" cy="48" r="1.1" fill="#f1f5f9" fill-opacity="0.55"/>
     <circle cx="42" cy="162" r="0.9" fill="#f1f5f9" fill-opacity="0.45"/>
     <circle cx="158" cy="164" r="1.0" fill="#f1f5f9" fill-opacity="0.5"/>
+  `;
+}
+
+/** Lightens (amount > 0) or darkens (amount < 0) a #rrggbb color. */
+export function shadeHex(hex: string, amount: number): string {
+  const m = /^#?([0-9a-f]{6})$/i.exec(hex.trim());
+  if (!m) return hex;
+  const n = parseInt(m[1], 16);
+  const ch = (v: number) => {
+    const t = amount >= 0 ? v + (255 - v) * amount : v * (1 + amount);
+    return Math.max(0, Math.min(255, Math.round(t))).toString(16).padStart(2, "0");
+  };
+  return `#${ch((n >> 16) & 255)}${ch((n >> 8) & 255)}${ch(n & 255)}`;
+}
+
+/** White line-art patterns over a soft gradient of the chosen base colour. */
+function patternCoverArt(style: CoverStyle, uid: string, base: string): string {
+  const light = shadeHex(base, 0.28);
+  const dark = shadeHex(base, -0.22);
+  const ink = `stroke="#ffffff" fill="none" stroke-linecap="round" stroke-linejoin="round"`;
+  let motif = "";
+  switch (style) {
+    case "pattern-topo":
+      motif = `<g ${ink} stroke-opacity="0.32" stroke-width="1.1">
+        <path d="M20 40 C60 20 110 50 150 30 S190 60 200 50"/>
+        <path d="M10 70 C50 52 100 84 140 62 S185 92 205 80"/>
+        <path d="M30 112 C70 92 96 132 128 112 S168 96 196 120 S176 160 140 150 S80 170 56 150 S10 132 30 112 Z"/>
+        <path d="M58 122 C80 110 98 136 118 124 S150 116 160 130 S140 146 116 142 S74 152 62 140 Z"/>
+        <path d="M86 128 C96 122 106 134 116 130 S128 136 120 140 S96 144 86 128 Z"/>
+        <path d="M0 196 C40 176 90 210 130 188 S180 206 200 196"/>
+      </g>`;
+      break;
+    case "pattern-cells":
+      motif = `<g ${ink} stroke-opacity="0.3" stroke-width="1.2">
+        <circle cx="48" cy="56" r="18"/><circle cx="48" cy="56" r="8"/>
+        <circle cx="112" cy="40" r="12"/><circle cx="150" cy="84" r="22"/><circle cx="150" cy="84" r="10"/>
+        <circle cx="76" cy="110" r="16"/><circle cx="76" cy="110" r="5"/>
+        <circle cx="128" cy="140" r="11"/><circle cx="44" cy="160" r="20"/><circle cx="44" cy="160" r="9"/>
+        <circle cx="110" cy="184" r="15"/><circle cx="160" cy="174" r="8"/><circle cx="96" cy="72" r="6"/>
+      </g>`;
+      break;
+    case "pattern-graph":
+      motif = `<g stroke="#ffffff" stroke-opacity="0.13" stroke-width="0.6">
+        ${Array.from({ length: 9 }, (_, i) => `<line x1="${20 + i * 20}" y1="0" x2="${20 + i * 20}" y2="240"/>`).join("")}
+        ${Array.from({ length: 12 }, (_, i) => `<line x1="0" y1="${20 + i * 20}" x2="180" y2="${20 + i * 20}"/>`).join("")}
+      </g>
+      <g ${ink} stroke-opacity="0.45" stroke-width="1.4">
+        <path d="M24 186 H170 M30 194 V40"/>
+        <path d="M34 184 C70 182 80 70 104 68 S140 182 168 184"/>
+      </g>`;
+      break;
+    case "pattern-botanical":
+      motif = `<g ${ink} stroke-opacity="0.34" stroke-width="1.2">
+        <path d="M96 222 C96 170 92 120 100 60"/>
+        <path d="M98 170 C76 160 64 140 62 120 C82 126 94 146 98 170 Z"/>
+        <path d="M97 140 C118 130 132 110 134 90 C114 96 100 116 97 140 Z"/>
+        <path d="M99 110 C80 100 72 84 72 66 C88 72 98 90 99 110 Z"/>
+        <circle cx="100" cy="54" r="7"/><circle cx="100" cy="54" r="2.5"/>
+        <path d="M100 47 V38 M107 50 L113 44 M93 50 L87 44"/>
+      </g>`;
+      break;
+    case "pattern-flow":
+      motif = `<g ${ink} stroke-opacity="0.28" stroke-width="1.1">
+        ${Array.from({ length: 10 }, (_, i) => {
+          const x = 24 + i * 16;
+          return `<path d="M${x} 0 C${x + 14} 50 ${x - 14} 100 ${x} 150 S${x + 12} 210 ${x - 4} 240"/>`;
+        }).join("")}
+      </g>`;
+      break;
+    case "pattern-ripple":
+      motif = `<g ${ink} stroke-opacity="0.3" stroke-width="1.1">
+        ${[12, 26, 42, 60, 80, 102].map((r) => `<ellipse cx="96" cy="150" rx="${r}" ry="${r * 0.42}"/>`).join("")}
+      </g>`;
+      break;
+    case "pattern-function":
+      motif = `<g stroke="#ffffff" stroke-opacity="0.12" stroke-width="0.6">
+        ${Array.from({ length: 9 }, (_, i) => `<line x1="${20 + i * 20}" y1="0" x2="${20 + i * 20}" y2="240"/>`).join("")}
+      </g>
+      <g ${ink} stroke-opacity="0.45" stroke-width="1.4">
+        <path d="M26 190 H172 M40 200 V30"/>
+        <path d="M44 186 C90 184 110 160 126 110 S150 40 166 34"/>
+      </g>
+      <g fill="#ffffff" fill-opacity="0.55">
+        <circle cx="80" cy="181" r="2.2"/><circle cx="112" cy="150" r="2.2"/><circle cx="130" cy="100" r="2.2"/><circle cx="150" cy="56" r="2.2"/>
+      </g>`;
+      break;
+    case "pattern-leaf":
+      motif = `<g ${ink} stroke-opacity="0.32" stroke-width="1.2">
+        <path d="M40 200 C40 110 90 50 160 40 C156 120 110 190 40 200 Z"/>
+        <path d="M40 200 L150 50"/>
+        <path d="M70 160 L60 120 M90 134 L80 92 M110 108 L104 70 M80 148 L120 150 M100 122 L138 118 M120 96 L150 88"/>
+      </g>`;
+      break;
+  }
+  return `
+    <defs>
+      <linearGradient id="${uid}_g" x1="0" y1="0" x2="1" y2="1">
+        <stop offset="0" stop-color="${light}"/>
+        <stop offset="0.55" stop-color="${base}"/>
+        <stop offset="1" stop-color="${dark}"/>
+      </linearGradient>
+    </defs>
+    <rect width="180" height="240" fill="url(#${uid}_g)"/>
+    <path d="M0 150 C40 132 80 168 120 150 S170 140 180 146 V240 H0 Z" fill="#ffffff" fill-opacity="0.07"/>
+    <path d="M0 180 C50 164 90 196 140 178 S176 172 180 174 V240 H0 Z" fill="#000000" fill-opacity="0.06"/>
+    ${motif}
   `;
 }

@@ -221,6 +221,9 @@ function sanitizePdfLinkAction(raw: unknown): PdfLinkAction | null {
     if (!safe) return null;
     return { kind: "uri", uri: safe };
   }
+  if (raw.kind === "page" && typeof raw.pageId === "string" && /^[A-Za-z0-9_-]{1,80}$/.test(raw.pageId)) {
+    return { kind: "page", pageId: raw.pageId };
+  }
   if (raw.kind === "remote-goto" && typeof raw.file === "string" && raw.file.trim().length > 0) {
     const action: PdfLinkAction = { kind: "remote-goto", file: raw.file.trim() };
     if (typeof raw.pdfPageNumber === "number" && Number.isFinite(raw.pdfPageNumber) && raw.pdfPageNumber >= 1) {
@@ -540,6 +543,9 @@ export function parseNotebookMetadata(
     formatVersion: FORMAT_VERSION,
     id: typeof rec.id === "string" && rec.id ? rec.id : generateId("nb"),
     title: typeof rec.title === "string" && rec.title.trim() ? rec.title.trim() : fallbackTitle,
+    ...(typeof rec.description === "string" && rec.description.trim()
+      ? { description: rec.description.trim().slice(0, 2000) }
+      : {}),
     folder: typeof rec.folder === "string" ? rec.folder : "",
     cover: {
       style: (typeof rawCover.style === "string"

@@ -41,6 +41,13 @@ export type TemplateKind =
   | "weekly-planner"
   | "daily-planner"
   | "storyboard"
+  | "millimetre"
+  | "hexagonal"
+  | "calligraphy"
+  | "planner-year"
+  | "planner-month"
+  | "planner-week"
+  | "planner-day"
   | "cover"
   | "custom-image"
   | "pdf";
@@ -164,6 +171,14 @@ export type CoverStyle =
   | "art-waves"
   | "art-arch"
   | "art-sunburst"
+  | "pattern-topo"
+  | "pattern-cells"
+  | "pattern-graph"
+  | "pattern-botanical"
+  | "pattern-flow"
+  | "pattern-ripple"
+  | "pattern-function"
+  | "pattern-leaf"
   | "custom";
 
 export interface PageTemplateConfig {
@@ -219,6 +234,11 @@ export type PdfLinkAction =
       /** Referenced external/relative PDF filename */
       file: string;
       pdfPageNumber?: number;
+    }
+  | {
+      /** Jump to a page of this notebook by its stable page ID (generated planners) */
+      kind: "page";
+      pageId: string;
     };
 
 export interface PdfLinkRegion {
@@ -310,6 +330,8 @@ export interface NotebookMetadata {
   formatVersion: number;
   id: string;
   title: string;
+  /** Optional free-text description ("What is it for?") */
+  description?: string;
   /** Folder path relative to Notebooks root (e.g. "University/Astrophysics") */
   folder: string;
   cover: NotebookCover;

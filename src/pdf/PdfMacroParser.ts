@@ -144,6 +144,7 @@ export function extractPdfMacrosFromDocument(doc: PDFDocument): ExtractedPdfMacr
       else if (action.kind === "named") stats.namedLinks++;
       else if (action.kind === "uri") stats.uriLinks++;
       else if (action.kind === "remote-goto") stats.remoteLinks++;
+      else if (action.kind === "page") stats.gotoLinks++;
     }
 
     if (pageLinks.length > 0) {
@@ -658,6 +659,8 @@ function deriveDefaultLabel(action: PdfLinkAction): string {
       return action.pdfPageNumber
         ? `Open ${action.file} (Page ${action.pdfPageNumber})`
         : `Open ${action.file}`;
+    case "page":
+      return "Go to page";
   }
 }
 

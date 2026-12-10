@@ -40,6 +40,8 @@ export interface CreateNotebookOptions {
   orientation?: PageOrientation;
   template?: PageTemplateConfig;
   tags?: string[];
+  /** Optional free-text description ("What is it for?") */
+  description?: string;
   initialPageCount?: number;
   /** When true, Page 1 renders the notebook's cover art and writing pages start at Page 2 */
   includeCoverPage?: boolean;
@@ -185,6 +187,7 @@ export class NotebookStore {
       formatVersion: FORMAT_VERSION,
       id,
       title: finalTitle,
+      ...(opts.description?.trim() ? { description: opts.description.trim().slice(0, 2000) } : {}),
       folder: cleanFolder,
       cover: {
         style: opts.cover?.style ?? "leather-navy",
@@ -854,6 +857,13 @@ export class NotebookStore {
       customDimensions?: { width: number; height: number };
       pdfBackground?: PageData["pdfBackground"];
       pdfLinks?: PageData["pdfLinks"];
+      /** Pre-assigned page ID (lets generators link pages before they exist); must be unique */
+      id?: string;
+      /** Initial page elements (typed text, shapes…) */
+      elements?: PageData["elements"];
+      /** Initial ink strokes */
+      strokes?: PageData["strokes"];
+      bookmark?: PageData["bookmark"];
     }[],
     insertIndex?: number,
     options?: { syncMarkdown?: boolean },
@@ -873,7 +883,7 @@ export class NotebookStore {
       const sizePreset = opts.sizePreset ?? handle.metadata.defaultPageSize;
       const orientation = opts.orientation ?? handle.metadata.defaultOrientation;
       const dims = resolvePageDimensions(sizePreset, orientation, opts.customDimensions);
-      const id = generateId("pg");
+      const id = opts.id && !handle.metadata.pageFiles[opts.id] ? opts.id : generateId("pg");
 
       let filename = formatPageFilename(fileNum);
       while (usedFiles.has(filename)) {
@@ -895,8 +905,9 @@ export class NotebookStore {
         ...(opts.pdfBackground ? { pdfBackground: opts.pdfBackground } : {}),
         ...(opts.pdfLinks && opts.pdfLinks.length > 0 ? { pdfLinks: opts.pdfLinks } : {}),
         rotation: 0,
-        strokes: [],
-        elements: [],
+        strokes: opts.strokes ? [...opts.strokes] : [],
+        elements: opts.elements ? [...opts.elements] : [],
+        ...(opts.bookmark ? { bookmark: opts.bookmark } : {}),
         createdAt: now,
         updatedAt: now,
       };

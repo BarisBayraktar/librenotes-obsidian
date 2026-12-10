@@ -4,6 +4,7 @@
  * SPDX-License-Identifier: GPL-3.0-or-later
  */
 
+import { linePaper, plannerPaper } from "./PlannerLayout";
 import type { PageTemplateConfig, PaperTint, TemplateKind } from "../types/notebook";
 
 export interface PaperPalette {
@@ -71,6 +72,9 @@ export const TEMPLATE_CATALOG: TemplateMetadata[] = [
   { kind: "weekly-planner", name: "Weekly Planner", category: "Planning", description: "7-day columns + priorities box" },
   { kind: "daily-planner", name: "Daily Schedule", category: "Planning", description: "Hourly timeline + tasks + notes" },
   { kind: "storyboard", name: "Two-Column / Storyboard", category: "Creative", description: "Balanced dual-column layout" },
+  { kind: "millimetre", name: "Millimetre", category: "Academic / STEM", description: "1 mm graph paper with 5 mm and 10 mm divisions" },
+  { kind: "hexagonal", name: "Hexagonal", category: "Academic / STEM", description: "Hex grid for chemistry structures and game maps" },
+  { kind: "calligraphy", name: "Calligraphy", category: "Creative", description: "Ascender, x-height, baseline and descender guides with slant lines" },
   { kind: "cover", name: "Notebook Cover Page", category: "Creative", description: "Displays the notebook's front cover art" },
 ];
 
@@ -426,6 +430,47 @@ export function renderPageTemplate(
         ctx.moveTo(midX + 12, y);
         ctx.lineTo(width - pad, y);
         ctx.stroke();
+      }
+      break;
+    }
+
+    case "millimetre":
+    case "hexagonal":
+    case "calligraphy": {
+      ctx.strokeStyle = palette.line;
+      for (const ln of linePaper(config.kind, width, height)) {
+        ctx.lineWidth = ln.width;
+        ctx.globalAlpha = ln.alpha;
+        ctx.beginPath();
+        ctx.moveTo(ln.x1, ln.y1);
+        ctx.lineTo(ln.x2, ln.y2);
+        ctx.stroke();
+      }
+      ctx.globalAlpha = 1;
+      break;
+    }
+
+    case "planner-year":
+    case "planner-month":
+    case "planner-week":
+    case "planner-day": {
+      const paper = plannerPaper(config.kind, width, height);
+      ctx.strokeStyle = palette.line;
+      ctx.lineWidth = 0.9;
+      for (const b of paper.boxes) ctx.strokeRect(b.x, b.y, b.w, b.h);
+      for (const seg of paper.segments) {
+        ctx.lineWidth = seg.weight === "frame" ? 0.9 : 0.5;
+        ctx.globalAlpha = seg.weight === "frame" ? 1 : 0.75;
+        ctx.beginPath();
+        ctx.moveTo(seg.x1, seg.y1);
+        ctx.lineTo(seg.x2, seg.y2);
+        ctx.stroke();
+      }
+      ctx.globalAlpha = 1;
+      ctx.fillStyle = palette.subtleText;
+      for (const label of paper.labels) {
+        ctx.font = `600 ${label.size}px sans-serif`;
+        ctx.fillText(label.text, label.x, label.y);
       }
       break;
     }
