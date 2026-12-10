@@ -4,7 +4,7 @@
  * SPDX-License-Identifier: GPL-3.0-or-later
  */
 
-import { unzipSync, zipSync, strFromU8, strToU8 } from "fflate";
+import { gunzipSync, unzipSync, zipSync, strFromU8, strToU8 } from "fflate";
 import type { LoadedNotebook, NotebookStore } from "../notebook/NotebookStore";
 import type { FileSystemAdapter } from "../notebook/FileSystemAdapter";
 import { parseNotebookMetadata, parsePageData, serializePageData } from "../notebook/FormatSchema";
@@ -13,10 +13,107 @@ import { generateId } from "../utils/id";
 import { computeBBox } from "../utils/math";
 import { joinVaultPath, sanitizeFilename } from "../utils/sanitize";
 import type { Stroke, StrokePoint } from "../types/ink";
+import type { PageData, PageTemplateConfig } from "../types/notebook";
 
 /** Upper bounds on uncompressed archive contents (guards against zip bombs exhausting memory). */
 export const MAX_ARCHIVE_ENTRY_BYTES = 512 * 1024 * 1024;
 export const MAX_ARCHIVE_TOTAL_BYTES = 1024 * 1024 * 1024;
+
+/** Largest uncompressed Xournal++ XML accepted (guards against gzip bombs). */
+export const MAX_XOPP_XML_BYTES = 256 * 1024 * 1024;
+
+/**
+ * Decodes a .xopp/.xoj file: gzip-compressed XML (or plain XML). The gzip footer's declared size
+ * is checked before inflating, and fflate never writes past an output buffer of that size, so a
+ * crafted file cannot make the importer allocate more than MAX_XOPP_XML_BYTES.
+ */
+function decodeXournalXml(bytes: Uint8Array): string {
+  if (bytes.length >= 2 && bytes[0] === 0x1f && bytes[1] === 0x8b) {
+    if (bytes.length < 18) throw new Error("Invalid Xournal++ .xopp file: truncated gzip data.");
+    const declared = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength).getUint32(bytes.length - 4, true);
+    if (declared > MAX_XOPP_XML_BYTES) {
+      throw new Error(
+        `Xournal++ file is too large to import safely (${Math.round(declared / (1024 * 1024))} MB uncompressed; limit ${MAX_XOPP_XML_BYTES / (1024 * 1024)} MB).`,
+      );
+    }
+    try {
+      return strFromU8(gunzipSync(bytes, { out: new Uint8Array(declared) }));
+    } catch (err) {
+      throw new Error(`Invalid Xournal++ .xopp file: ${err instanceof Error ? err.message : String(err)}`, { cause: err });
+    }
+  }
+  if (bytes.length > MAX_XOPP_XML_BYTES) throw new Error("Xournal++ file is too large to import safely.");
+  return strFromU8(bytes);
+}
+
+/** True when the first 8 KB contain NUL bytes, i.e. the file is binary rather than text. */
+function looksBinary(bytes: Uint8Array): boolean {
+  const end = Math.min(bytes.length, 8192);
+  for (let i = 0; i < end; i++) if (bytes[i] === 0) return true;
+  return false;
+}
+
+function xmlAttr(attrs: string, name: string): string | undefined {
+  const m = new RegExp(`\\b${name}\\s*=\\s*(?:"([^"]*)"|'([^']*)')`, "i").exec(attrs);
+  return m ? m[1] ?? m[2] : undefined;
+}
+
+function clampNumber(value: number, min: number, max: number, fallback: number): number {
+  return Number.isFinite(value) ? Math.min(max, Math.max(min, value)) : fallback;
+}
+
+/** Xournal's legacy named pen colors. */
+const XOURNAL_NAMED_COLORS: Record<string, string> = {
+  black: "#000000",
+  blue: "#3333cc",
+  red: "#ff0000",
+  green: "#008000",
+  gray: "#808080",
+  lightblue: "#00c0ff",
+  lightgreen: "#00ff00",
+  magenta: "#ff00ff",
+  orange: "#ff8000",
+  yellow: "#ffff00",
+  white: "#ffffff",
+};
+
+/** Converts Xournal++ colors (`#RRGGBBAA`, `#RRGGBB` or legacy names) to `#rrggbb` + alpha. */
+function parseXournalColor(raw: string): { hex: string; alpha: number } {
+  const value = raw.trim().toLowerCase();
+  const named = XOURNAL_NAMED_COLORS[value];
+  if (named) return { hex: named, alpha: 1 };
+  const m = /^#([0-9a-f]{6})([0-9a-f]{2})?$/.exec(value);
+  if (!m) return { hex: "#000000", alpha: 1 };
+  return { hex: `#${m[1]}`, alpha: m[2] ? parseInt(m[2], 16) / 255 : 1 };
+}
+
+/** Maps a Xournal++ <background> element to the closest LibreNotes page template. */
+function xournalBackgroundTemplate(bgAttrs: string): PageTemplateConfig {
+  const style = (xmlAttr(bgAttrs, "style") ?? "plain").toLowerCase();
+  const { hex } = parseXournalColor(xmlAttr(bgAttrs, "color") ?? "#ffffffff");
+  const isWhite = hex === "#ffffff";
+  const base: PageTemplateConfig = {
+    kind: "blank",
+    paperTint: isWhite ? "white" : "custom",
+    ...(isWhite ? {} : { customPaperColor: hex }),
+  };
+  switch (style) {
+    case "lined":
+    case "ruled":
+      return { ...base, kind: "ruled-college" };
+    case "graph":
+      return { ...base, kind: "grid-5mm" };
+    case "isograph":
+      return { ...base, kind: "isometric" };
+    case "dotted":
+    case "isodotted":
+      return { ...base, kind: "dot-grid" };
+    case "staves":
+      return { ...base, kind: "music-staff" };
+    default:
+      return base;
+  }
+}
 
 export interface ImportReport {
   notebook: LoadedNotebook;
@@ -27,10 +124,18 @@ export interface ImportReport {
     | "noteshelf-archive"
     | "goodnotes-archive"
     | "notability-archive"
+    | "samsung-notes-archive"
+    | "onenote-archive"
+    | "generic-archive"
+    | "xournalpp"
     | "image"
     | "markdown";
   importedPages: number;
   importedAudioCount: number;
+  /** How much of the source remained structurally editable after migration. */
+  preservation: "lossless" | "editable-ink" | "flattened" | "partial";
+  importedEditableStrokeCount: number;
+  flattenedItemCount: number;
   notes: string[];
 }
 
@@ -97,7 +202,10 @@ export class ArchiveImporter {
         detectedFormat: "pdf",
         importedPages: notebook.pages.length,
         importedAudioCount: 0,
-        notes: [`Imported ${notebook.pages.length} PDF page(s) losslessly.`],
+        preservation: "flattened",
+        importedEditableStrokeCount: 0,
+        flattenedItemCount: notebook.pages.length,
+        notes: [`Imported ${notebook.pages.length} PDF page(s) as annotatable page backgrounds; existing PDF marks are flattened/non-editable.`],
       };
     }
 
@@ -106,7 +214,21 @@ export class ArchiveImporter {
       return this.importZipArchive(store, fs, filename, baseName, bytes, folder);
     }
 
-    // 3. Images
+    // Proprietary OneNote packages that are not ZIP containers cannot be decoded safely in-browser.
+    // Fail explicitly instead of misinterpreting binary data as Markdown.
+    if (/\.(one|onepkg)$/i.test(lower)) {
+      throw new Error("This OneNote package is not a portable ZIP/PDF export. Export the notebook or section as PDF, or provide a ZIP-based export, then import that file into LibreNotes.");
+    }
+    if (/\.(sdocx?|snb)$/i.test(lower)) {
+      throw new Error("This Samsung Notes file is not a portable ZIP export. In Samsung Notes, share the note as PDF, then import that file into LibreNotes.");
+    }
+
+    // 3. Xournal++ native vector notebook (.xopp is gzip-compressed XML)
+    if (lower.endsWith(".xopp")) {
+      return this.importXournalpp(store, baseName, bytes, folder);
+    }
+
+    // 3b. Images
     if (/\.(png|jpe?g|webp|svg)$/i.test(lower)) {
       const loaded = await store.createNotebook({
         title: baseName,
@@ -138,6 +260,9 @@ export class ArchiveImporter {
         detectedFormat: "image",
         importedPages: 1,
         importedAudioCount: 0,
+        preservation: "flattened",
+        importedEditableStrokeCount: 0,
+        flattenedItemCount: 1,
         notes: [`Imported image "${filename}" as Page 1.`],
       };
     }
@@ -148,7 +273,10 @@ export class ArchiveImporter {
       return this.importJsonNotebook(store, baseName, text, folder);
     }
 
-    // 5. Markdown fallback
+    // 5. Markdown fallback — only for real text, never for unrecognized binary files
+    if (looksBinary(bytes)) {
+      throw new Error(`"${filename}" is not a format LibreNotes can import. Export it as PDF and import that instead.`);
+    }
     const loaded = await store.createNotebook({
       title: baseName,
       folder,
@@ -180,6 +308,9 @@ export class ArchiveImporter {
       detectedFormat: "markdown",
       importedPages: 1,
       importedAudioCount: 0,
+      preservation: "partial",
+      importedEditableStrokeCount: 0,
+      flattenedItemCount: 0,
       notes: [`Imported Markdown text from "${filename}".`],
     };
   }
@@ -280,6 +411,9 @@ export class ArchiveImporter {
         detectedFormat: "librenote-archive",
         importedPages: loaded.pages.length,
         importedAudioCount: loaded.handle.metadata.audioRecordings.length,
+        preservation: "lossless",
+        importedEditableStrokeCount: loaded.pages.reduce((n, p) => n + p.strokes.length, 0),
+        flattenedItemCount: 0,
         notes: [`Restored native LibreNotes archive with ${loaded.pages.length} page(s).`],
       };
     }
@@ -290,7 +424,13 @@ export class ArchiveImporter {
       ? "noteshelf-archive"
       : lower.endsWith(".goodnotes")
         ? "goodnotes-archive"
-        : "notability-archive";
+        : lower.endsWith(".note")
+          ? "notability-archive"
+          : /\.(sdocx?|snb)$/i.test(lower)
+            ? "samsung-notes-archive"
+            : /\.(onepkg|one)$/i.test(lower)
+              ? "onenote-archive"
+              : "generic-archive";
 
     const notes: string[] = [];
     const pdfKeys = keys.filter((k) => k.toLowerCase().endsWith(".pdf")).sort();
@@ -389,6 +529,126 @@ export class ArchiveImporter {
       detectedFormat,
       importedPages: loaded.pages.length,
       importedAudioCount: audioCount,
+      preservation: pdfKeys.length > 0 || imgKeys.length > 0 ? "flattened" : "partial",
+      importedEditableStrokeCount: 0,
+      flattenedItemCount: pdfKeys.length + imgKeys.length,
+      notes: [
+        ...notes,
+        "Proprietary ink is preserved as editable strokes only when LibreNotes has a documented decoder for that format; PDF/image content is flattened by design.",
+      ],
+    };
+  }
+
+  private async importXournalpp(
+    store: NotebookStore,
+    baseName: string,
+    bytes: Uint8Array,
+    folder: string,
+  ): Promise<ImportReport> {
+    const xml = decodeXournalXml(bytes);
+    if (!/<xournal\b/i.test(xml) || !/<page\b/i.test(xml)) {
+      throw new Error("File is not a valid Xournal++ notebook.");
+    }
+
+    const pageMatches = [...xml.matchAll(/<page\b([^>]*)>([\s\S]*?)<\/page>/gi)];
+    const loaded = await store.createNotebook({
+      title: baseName,
+      folder,
+      tags: ["xournalpp", "imported"],
+      initialPageCount: 1,
+    });
+
+    let strokeCount = 0;
+    let skippedText = 0;
+    let skippedImages = 0;
+    let pdfBackgroundPages = 0;
+
+    for (let i = 0; i < pageMatches.length; i++) {
+      const pageAttrs = pageMatches[i][1];
+      const body = pageMatches[i][2];
+      const width = clampNumber(parseFloat(xmlAttr(pageAttrs, "width") ?? ""), 50, 20000, 595.28);
+      const height = clampNumber(parseFloat(xmlAttr(pageAttrs, "height") ?? ""), 50, 20000, 841.89);
+      const bgTag = /<background\b([^>]*)\/?>/i.exec(body)?.[1] ?? "";
+      if ((xmlAttr(bgTag, "type") ?? "").toLowerCase() === "pdf") pdfBackgroundPages++;
+      const template = xournalBackgroundTemplate(bgTag);
+      const orientation = width > height ? "landscape" : "portrait";
+
+      let page: PageData;
+      if (i === 0) {
+        page = loaded.pages[0];
+        page.width = width;
+        page.height = height;
+        page.sizePreset = "custom";
+        page.orientation = orientation;
+        page.template = template;
+      } else {
+        page = await store.addPage(loaded.handle, loaded.pages, {
+          sizePreset: "custom",
+          orientation,
+          customDimensions: { width, height },
+          template,
+        });
+      }
+
+      skippedText += (body.match(/<(text|teximage)\b/gi) ?? []).length;
+      skippedImages += (body.match(/<image\b/gi) ?? []).length;
+
+      const now = Date.now();
+      for (const match of body.matchAll(/<stroke\b([^>]*)>([\s\S]*?)<\/stroke>/gi)) {
+        const attrs = match[1];
+        const tool = (xmlAttr(attrs, "tool") ?? "pen").toLowerCase();
+        const { hex, alpha } = parseXournalColor(xmlAttr(attrs, "color") ?? "black");
+        // `width` holds the base width, optionally followed by per-point pressure widths
+        const baseWidth = clampNumber(parseFloat((xmlAttr(attrs, "width") ?? "").trim().split(/\s+/)[0]), 0.2, 200, 1.41);
+        const nums = match[2].trim().split(/\s+/).map(Number);
+        const pts: StrokePoint[] = [];
+        for (let j = 0; j + 1 < nums.length; j += 2) {
+          if (!Number.isFinite(nums[j]) || !Number.isFinite(nums[j + 1])) continue;
+          pts.push({ x: nums[j], y: nums[j + 1], pressure: 0.5, tiltX: 0, tiltY: 0, timestamp: now + j / 2 });
+        }
+        if (pts.length < 2) continue;
+        const isHighlighter = tool === "highlighter";
+        page.strokes.push({
+          id: generateId("str"),
+          points: pts,
+          style: {
+            brush: isHighlighter ? "highlighter-round" : "ballpoint",
+            width: baseWidth,
+            color: hex,
+            // Xournal++ always draws highlighters translucent, even with an opaque color
+            opacity: isHighlighter ? Math.min(alpha, 0.5) : Math.max(0.05, alpha),
+            smoothing: 0,
+            pressureSensitivity: 0,
+            tiltSensitivity: 0,
+          },
+          bbox: computeBBox(pts, baseWidth * 1.5),
+          createdAt: now,
+          layer: isHighlighter ? "under-ink" : "ink",
+        });
+        strokeCount++;
+      }
+      await store.savePage(loaded.handle, page, loaded.pages, loaded.index, { syncMarkdown: false });
+    }
+    await store.syncMarkdownBridge(loaded.handle, loaded.pages, loaded.index);
+
+    const notes = [
+      `Imported ${strokeCount} Xournal++ stroke(s) as editable LibreNotes vector ink across ${loaded.pages.length} page(s).`,
+      "Per-point pressure widths are imported at the stroke's base width.",
+    ];
+    if (skippedText > 0) notes.push(`${skippedText} text/LaTeX object(s) were not converted.`);
+    if (skippedImages > 0) notes.push(`${skippedImages} image(s) were not converted.`);
+    if (pdfBackgroundPages > 0) {
+      notes.push(`${pdfBackgroundPages} page(s) used a PDF background, which is not embedded in .xopp files; import the PDF separately.`);
+    }
+    const lossy = skippedText > 0 || skippedImages > 0 || pdfBackgroundPages > 0;
+    return {
+      notebook: loaded,
+      detectedFormat: "xournalpp",
+      importedPages: loaded.pages.length,
+      importedAudioCount: 0,
+      preservation: lossy ? "partial" : "editable-ink",
+      importedEditableStrokeCount: strokeCount,
+      flattenedItemCount: 0,
       notes,
     };
   }
@@ -478,6 +738,9 @@ export class ArchiveImporter {
       detectedFormat: "finenotes-json",
       importedPages: loaded.pages.length,
       importedAudioCount: 0,
+      preservation: "editable-ink",
+      importedEditableStrokeCount: loaded.pages.reduce((n, p) => n + p.strokes.length, 0),
+      flattenedItemCount: 0,
       notes: [`Imported ${loaded.pages.length} vector ink page(s) from JSON.`],
     };
   }

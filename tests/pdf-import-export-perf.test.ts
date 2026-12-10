@@ -5,7 +5,7 @@
 
 import { describe, expect, it } from "vitest";
 import { PDFDocument } from "pdf-lib";
-import { zipSync, strToU8 } from "fflate";
+import { gzipSync, zipSync, strToU8 } from "fflate";
 import { InMemoryFileSystemAdapter } from "../src/notebook/FileSystemAdapter";
 import { NotebookStore } from "../src/notebook/NotebookStore";
 import { PdfExporter } from "../src/pdf/PdfExporter";
@@ -115,6 +115,78 @@ describe("PDF Export & Import, SVG Export, Markdown Export & Multi-Format Archiv
     await expect(
       archiver.importFile(store, fs, "corrupt.noteshelf", new Uint8Array([0x50, 0x4b, 0x03, 0x04, 0, 0, 1, 2])),
     ).rejects.toThrow(/Invalid or corrupted ZIP/i);
+  });
+
+  it("imports Xournal++ .xopp vector strokes as editable LibreNotes ink", async () => {
+    const fs = new InMemoryFileSystemAdapter();
+    const store = new NotebookStore(fs, "Notebooks");
+    const xopp = `<?xml version="1.0"?><xournal creator="Xournal++" fileversion="4"><title>Imported</title><page width="595.28" height="841.89"><layer><stroke tool="pen" color="#334455" width="2.5">10 20 30 40 50 60</stroke></layer></page><page width="595.28" height="841.89"><layer><stroke tool="pen" color="#aa0000" width="1.5">5 6 7 8</stroke></layer></page></xournal>`;
+    const report = await new ArchiveImporter().importFile(store, fs, "Lecture.xopp", gzipSync(strToU8(xopp)));
+    expect(report.detectedFormat).toBe("xournalpp");
+    expect(report.preservation).toBe("editable-ink");
+    expect(report.importedPages).toBe(2);
+    expect(report.importedEditableStrokeCount).toBe(2);
+    expect(report.notebook.pages[0].strokes[0].style.color).toBe("#334455");
+  });
+
+  it("maps Xournal++ colors, page sizes, backgrounds and highlighters faithfully", async () => {
+    const fs = new InMemoryFileSystemAdapter();
+    const store = new NotebookStore(fs, "Notebooks");
+    const xopp = `<?xml version="1.0"?><xournal creator="Xournal++" fileversion="4">
+      <page width="612.00" height="792.00"><background type="solid" color="#ffffffff" style="graph"/><layer>
+        <stroke tool="pen" color="#3333ccff" width="1.41 1.2 1.3">10 10 20 20 30 30</stroke>
+        <stroke tool="highlighter" color="#ffff00ff" width="8.5">40 40 90 40</stroke>
+        <stroke tool="pen" color="red" width="2">5 5 6 6</stroke>
+        <stroke tool="pen" color="#00000080" width="2">1 1 2 2</stroke>
+        <text font="Sans" size="12" x="10" y="10" color="#000000ff">Hello</text>
+      </layer></page>
+      <page width="842" height="595"><background type="solid" color="#fff8e1ff" style="lined"/><layer/></page>
+    </xournal>`;
+    const report = await new ArchiveImporter().importFile(store, fs, "Letter.xopp", gzipSync(strToU8(xopp)));
+    const [p1, p2] = report.notebook.pages;
+    expect(report.importedPages).toBe(2);
+    expect([p1.width, p1.height]).toEqual([612, 792]);
+    expect(p1.template.kind).toBe("grid-5mm");
+    expect([p2.width, p2.height, p2.orientation]).toEqual([842, 595, "landscape"]);
+    expect(p2.template.kind).toBe("ruled-college");
+    expect(p2.template.customPaperColor).toBe("#fff8e1");
+    const [pen, hl, named, translucent] = p1.strokes;
+    expect(pen.style.color).toBe("#3333cc");
+    expect(pen.style.width).toBeCloseTo(1.41);
+    expect(hl.style.brush).toBe("highlighter-round");
+    expect(hl.layer).toBe("under-ink");
+    expect(hl.style.opacity).toBeLessThanOrEqual(0.5);
+    expect(named.style.color).toBe("#ff0000");
+    expect(translucent.style.opacity).toBeCloseTo(128 / 255, 2);
+    // Text is not converted, so the import is honestly reported as partial
+    expect(report.preservation).toBe("partial");
+    expect(report.notes.join(" ")).toMatch(/1 text\/LaTeX object/);
+    // Colors survive a save + reload through the notebook format
+    const reloaded = await store.loadNotebook(report.notebook.handle.dirPath);
+    expect(reloaded.pages[0].strokes[0].style.color).toBe("#3333cc");
+  });
+
+  it("rejects .xopp gzip bombs before inflating them", async () => {
+    const fs = new InMemoryFileSystemAdapter();
+    const store = new NotebookStore(fs, "Notebooks");
+    const gz = gzipSync(strToU8(`<xournal><page width="10" height="10"></page></xournal>`));
+    // Forge the gzip footer to declare a 4 GB payload
+    new DataView(gz.buffer, gz.byteOffset, gz.byteLength).setUint32(gz.length - 4, 0xffffffff, true);
+    await expect(
+      new ArchiveImporter().importFile(store, fs, "Bomb.xopp", gz),
+    ).rejects.toThrow(/too large to import safely/i);
+  });
+
+  it("refuses opaque binary packages instead of importing them as Markdown", async () => {
+    const fs = new InMemoryFileSystemAdapter();
+    const store = new NotebookStore(fs, "Notebooks");
+    const binary = new Uint8Array([0x00, 0x01, 0x02, 0xff, 0x00, 0x10]);
+    const importer = new ArchiveImporter();
+    await expect(importer.importFile(store, fs, "Section.one", binary)).rejects.toThrow(/OneNote package/);
+    await expect(importer.importFile(store, fs, "Memo.sdocx", binary)).rejects.toThrow(/Samsung Notes/);
+    await expect(importer.importFile(store, fs, "mystery.bin", binary)).rejects.toThrow(/not a format LibreNotes can import/);
+    const ok = await importer.importFile(store, fs, "Notes.md", strToU8("# Hello"));
+    expect(ok.detectedFormat).toBe("markdown");
   });
 
   it("keeps nested .librenote pages with the same basename instead of overwriting one", async () => {

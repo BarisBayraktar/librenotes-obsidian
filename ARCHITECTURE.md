@@ -21,7 +21,7 @@ src/
 ├── search/         # Vault-wide offline inverted search index with bbox jump targets
 ├── pdf/            # PdfImporter, PdfMacroParser (links/tabs/widgets/outlines), PdfAnnotator, pure-JS vector PdfExporter
 ├── export/         # SvgExporter, MarkdownExporter, PNG helper
-├── import/         # ArchiveImporter (.librenote, FineNotes, Noteshelf, Goodnotes, Notability, PDF, images)
+├── import/         # ArchiveImporter (.librenote, Xournal++ editable ink, FineNotes, Noteshelf, Goodnotes, Notability, Samsung Notes/OneNote portable exports, PDF, images; preservation reporting)
 ├── obsidian/       # ObsidianIntegration (wikilinks, ```librenotes``` embeds), SettingsTab
 ├── ui/             # CoverArt (Astro/Composition/Band/Horizon/Custom), LibraryView, CanvasView, Modals
 └── main.ts         # LibreNotesPlugin entry point

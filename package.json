@@ -1,6 +1,6 @@
 {
   "name": "librenotes-obsidian",
-  "version": "0.1.4",
+  "version": "0.2.0",
   "description": "LibreNotes for Obsidian — A libre, local-first handwritten notebook for Obsidian",
   "main": "main.js",
   "author": "Barış Bayraktar",

@@ -508,7 +508,7 @@ export interface ImportModalOptions {
 }
 
 const ALL_IMPORT_ACCEPT =
-  ".pdf,.zip,.librenote,.noteshelf,.goodnotes,.note,.json,.finenote,.ink,.png,.jpg,.jpeg,.webp,.svg,.md";
+  ".pdf,.zip,.librenote,.noteshelf,.goodnotes,.note,.xopp,.sdoc,.sdocx,.one,.onepkg,.json,.finenote,.ink,.png,.jpg,.jpeg,.webp,.svg,.md";
 
 export class ImportFileModal extends Modal {
   private readonly importer = new ArchiveImporter();
@@ -569,6 +569,7 @@ export class ImportFileModal extends Modal {
       this.isImporting = true;
       let lastLoaded: LoadedNotebook | null = null;
       let importedCount = 0;
+      const preservationSummaries: string[] = [];
 
       for (let i = 0; i < list.length; i++) {
         const file = list[i];
@@ -590,6 +591,7 @@ export class ImportFileModal extends Modal {
           );
           lastLoaded = report.notebook;
           importedCount++;
+          preservationSummaries.push(`${file.name}: ${report.preservation}; ${report.importedEditableStrokeCount} editable stroke(s), ${report.flattenedItemCount} flattened item(s)`);
         } catch (err) {
           statusEl.setText(
             `Import failed for "${file.name}": ${err instanceof Error ? err.message : String(err)}`,
@@ -600,9 +602,11 @@ export class ImportFileModal extends Modal {
       this.isImporting = false;
       if (lastLoaded) {
         new Notice(
-          importedCount === 1
+          (importedCount === 1
             ? `Imported "${lastLoaded.handle.metadata.title}".`
-            : `Imported ${importedCount} notebook(s).`,
+            : `Imported ${importedCount} notebook(s).`) +
+            (preservationSummaries.length ? `\n${preservationSummaries.join("\n")}` : ""),
+          9000,
         );
         this.close();
         this.onImported(lastLoaded);
@@ -651,9 +655,9 @@ export class ImportFileModal extends Modal {
 
     const checklist = rightCol.createDiv({ cls: "ln-import-checklist" });
     for (const label of [
-      "Handwriting, still editable",
-      "Paper and templates",
-      "Pictures",
+      "Editable ink when the source format is decodable",
+      "PDF pages and pictures as annotatable backgrounds",
+      "Embedded audio when present",
     ]) {
       const row = checklist.createDiv({ cls: "ln-import-check-row" });
       const chk = row.createSpan({ cls: "ln-import-check-icon" });
@@ -663,7 +667,7 @@ export class ImportFileModal extends Modal {
 
     rightCol.createDiv({
       cls: "ln-import-apps-note",
-      text: "From Goodnotes, Noteshelf, Freenotes, Notability and more.",
+      text: "Goodnotes, Noteshelf, Notability, Xournal++, Samsung Notes exports, OneNote exports and more. Preservation depends on the source format.",
     });
 
     const pdfNote = rightCol.createDiv({ cls: "ln-import-pdf-note" });
@@ -683,6 +687,8 @@ export class ImportFileModal extends Modal {
       ul.createEl("li", { text: "Goodnotes: Share → Export All → .goodnotes or PDF." });
       ul.createEl("li", { text: "Noteshelf: Share → Export → Noteshelf (.noteshelf) or PDF." });
       ul.createEl("li", { text: "Notability: Share → Other Apps → Format: Note (.note) or PDF." });
+      ul.createEl("li", { text: "Xournal++: import .xopp directly; vector strokes remain editable." });
+      ul.createEl("li", { text: "Samsung Notes / OneNote: export a portable package or PDF; proprietary ink may be flattened." });
       ul.createEl("li", { text: "FineNotes / Freenotes: Export as .finenote, JSON, or PDF." });
     }
 
