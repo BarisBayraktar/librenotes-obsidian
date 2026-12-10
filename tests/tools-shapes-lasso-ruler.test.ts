@@ -8,6 +8,13 @@ import { ShapeRecognizer } from "../src/tools/ShapeRecognizer";
 import { RulerTool } from "../src/tools/RulerTool";
 import { LassoTool } from "../src/tools/LassoTool";
 import { UndoManager } from "../src/history/UndoManager";
+import {
+  evaluateExpression,
+  formatCalcResult,
+  formatLatexForCanvas,
+} from "../src/tools/ScientificCalculator";
+import { StylusInputManager } from "../src/ink/StylusInputManager";
+import { DEFAULT_SETTINGS } from "../src/types/settings";
 import { StrokeEngine } from "../src/ink/StrokeEngine";
 import { DEFAULT_PEN_PRESETS } from "../src/types/settings";
 import type { PageData } from "../src/types/notebook";
@@ -149,5 +156,82 @@ describe("UndoManager", () => {
     mgr.undo();
     mgr.undo();
     expect(items).toEqual([]);
+  });
+});
+
+describe("ScientificCalculator & Android S Pen Barrel Detection", () => {
+  it("evaluates scientific expressions, trig, fractions, derivatives, integrals, and LaTeX formatting safely", () => {
+    expect(evaluateExpression("2 + 3 * 4^2", { angleUnit: "DEG", ans: 0 })).toBe(50);
+    expect(evaluateExpression("sin(30)", { angleUnit: "DEG", ans: 0 })).toBeCloseTo(0.5, 6);
+    expect(evaluateExpression("cos(pi)", { angleUnit: "RAD", ans: 0 })).toBeCloseTo(-1, 6);
+    expect(evaluateExpression("5!", { angleUnit: "DEG", ans: 0 })).toBe(120);
+    expect(evaluateExpression("deriv(x^2, 3)", { angleUnit: "RAD", ans: 0 })).toBeCloseTo(6, 4);
+    expect(evaluateExpression("integ(x^2, 0, 1)", { angleUnit: "RAD", ans: 0 })).toBeCloseTo(1 / 3, 4);
+    expect(formatCalcResult(0.75, true)).toBe("3/4");
+    expect(formatLatexForCanvas("\\frac{\\alpha^2}{2}")).toContain("α²");
+  });
+
+  it("detects Samsung S Pen side eraser button via Android hover latch and mid-stroke override", () => {
+    const mgr = new StylusInputManager({ ...DEFAULT_SETTINGS.stylus });
+    // Android S Pen hovering with side button pressed (pressure 0, buttons 32)
+    mgr.onPointerHover(
+      {
+        pointerId: 1,
+        pointerType: "pen",
+        clientX: 100,
+        clientY: 100,
+        pressure: 0,
+        tiltX: 0,
+        tiltY: 0,
+        twist: 0,
+        width: 1,
+        height: 1,
+        button: -1,
+        buttons: 32,
+        timeStamp: 1000,
+        isPrimary: true,
+      },
+      1000,
+    );
+    // Nib lands 40ms later even if Android drops barrel bit on first contact frame
+    const down = mgr.evaluatePointerDown(
+      {
+        pointerId: 1,
+        pointerType: "pen",
+        clientX: 102,
+        clientY: 102,
+        pressure: 0.4,
+        tiltX: 0,
+        tiltY: 0,
+        twist: 0,
+        width: 1,
+        height: 1,
+        button: 0,
+        buttons: 1,
+        timeStamp: 1040,
+        isPrimary: true,
+      },
+      1040,
+    );
+    expect(down.kind).toBe("erase-override");
+
+    // Mid-stroke barrel button press during pointermove
+    const mid = mgr.evaluateMidStrokeOverride({
+      pointerId: 1,
+      pointerType: "pen",
+      clientX: 120,
+      clientY: 120,
+      pressure: 0.5,
+      tiltX: 0,
+      tiltY: 0,
+      twist: 0,
+      width: 1,
+      height: 1,
+      button: 0,
+      buttons: 33, // 32 | 1
+      timeStamp: 1060,
+      isPrimary: true,
+    });
+    expect(mid).toBe("eraser");
   });
 });

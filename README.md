@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="assets/logo.jpg" alt="LibreNotes for Obsidian" width="160" style="border-radius: 24px;" />
+</p>
+
 # LibreNotes for Obsidian
 
 [![Add to Obsidian](assets/badge_obsidian.svg)](obsidian://show-plugin?id=librenotes)

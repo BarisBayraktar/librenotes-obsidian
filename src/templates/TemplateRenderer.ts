@@ -61,6 +61,7 @@ export const TEMPLATE_CATALOG: TemplateMetadata[] = [
   { kind: "cornell", name: "Cornell Notes", category: "Academic / STEM", description: "Cue column, main notes, and summary footer" },
   { kind: "grid-5mm", name: "5mm Graph Grid", category: "Academic / STEM", description: "Standard scientific graph grid" },
   { kind: "grid-10mm", name: "10mm Grid", category: "Academic / STEM", description: "Larger squares for equations and sketches" },
+  { kind: "checkered", name: "Checkered", category: "Basic", description: "Classic crisp squared notebook paper" },
   { kind: "grid-engineering", name: "Engineering Pad", category: "Academic / STEM", description: "Major/minor divisions with title frame" },
   { kind: "dot-grid", name: "Dot Grid", category: "Basic", description: "Subtle 5mm bullet-journal dots" },
   { kind: "isometric", name: "Isometric Grid", category: "Academic / STEM", description: "30° 3D geometry and physics diagrams" },
@@ -70,6 +71,7 @@ export const TEMPLATE_CATALOG: TemplateMetadata[] = [
   { kind: "weekly-planner", name: "Weekly Planner", category: "Planning", description: "7-day columns + priorities box" },
   { kind: "daily-planner", name: "Daily Schedule", category: "Planning", description: "Hourly timeline + tasks + notes" },
   { kind: "storyboard", name: "Two-Column / Storyboard", category: "Creative", description: "Balanced dual-column layout" },
+  { kind: "cover", name: "Notebook Cover Page", category: "Creative", description: "Displays the notebook's front cover art" },
 ];
 
 export function resolvePaperPalette(config: PageTemplateConfig): PaperPalette {
@@ -183,6 +185,24 @@ export function renderPageTemplate(
     case "grid-5mm":
     case "grid-10mm": {
       const step = config.kind === "grid-5mm" ? 14.17 : 28.35;
+      ctx.beginPath();
+      for (let x = step; x < width; x += step) {
+        ctx.moveTo(x, 0);
+        ctx.lineTo(x, height);
+      }
+      for (let y = step; y < height; y += step) {
+        ctx.moveTo(0, y);
+        ctx.lineTo(width, y);
+      }
+      ctx.stroke();
+      break;
+    }
+
+    case "checkered": {
+      const step = config.lineSpacingPt ?? 24;
+      ctx.strokeStyle = palette.line;
+      ctx.globalAlpha = 0.85;
+      ctx.lineWidth = 0.65;
       ctx.beginPath();
       for (let x = step; x < width; x += step) {
         ctx.moveTo(x, 0);

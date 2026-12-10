@@ -79,9 +79,12 @@ export class TileRenderer {
         const visibleBounds = viewport.getVisibleWorldBounds(canvasWidthCss, canvasHeightCss);
         this.pageRenderer.renderPage(octx, page, visibleBounds, {
           pdfBackgroundImage: overlay.pdfBackgroundImage,
+          coverBackgroundImage: overlay.coverBackgroundImage,
           imageCache: overlay.imageCache,
           audioPlayback: overlay.audioPlayback,
           searchHighlights: overlay.searchHighlights,
+          showPdfLinkOverlays: overlay.showPdfLinkOverlays,
+          hoveredPdfLinkId: overlay.hoveredPdfLinkId,
         });
       }
       this.cachedPageId = page.id;
@@ -112,6 +115,7 @@ export class TileRenderer {
 
     if (
       overlay.activeStroke ||
+      overlay.draftTape ||
       overlay.selection?.bbox ||
       (overlay.lassoPath && overlay.lassoPath.length >= 2) ||
       overlay.ruler?.getState().visible ||
@@ -154,6 +158,7 @@ export class TileRenderer {
       { minX: -1e6, minY: -1e6, maxX: 1e6, maxY: 1e6 },
       {
         activeStroke: overlay.activeStroke,
+        draftTape: overlay.draftTape,
         lassoPath: overlay.lassoPath,
         selection: overlay.selection,
         ruler: overlay.ruler,

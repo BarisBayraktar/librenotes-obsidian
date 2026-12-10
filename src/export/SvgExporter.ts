@@ -4,11 +4,12 @@
  * SPDX-License-Identifier: GPL-3.0-or-later
  */
 
-import type { PageData } from "../types/notebook";
+import type { NotebookCover, PageData } from "../types/notebook";
 import type { Stroke } from "../types/ink";
 import { StrokeEngine } from "../ink/StrokeEngine";
 import { INK_EFFECTS, getInkEffectDef } from "../ink/BrushEngine";
 import { resolvePaperPalette } from "../templates/TemplateRenderer";
+import { generateCoverSvg } from "../ui/CoverArt";
 import { escapeXml } from "../utils/sanitize";
 
 /**
@@ -19,7 +20,10 @@ import { escapeXml } from "../utils/sanitize";
 export class SvgExporter {
   constructor(private readonly strokeEngine = new StrokeEngine()) {}
 
-  exportPageToSvg(page: PageData, options?: { includeTemplate?: boolean }): string {
+  exportPageToSvg(
+    page: PageData,
+    options?: { includeTemplate?: boolean; cover?: NotebookCover },
+  ): string {
     const w = Math.round(page.width * 100) / 100;
     const h = Math.round(page.height * 100) / 100;
     const palette = resolvePaperPalette(page.template);
@@ -44,7 +48,15 @@ export class SvgExporter {
       `  <rect x="0" y="0" width="${w}" height="${h}" fill="${escapeXml(palette.background)}" />`,
     ];
 
-    if (options?.includeTemplate !== false) {
+    if (page.template.kind === "cover" && options?.cover) {
+      const coverHref =
+        options.cover.style === "custom" && options.cover.customImageDataUrl
+          ? options.cover.customImageDataUrl
+          : `data:image/svg+xml;charset=utf-8,${encodeURIComponent(generateCoverSvg(options.cover))}`;
+      parts.push(
+        `  <image x="0" y="0" width="${w}" height="${h}" preserveAspectRatio="none" href="${escapeXml(coverHref)}" />`,
+      );
+    } else if (options?.includeTemplate !== false) {
       parts.push(...this.renderTemplateSvg(page, palette.line, palette.accentLine));
     }
 
@@ -146,6 +158,16 @@ export class SvgExporter {
     } else if (kind === "grid-5mm" || kind === "grid-10mm" || kind === "grid-engineering") {
       const step = kind === "grid-10mm" ? 28.35 : 14.17;
       out.push(`  <g id="layer-template" stroke="${escapeXml(lineColor)}" stroke-width="0.55">`);
+      for (let x = step; x < page.width; x += step) {
+        out.push(`    <line x1="${x.toFixed(1)}" y1="0" x2="${x.toFixed(1)}" y2="${page.height}" />`);
+      }
+      for (let y = step; y < page.height; y += step) {
+        out.push(`    <line x1="0" y1="${y.toFixed(1)}" x2="${page.width}" y2="${y.toFixed(1)}" />`);
+      }
+      out.push(`  </g>`);
+    } else if (kind === "checkered") {
+      const step = page.template.lineSpacingPt ?? 24;
+      out.push(`  <g id="layer-template" stroke="${escapeXml(lineColor)}" stroke-opacity="0.85" stroke-width="0.6">`);
       for (let x = step; x < page.width; x += step) {
         out.push(`    <line x1="${x.toFixed(1)}" y1="0" x2="${x.toFixed(1)}" y2="${page.height}" />`);
       }

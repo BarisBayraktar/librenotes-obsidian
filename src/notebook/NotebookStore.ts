@@ -41,6 +41,8 @@ export interface CreateNotebookOptions {
   template?: PageTemplateConfig;
   tags?: string[];
   initialPageCount?: number;
+  /** When true, Page 1 renders the notebook's cover art and writing pages start at Page 2 */
+  includeCoverPage?: boolean;
 }
 
 export interface NotebookHandle {
@@ -146,15 +148,18 @@ export class NotebookStore {
       marginLeftPt: 64,
     };
 
-    const pageCount = Math.max(1, opts.initialPageCount ?? 1);
+    const contentPageCount = Math.max(1, opts.initialPageCount ?? 1);
+    const hasCoverPage = Boolean(opts.includeCoverPage) && pageMode !== "infinite" && defaultTemplate.kind !== "pdf";
+    const totalPageCount = hasCoverPage ? contentPageCount + 1 : contentPageCount;
     const pages: PageData[] = [];
     const pageOrder: string[] = [];
     const pageFiles: Record<string, string> = {};
     const dims = resolvePageDimensions(pageSize, orientation);
 
-    for (let i = 1; i <= pageCount; i++) {
+    for (let i = 1; i <= totalPageCount; i++) {
       const pageId = generateId("pg");
       const filename = formatPageFilename(i);
+      const isCover = hasCoverPage && i === 1;
       const page: PageData = {
         formatVersion: FORMAT_VERSION,
         id: pageId,
@@ -163,7 +168,7 @@ export class NotebookStore {
         height: dims.height,
         orientation,
         sizePreset: pageSize,
-        template: { ...defaultTemplate },
+        template: isCover ? { kind: "cover", paperTint: defaultTemplate.paperTint } : { ...defaultTemplate },
         rotation: 0,
         strokes: [],
         elements: [],
@@ -185,7 +190,9 @@ export class NotebookStore {
         style: opts.cover?.style ?? "leather-navy",
         accentColor: opts.cover?.accentColor ?? "#38bdf8",
         customColor: opts.cover?.customColor,
+        customSpineColor: opts.cover?.customSpineColor,
         customImagePath: opts.cover?.customImagePath,
+        customImageDataUrl: opts.cover?.customImageDataUrl,
         icon: opts.cover?.icon,
         subtitle: opts.cover?.subtitle,
       },
@@ -277,11 +284,248 @@ export class NotebookStore {
   }
 
   /**
-   * Lists distinct folder paths used across notebooks (for Noteshelf-style sidebar tree).
+   * Creates a folder (or nested subfolder like "University/Physics") inside `notebooksRoot`.
+   */
+  async createFolder(folderPath: string): Promise<string> {
+    const clean = sanitizeVaultPath(folderPath);
+    if (!clean) {
+      throw new Error("Folder name cannot be empty.");
+    }
+    const fullDir = joinVaultPath(this.notebooksRoot, clean);
+    await this.fs.mkdir(fullDir);
+    return clean;
+  }
+
+  /**
+   * Moves an existing notebook into a different folder (or "" for root).
+   */
+  async moveNotebookToFolder(handle: NotebookHandle, targetFolder: string): Promise<NotebookHandle> {
+    const cleanFolder = targetFolder ? sanitizeVaultPath(targetFolder) : "";
+    if (cleanFolder === handle.metadata.folder) {
+      return handle;
+    }
+
+    const baseName = sanitizeFilename(handle.metadata.title, "Notebook");
+    let destDir = joinVaultPath(this.notebooksRoot, cleanFolder, baseName);
+    let suffix = 1;
+    while (destDir !== handle.dirPath && (await this.fs.exists(destDir))) {
+      suffix++;
+      destDir = joinVaultPath(this.notebooksRoot, cleanFolder, `${baseName} ${suffix}`);
+    }
+
+    if (cleanFolder) {
+      await this.fs.mkdir(joinVaultPath(this.notebooksRoot, cleanFolder));
+    }
+    await this.fs.rename(handle.dirPath, destDir);
+
+    handle.metadata.folder = cleanFolder;
+    await this.saveMetadata(destDir, handle.metadata);
+    return {
+      metadata: handle.metadata,
+      dirPath: destDir,
+      markdownPath: this.notebookMarkdownPath(destDir, handle.metadata.title),
+    };
+  }
+
+  /**
+   * Renames a notebook on disk, updates its companion `<Title>.note.md` file and `notebook.json`,
+   * and returns the updated NotebookHandle.
+   */
+  async renameNotebook(handle: NotebookHandle, rawNewTitle: string): Promise<NotebookHandle> {
+    const cleanTitle = sanitizeFilename(rawNewTitle, "");
+    if (!cleanTitle) {
+      throw new Error("Notebook name cannot be empty.");
+    }
+    if (cleanTitle === handle.metadata.title) {
+      return handle;
+    }
+
+    const parentDir = handle.metadata.folder
+      ? joinVaultPath(this.notebooksRoot, handle.metadata.folder)
+      : this.notebooksRoot;
+    let destDir = joinVaultPath(parentDir, cleanTitle);
+    let suffix = 1;
+    while (destDir !== handle.dirPath && (await this.fs.exists(destDir))) {
+      suffix++;
+      destDir = joinVaultPath(parentDir, `${cleanTitle} ${suffix}`);
+    }
+    const finalTitle = suffix > 1 ? `${cleanTitle} ${suffix}` : cleanTitle;
+
+    const oldMdFilename = `${sanitizeFilename(handle.metadata.title)}.note.md`;
+    if (destDir !== handle.dirPath) {
+      await this.fs.rename(handle.dirPath, destDir);
+    }
+
+    const oldMdInNewDir = joinVaultPath(destDir, oldMdFilename);
+    const newMdPath = this.notebookMarkdownPath(destDir, finalTitle);
+    if (oldMdInNewDir !== newMdPath && (await this.fs.exists(oldMdInNewDir))) {
+      await this.fs.rename(oldMdInNewDir, newMdPath);
+    }
+
+    handle.metadata.title = finalTitle;
+    handle.metadata.updatedAt = Date.now();
+    await this.saveMetadata(destDir, handle.metadata);
+
+    const updatedHandle: NotebookHandle = {
+      metadata: handle.metadata,
+      dirPath: destDir,
+      markdownPath: newMdPath,
+    };
+
+    // Refresh companion .note.md heading & YAML frontmatter title cleanly
+    if (await this.fs.exists(newMdPath)) {
+      try {
+        const mdText = await this.fs.readText(newMdPath);
+        const escapedTitle = finalTitle.replace(/"/g, '\\"');
+        const updatedMd = mdText
+          .replace(/^title:\s*".*"$/m, `title: "${escapedTitle}"`)
+          .replace(/^#\s+.*$/m, `# ${finalTitle}`);
+        await this.fs.writeText(newMdPath, updatedMd);
+      } catch {
+        // Non-fatal if companion markdown cannot be rewritten
+      }
+    }
+
+    return updatedHandle;
+  }
+
+  /**
+   * Renames a folder inside `notebooksRoot` and updates `metadata.folder` for every notebook
+   * inside it (including nested subfolders). Returns the new relative folder path.
+   */
+  async renameFolder(oldFolderPath: string, rawNewName: string): Promise<string> {
+    const cleanOld = sanitizeVaultPath(oldFolderPath);
+    if (!cleanOld) {
+      throw new Error("Invalid folder path.");
+    }
+    const cleanNewLeaf = sanitizeFilename(rawNewName, "");
+    if (!cleanNewLeaf) {
+      throw new Error("Folder name cannot be empty.");
+    }
+
+    const parts = cleanOld.split("/");
+    parts[parts.length - 1] = cleanNewLeaf;
+    const newFolderPath = sanitizeVaultPath(parts.join("/"));
+    if (newFolderPath === cleanOld) {
+      return cleanOld;
+    }
+
+    const oldFull = joinVaultPath(this.notebooksRoot, cleanOld);
+    const newFull = joinVaultPath(this.notebooksRoot, newFolderPath);
+    if (await this.fs.exists(newFull)) {
+      throw new Error(`A folder named "${cleanNewLeaf}" already exists here.`);
+    }
+
+    if (await this.fs.exists(oldFull)) {
+      await this.fs.rename(oldFull, newFull);
+    } else {
+      await this.fs.mkdir(newFull);
+    }
+
+    // Update `metadata.folder` inside all notebooks that lived under `cleanOld`
+    const all = await this.listNotebooks();
+    const oldPrefix = `${cleanOld}/`;
+    for (const nb of all) {
+      if (nb.metadata.folder === cleanOld) {
+        nb.metadata.folder = newFolderPath;
+        await this.saveMetadata(nb.dirPath, nb.metadata);
+      } else if (nb.metadata.folder.startsWith(oldPrefix)) {
+        nb.metadata.folder = `${newFolderPath}/${nb.metadata.folder.slice(oldPrefix.length)}`;
+        await this.saveMetadata(nb.dirPath, nb.metadata);
+      }
+    }
+
+    return newFolderPath;
+  }
+
+  /**
+   * Deletes a folder inside `notebooksRoot`.
+   * - `"keep-notebooks"`: moves any contained notebooks safely to the parent folder (or root) first.
+   * - `"trash-notebooks"`: moves any contained notebooks into recoverable `.trash/` before removing the folder.
+   */
+  async deleteFolder(
+    folderPath: string,
+    mode: "keep-notebooks" | "trash-notebooks" = "keep-notebooks",
+  ): Promise<{ movedCount: number; trashedCount: number; parentFolder: string }> {
+    const clean = sanitizeVaultPath(folderPath);
+    if (!clean) {
+      throw new Error("Invalid folder path.");
+    }
+    const parts = clean.split("/");
+    parts.pop();
+    const parentFolder = parts.join("/");
+
+    const all = await this.listNotebooks();
+    const prefix = `${clean}/`;
+    const inside = all.filter(
+      (nb) => nb.metadata.folder === clean || nb.metadata.folder.startsWith(prefix),
+    );
+
+    let movedCount = 0;
+    let trashedCount = 0;
+    for (const nb of inside) {
+      if (mode === "trash-notebooks") {
+        await this.trashNotebook(nb);
+        trashedCount++;
+      } else {
+        await this.moveNotebookToFolder(nb, parentFolder);
+        movedCount++;
+      }
+    }
+
+    const fullPath = joinVaultPath(this.notebooksRoot, clean);
+    if (await this.fs.exists(fullPath)) {
+      await this.fs.rmdir(fullPath, true);
+    }
+
+    return { movedCount, trashedCount, parentFolder };
+  }
+
+  /**
+   * Fast single-page read of a notebook's first page (used to inspect PDF cover backgrounds
+   * without loading hundreds of pages in the Library view).
+   */
+  async readFirstPage(handle: NotebookHandle): Promise<PageData | null> {
+    const firstId = handle.metadata.pageOrder[0];
+    if (!firstId) return null;
+    const filename = handle.metadata.pageFiles[firstId] ?? formatPageFilename(1);
+    const fullPath = joinVaultPath(handle.dirPath, "pages", filename);
+    if (!(await this.fs.exists(fullPath))) return null;
+    try {
+      const raw = await this.fs.readText(fullPath);
+      return parsePageData(raw).data;
+    } catch {
+      return null;
+    }
+  }
+
+  /**
+   * Lists distinct folder paths under `notebooksRoot` (including empty user-created folders
+   * and nested subfolders) for the Library sidebar tree.
    */
   async listFolders(): Promise<string[]> {
-    const notebooks = await this.listNotebooks();
     const folders = new Set<string>();
+    const rootPrefix = `${this.notebooksRoot}/`;
+
+    if (await this.fs.exists(this.notebooksRoot)) {
+      const walk = async (dir: string): Promise<void> => {
+        const listed = await this.fs.list(dir);
+        if (listed.files.includes(this.notebookMetadataPath(dir))) {
+          return; // Stop at notebook leaf directories
+        }
+        if (dir !== this.notebooksRoot && dir.startsWith(rootPrefix)) {
+          folders.add(dir.slice(rootPrefix.length));
+        }
+        for (const sub of listed.folders) {
+          const name = sub.split("/").pop() ?? "";
+          if (!name || name.startsWith(".") || name.startsWith("_")) continue;
+          await walk(sub);
+        }
+      };
+      await walk(this.notebooksRoot);
+    }
+
+    const notebooks = await this.listNotebooks();
     for (const nb of notebooks) {
       if (!nb.metadata.folder) continue;
       const parts = nb.metadata.folder.split("/").filter(Boolean);
@@ -291,7 +535,7 @@ export class NotebookStore {
         folders.add(acc);
       }
     }
-    return Array.from(folders).sort();
+    return Array.from(folders).sort((a, b) => a.localeCompare(b));
   }
 
   /**

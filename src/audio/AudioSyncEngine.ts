@@ -7,6 +7,7 @@
 import type { AudioBinding } from "../ink/StrokeEngine";
 import type { Point2D, Stroke } from "../types/ink";
 import type { AudioRecordingMeta, PageData } from "../types/notebook";
+import { applyAudioOutputSink } from "./AudioDeviceManager";
 import { generateId } from "../utils/id";
 import { pointToSegmentDistance } from "../utils/math";
 
@@ -44,6 +45,7 @@ export class AudioSyncEngine {
   private audioEl: HTMLAudioElement | null = null;
   private activePlaybackAudioId: string | null = null;
   private activeObjectUrl: string | null = null;
+  private preferredOutputDeviceId = "default";
 
   isRecording(): boolean {
     return this.recorder !== null && this.recorder.state === "recording";
@@ -73,7 +75,11 @@ export class AudioSyncEngine {
   /**
    * Starts microphone capture completely offline (zero network traffic).
    */
-  async startRecording(title: string, startPageId: string): Promise<string> {
+  async startRecording(
+    title: string,
+    startPageId: string,
+    options?: { audioDeviceId?: string },
+  ): Promise<string> {
     if (this.isRecording()) {
       throw new Error("An audio recording is already in progress.");
     }
@@ -85,7 +91,19 @@ export class AudioSyncEngine {
       throw new Error("Audio recording is not supported in this environment.");
     }
 
-    this.stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+    const audioConstraints: MediaTrackConstraints | boolean =
+      options?.audioDeviceId && options.audioDeviceId !== "default"
+        ? {
+            deviceId: { ideal: options.audioDeviceId },
+            echoCancellation: true,
+            noiseSuppression: true,
+          }
+        : {
+            echoCancellation: true,
+            noiseSuppression: true,
+          };
+
+    this.stream = await navigator.mediaDevices.getUserMedia({ audio: audioConstraints });
     const preferredTypes = ["audio/webm;codecs=opus", "audio/webm", "audio/ogg;codecs=opus", "audio/mp4"];
     const mimeType =
       typeof MediaRecorder !== "undefined" && typeof MediaRecorder.isTypeSupported === "function"
@@ -155,6 +173,16 @@ export class AudioSyncEngine {
   }
 
   /**
+   * Sets preferred headphone/speaker output device for playback (uses setSinkId where supported).
+   */
+  async setOutputDevice(deviceId: string): Promise<void> {
+    this.preferredOutputDeviceId = deviceId || "default";
+    if (this.audioEl) {
+      await applyAudioOutputSink(this.audioEl, this.preferredOutputDeviceId);
+    }
+  }
+
+  /**
    * Loads an audio recording from vault bytes for playback & stroke-sync seeking.
    */
   loadForPlayback(audioId: string, bytes: Uint8Array, mimeType: string): void {
@@ -163,6 +191,7 @@ export class AudioSyncEngine {
     const blob = new Blob([bytes.slice().buffer], { type: mimeType || "audio/webm" });
     this.activeObjectUrl = URL.createObjectURL(blob);
     this.audioEl = new Audio(this.activeObjectUrl);
+    void applyAudioOutputSink(this.audioEl, this.preferredOutputDeviceId);
     this.activePlaybackAudioId = audioId;
   }
 

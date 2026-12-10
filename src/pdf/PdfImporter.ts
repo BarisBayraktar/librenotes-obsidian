@@ -4,6 +4,7 @@
  * SPDX-License-Identifier: GPL-3.0-or-later
  */
 
+import { loadPdfJs } from "obsidian";
 import { PDFDocument } from "pdf-lib";
 import type { LoadedNotebook, NotebookHandle, NotebookStore } from "../notebook/NotebookStore";
 import type { PageData, PdfLinkRegion, PdfOutlineNode } from "../types/notebook";
@@ -124,6 +125,16 @@ export class PdfImporter {
       loaded.handle.metadata.pdfOutline = info.outline;
     }
 
+    // Generate crisp first-page cover thumbnail so the PDF shows its own cover on the Library shelf
+    const coverThumb = await this.renderPdfCoverThumbnail(pdfBytes, 440);
+    if (coverThumb) {
+      loaded.handle.metadata.cover = {
+        ...loaded.handle.metadata.cover,
+        style: "custom",
+        customImageDataUrl: coverThumb,
+      };
+    }
+
     // Configure page 1 (including extracted PDF navigation links/macros)
     const p1 = loaded.pages[0];
     p1.width = first.width;
@@ -158,7 +169,7 @@ export class PdfImporter {
       await store.addPagesBatch(loaded.handle, loaded.pages, specs, undefined, {
         syncMarkdown: false,
       });
-    } else if (info.outline.length > 0) {
+    } else if (info.outline.length > 0 || Boolean(coverThumb)) {
       await store.saveMetadata(loaded.handle.dirPath, loaded.handle.metadata);
     }
 
@@ -200,10 +211,31 @@ export class PdfImporter {
     return store.addPagesBatch(handle, pages, specs, insertIndex);
   }
 
+  private async resolvePdfJs(): Promise<PdfJsLibGlobal | null> {
+    if (typeof window === "undefined" || typeof document === "undefined") return null;
+    const existing = (window as unknown as { pdfjsLib?: PdfJsLibGlobal }).pdfjsLib;
+    if (existing && typeof existing.getDocument === "function") {
+      return existing;
+    }
+    try {
+      const loaded = (await loadPdfJs()) as PdfJsLibGlobal | null | undefined;
+      if (loaded && typeof loaded.getDocument === "function") {
+        return loaded;
+      }
+      const afterLoad = (window as unknown as { pdfjsLib?: PdfJsLibGlobal }).pdfjsLib;
+      if (afterLoad && typeof afterLoad.getDocument === "function") {
+        return afterLoad;
+      }
+    } catch {
+      // PDF.js unavailable in headless/test environment
+    }
+    return null;
+  }
+
   /**
    * Renders a PDF page onto an offscreen canvas using Obsidian's bundled offline PDF.js
-   * (`window.pdfjsLib`), caching the parsed PDF document handle by `cacheKey` so tab/link
-   * jumping across large 700+ page PDFs stays instantaneous.
+   * (`loadPdfJs` / `window.pdfjsLib`), caching the parsed PDF document handle by `cacheKey`
+   * so tab/link jumping across large 700+ page PDFs stays instantaneous.
    */
   async renderPdfPageToCanvas(
     pdfBytes: Uint8Array,
@@ -211,11 +243,8 @@ export class PdfImporter {
     scale = 2.0,
     cacheKey?: string,
   ): Promise<HTMLCanvasElement | null> {
-    if (typeof window === "undefined" || typeof document === "undefined") return null;
-    const pdfjs = (window as unknown as { pdfjsLib?: PdfJsLibGlobal }).pdfjsLib;
-    if (!pdfjs || typeof pdfjs.getDocument !== "function") {
-      return null;
-    }
+    const pdfjs = await this.resolvePdfJs();
+    if (!pdfjs) return null;
 
     try {
       let pdfDoc = cacheKey ? this.pdfJsDocCache.get(cacheKey) : undefined;
@@ -240,6 +269,76 @@ export class PdfImporter {
       if (cacheKey) this.pdfJsDocCache.delete(cacheKey);
       return null;
     }
+  }
+
+  /**
+   * Renders page 1 of a PDF as a compact JPEG data URL suitable for a Library bookshelf cover.
+   */
+  async renderPdfCoverThumbnail(
+    pdfBytes: Uint8Array,
+    targetWidth = 440,
+    cacheKey?: string,
+  ): Promise<string | null> {
+    const pdfjs = await this.resolvePdfJs();
+    if (!pdfjs) return null;
+
+    try {
+      let pdfDoc = cacheKey ? this.pdfJsDocCache.get(cacheKey) : undefined;
+      let ownedDoc = false;
+      if (!pdfDoc) {
+        const loadingTask = pdfjs.getDocument({ data: pdfBytes.slice() });
+        pdfDoc = await loadingTask.promise;
+        if (cacheKey) {
+          this.rememberPdfDoc(cacheKey, pdfDoc);
+        } else {
+          ownedDoc = true;
+        }
+      }
+
+      const page = await pdfDoc.getPage(1);
+      const baseVp = page.getViewport({ scale: 1.0 });
+      const scale = Math.min(1.5, Math.max(0.3, targetWidth / Math.max(1, baseVp.width)));
+      const viewport = page.getViewport({ scale });
+      const canvas = document.createElement("canvas");
+      canvas.width = Math.max(1, Math.round(viewport.width));
+      canvas.height = Math.max(1, Math.round(viewport.height));
+      const ctx = canvas.getContext("2d");
+      if (!ctx) return null;
+      ctx.fillStyle = "#ffffff";
+      ctx.fillRect(0, 0, canvas.width, canvas.height);
+      await page.render({ canvasContext: ctx, viewport }).promise;
+
+      const dataUrl = canvas.toDataURL("image/jpeg", 0.85);
+      if (ownedDoc) {
+        try {
+          await pdfDoc.destroy?.();
+        } catch {
+          // ignore cleanup
+        }
+      }
+      return dataUrl && dataUrl.startsWith("data:image/") ? dataUrl : null;
+    } catch {
+      if (cacheKey) this.pdfJsDocCache.delete(cacheKey);
+      return null;
+    }
+  }
+
+  /**
+   * Downscales an already-rendered PDF page canvas into a compact JPEG cover thumbnail.
+   */
+  canvasToCoverThumbnail(source: HTMLCanvasElement, targetWidth = 440): string | null {
+    if (typeof document === "undefined" || source.width <= 0 || source.height <= 0) return null;
+    const scale = Math.min(1, targetWidth / source.width);
+    const out = document.createElement("canvas");
+    out.width = Math.max(1, Math.round(source.width * scale));
+    out.height = Math.max(1, Math.round(source.height * scale));
+    const ctx = out.getContext("2d");
+    if (!ctx) return null;
+    ctx.fillStyle = "#ffffff";
+    ctx.fillRect(0, 0, out.width, out.height);
+    ctx.drawImage(source, 0, 0, out.width, out.height);
+    const dataUrl = out.toDataURL("image/jpeg", 0.85);
+    return dataUrl && dataUrl.startsWith("data:image/") ? dataUrl : null;
   }
 
   /**

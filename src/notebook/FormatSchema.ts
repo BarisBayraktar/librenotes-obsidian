@@ -115,7 +115,7 @@ function sanitizeStroke(raw: unknown, warnings: string[]): Stroke | null {
       color,
       effect:
         typeof rawStyle.effect === "string" &&
-        ["solid", "rainbow", "galaxy", "lava", "ocean", "gold", "silver", "bronze"].includes(
+        ["solid", "rainbow", "galaxy", "maroon-black", "lava", "ocean", "gold", "silver", "bronze"].includes(
           rawStyle.effect,
         )
           ? (rawStyle.effect as Stroke["style"]["effect"])
@@ -550,8 +550,17 @@ export function parseNotebookMetadata(
         typeof rawCover.customColor === "string"
           ? sanitizeHexColor(rawCover.customColor, "#1e293b")
           : undefined,
+      customSpineColor:
+        typeof rawCover.customSpineColor === "string"
+          ? sanitizeHexColor(rawCover.customSpineColor, "#0f172a")
+          : undefined,
       customImagePath:
         typeof rawCover.customImagePath === "string" ? rawCover.customImagePath : undefined,
+      customImageDataUrl:
+        typeof rawCover.customImageDataUrl === "string" &&
+        rawCover.customImageDataUrl.startsWith("data:image/")
+          ? rawCover.customImageDataUrl
+          : undefined,
       icon: typeof rawCover.icon === "string" ? rawCover.icon : undefined,
       subtitle: typeof rawCover.subtitle === "string" ? rawCover.subtitle : undefined,
     },

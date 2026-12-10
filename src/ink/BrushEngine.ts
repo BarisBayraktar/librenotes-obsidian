@@ -31,10 +31,19 @@ export const INK_EFFECTS: InkEffectDef[] = [
   },
   {
     id: "galaxy",
-    label: "Galaxy",
-    stops: ["#6b21a8", "#4338ca", "#1d4ed8", "#0e7490", "#6366f1", "#9333ea"],
+    label: "Galaxy (OneNote)",
+    stops: ["#0f0c29", "#4c1d95", "#a21caf", "#ec4899", "#3b82f6", "#06b6d4", "#6d28d9", "#1e1b4b"],
     sparkleColor: "#ffffff",
-    cssGradient: "linear-gradient(135deg, #7e22ce, #3b82f6, #14b8a6, #4338ca)",
+    cssGradient:
+      "linear-gradient(135deg, #0f0c29 0%, #5b21b6 28%, #d946ef 52%, #2563eb 76%, #06b6d4 100%)",
+  },
+  {
+    id: "maroon-black",
+    label: "Maroon Black (Astro)",
+    stops: ["#090305", "#3b0712", "#7f1d1d", "#9f1239", "#4c0519", "#120408", "#881337"],
+    sparkleColor: "#fda4af",
+    cssGradient:
+      "linear-gradient(135deg, #090305 0%, #4c0519 36%, #9f1239 68%, #120408 100%)",
   },
   {
     id: "lava",
@@ -167,22 +176,49 @@ export class BrushEngine {
     const seedHex = computeChecksum(`${stroke.id}:sparkle`).slice(-8);
     const rand = mulberry32(parseInt(seedHex, 16) || 4242);
     const isGalaxy = effect.id === "galaxy";
+    const isMaroonBlack = effect.id === "maroon-black";
     const isMetallic = effect.id === "gold" || effect.id === "silver" || effect.id === "bronze";
 
     ctx.save();
-    ctx.fillStyle = effect.sparkleColor;
-    const step = Math.max(1, Math.floor(pts.length / 45));
+    const step = Math.max(1, Math.floor(pts.length / (isGalaxy ? 70 : 48)));
     for (let i = 0; i < pts.length; i += step) {
       const pt = pts[i];
-      if (rand() > (isGalaxy ? 0.55 : isMetallic ? 0.48 : 0.4)) continue;
-      const spread = stroke.style.width * 0.42;
+      const threshold = isGalaxy ? 0.68 : isMaroonBlack ? 0.42 : isMetallic ? 0.48 : 0.4;
+      if (rand() > threshold) continue;
+      const spread = stroke.style.width * 0.44;
       const sx = pt.x + (rand() - 0.5) * spread * 2;
       const sy = pt.y + (rand() - 0.5) * spread * 2;
-      const r = isGalaxy ? 0.45 + rand() * 0.95 : 0.35 + rand() * 0.65;
-      ctx.globalAlpha = alpha * (0.45 + rand() * 0.55);
-      ctx.beginPath();
-      ctx.arc(sx, sy, r, 0, Math.PI * 2);
-      ctx.fill();
+
+      if (isGalaxy) {
+        // Authentic OneNote Galaxy starfield: tiny white/cyan pinpoint stars + occasional 4-point star glint
+        const starTint = rand() > 0.72 ? "#bae6fd" : rand() > 0.85 ? "#f5d0fe" : "#ffffff";
+        ctx.fillStyle = starTint;
+        const r = 0.32 + rand() * 0.85;
+        ctx.globalAlpha = alpha * (0.55 + rand() * 0.45);
+        ctx.beginPath();
+        ctx.arc(sx, sy, r, 0, Math.PI * 2);
+        ctx.fill();
+
+        if (rand() > 0.78 && stroke.style.width >= 2.2) {
+          const arm = Math.min(stroke.style.width * 0.55, 2.2 + rand() * 1.4);
+          ctx.strokeStyle = "#ffffff";
+          ctx.lineWidth = 0.45;
+          ctx.globalAlpha = alpha * 0.85;
+          ctx.beginPath();
+          ctx.moveTo(sx - arm, sy);
+          ctx.lineTo(sx + arm, sy);
+          ctx.moveTo(sx, sy - arm);
+          ctx.lineTo(sx, sy + arm);
+          ctx.stroke();
+        }
+      } else {
+        ctx.fillStyle = effect.sparkleColor;
+        const r = isMaroonBlack ? 0.35 + rand() * 0.65 : 0.35 + rand() * 0.65;
+        ctx.globalAlpha = alpha * (0.45 + rand() * 0.55);
+        ctx.beginPath();
+        ctx.arc(sx, sy, r, 0, Math.PI * 2);
+        ctx.fill();
+      }
     }
     ctx.restore();
   }

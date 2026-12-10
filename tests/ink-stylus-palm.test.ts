@@ -86,9 +86,18 @@ describe("PressureCurve & StrokeEngine", () => {
     expect(hlStroke.points[1].y).toBe(50);
   });
 
-  it("includes all 7 OneNote-style special effect inks", () => {
+  it("includes all 8 OneNote & Astro special effect inks", () => {
     const ids = INK_EFFECTS.map((e) => e.id);
-    expect(ids).toEqual(["rainbow", "galaxy", "lava", "ocean", "gold", "silver", "bronze"]);
+    expect(ids).toEqual([
+      "rainbow",
+      "galaxy",
+      "maroon-black",
+      "lava",
+      "ocean",
+      "gold",
+      "silver",
+      "bronze",
+    ]);
   });
 });
 

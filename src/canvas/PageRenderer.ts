@@ -21,6 +21,7 @@ import type { HoverState } from "../ink/StylusInputManager";
 import type { RulerTool } from "../tools/RulerTool";
 import type { SelectionState } from "../tools/LassoTool";
 import { renderPageTemplate } from "../templates/TemplateRenderer";
+import { formatLatexForCanvas } from "../tools/ScientificCalculator";
 import { SpatialIndex } from "./SpatialIndex";
 import { bboxIntersects } from "../utils/math";
 
@@ -42,6 +43,10 @@ export interface RenderOverlayState {
   activeToolBrushRadius?: number;
   /** Optional pre-rendered PDF background canvas for this page */
   pdfBackgroundImage?: HTMLCanvasElement | HTMLImageElement | null;
+  /** Optional notebook front cover image (for Page 1 cover pages) */
+  coverBackgroundImage?: HTMLImageElement | null;
+  /** Optional live Study Tape drag preview */
+  draftTape?: TapeElement | null;
   /** Optional map of resolved attachment/sticker images */
   imageCache?: Map<string, HTMLImageElement>;
   /** Highlight extracted interactive PDF link/tab hotspots */
@@ -101,8 +106,11 @@ export class PageRenderer {
       ctx.clip();
     }
 
-    // 2. Template background & optional PDF background layer
+    // 2. Template background & optional Cover / PDF background layer
     renderPageTemplate(ctx, page.width, page.height, page.template);
+    if (page.template.kind === "cover" && overlay?.coverBackgroundImage) {
+      ctx.drawImage(overlay.coverBackgroundImage, 0, 0, page.width, page.height);
+    }
     if (overlay?.pdfBackgroundImage) {
       ctx.drawImage(overlay.pdfBackgroundImage, 0, 0, page.width, page.height);
     }
@@ -159,9 +167,12 @@ export class PageRenderer {
       }
     }
 
-    // 7. Live active stroke preview
+    // 7. Live active stroke & draft tape preview
     if (overlay?.activeStroke) {
       this.brushEngine.renderStroke(ctx, overlay.activeStroke);
+    }
+    if (overlay?.draftTape) {
+      this.renderElement(ctx, overlay.draftTape, overlay?.imageCache);
     }
 
     // 8. Search match highlights
@@ -393,27 +404,39 @@ export class PageRenderer {
   private renderText(ctx: CanvasRenderingContext2D, el: TextElement): void {
     if (el.backgroundColor && el.backgroundColor !== "transparent") {
       ctx.fillStyle = el.backgroundColor;
-      ctx.fillRect(el.x, el.y, el.width, el.height);
+      ctx.beginPath();
+      ctx.roundRect(el.x, el.y, el.width, el.height, 6);
+      ctx.fill();
+    } else if (el.latex) {
+      ctx.fillStyle = "rgba(99, 102, 241, 0.06)";
+      ctx.strokeStyle = "rgba(99, 102, 241, 0.25)";
+      ctx.lineWidth = 1;
+      ctx.beginPath();
+      ctx.roundRect(el.x, el.y, el.width, el.height, 6);
+      ctx.fill();
+      ctx.stroke();
     }
+
     const weight = el.bold ? "700 " : "";
-    const style = el.italic ? "italic " : "";
-    ctx.font = `${style}${weight}${el.fontSize}px ${el.fontFamily || "sans-serif"}`;
+    const style = el.italic || el.latex ? "italic " : "";
+    const fontFace = el.latex ? "Georgia, 'Times New Roman', serif" : el.fontFamily || "sans-serif";
+    ctx.font = `${style}${weight}${el.fontSize}px ${fontFace}`;
     ctx.fillStyle = el.color;
     ctx.textAlign = el.align;
     ctx.textBaseline = "top";
 
-    const display = el.latex ? `∑ ${el.latex}` : el.content;
+    const display = el.latex ? formatLatexForCanvas(el.latex) : el.content;
     const lines = display.split("\n");
-    const lineHeight = el.fontSize * 1.35;
+    const lineHeight = el.fontSize * 1.38;
     const textX =
       el.align === "center"
         ? el.x + el.width * 0.5
         : el.align === "right"
-          ? el.x + el.width - 4
-          : el.x + 4;
+          ? el.x + el.width - 8
+          : el.x + 8;
 
     for (let i = 0; i < lines.length; i++) {
-      ctx.fillText(lines[i], textX, el.y + 4 + i * lineHeight, Math.max(20, el.width - 8));
+      ctx.fillText(lines[i], textX, el.y + 6 + i * lineHeight, Math.max(24, el.width - 16));
     }
   }
 

@@ -7,7 +7,8 @@
 import { ItemView, Notice, WorkspaceLeaf } from "obsidian";
 import type LibreNotesPlugin from "../main";
 import type { LoadedNotebook } from "../notebook/NotebookStore";
-import type { EraserMode, PenPreset, Point2D, Stroke, StrokeStyle } from "../types/ink";
+import type { BrushType, EraserMode, PenPreset, Point2D, Stroke, StrokeStyle } from "../types/ink";
+import type { StickyNoteElement, TapeElement, TextElement } from "../types/elements";
 import type { PageData, PaperTint, PdfLinkAction, PdfOutlineNode, TemplateKind } from "../types/notebook";
 import type { BoundingBox } from "../types/ink";
 import { StrokeEngine } from "../ink/StrokeEngine";
@@ -24,6 +25,7 @@ import { LassoTool } from "../tools/LassoTool";
 import { BUILTIN_STICKERS } from "../tools/StickerLibrary";
 import { UndoManager } from "../history/UndoManager";
 import { AudioSyncEngine } from "../audio/AudioSyncEngine";
+import { CanvasVideoRecorder } from "../audio/CanvasVideoRecorder";
 import { SpeechTranscriber } from "../audio/SpeechTranscriber";
 import { MarkdownConverter, type ConversionTarget } from "../recognition/MarkdownConverter";
 import { PdfImporter } from "../pdf/PdfImporter";
@@ -33,13 +35,24 @@ import {
   hitTestPdfLinks,
   resolvePdfLinkTargetPageIndex,
 } from "../pdf/PdfMacroParser";
-import { TEMPLATE_CATALOG } from "../templates/TemplateRenderer";
+import { renderPageTemplate, TEMPLATE_CATALOG, type TemplateMetadata } from "../templates/TemplateRenderer";
 import {
   ExportNotebookModal,
   HandwritingTrainerModal,
   InsertWikilinkModal,
+  RenameModal,
   VersionHistoryModal,
 } from "./Modals";
+import {
+  RecordingPreviewModal,
+  RecordingStudioModal,
+  type RecordingMode,
+  type RecordingStudioConfig,
+} from "./RecordingStudioModal";
+import { append3dPenIcon, appendIcon, type IconName } from "./Icons";
+import { generateCoverSvg } from "./CoverArt";
+import { CalculatorPanel } from "./CalculatorPanel";
+import { formatLatexForCanvas } from "../tools/ScientificCalculator";
 import { generateId } from "../utils/id";
 import { joinVaultPath, sanitizeLinkUri } from "../utils/sanitize";
 
@@ -54,6 +67,7 @@ export type ActiveTool =
   | "laser"
   | "add-space"
   | "text"
+  | "latex"
   | "sticky"
   | "tape"
   | "sticker"
@@ -82,6 +96,7 @@ export class CanvasView extends ItemView {
   private readonly lassoTool = new LassoTool();
   private readonly undoManager: UndoManager;
   private readonly audioEngine = new AudioSyncEngine();
+  private readonly videoRecorder = new CanvasVideoRecorder();
   private readonly speechTranscriber = new SpeechTranscriber();
   private readonly mdConverter: MarkdownConverter;
   private readonly pdfImporter = new PdfImporter();
@@ -90,6 +105,8 @@ export class CanvasView extends ItemView {
   // Active tool & UI state
   private activeTool: ActiveTool = "pen";
   private activeStyle: StrokeStyle;
+  private lastPenStyle: StrokeStyle;
+  private lastHighlighterStyle: StrokeStyle;
   private eraserMode: EraserMode;
   private eraserRadius: number;
   private activeStickerId = BUILTIN_STICKERS[0].id;
@@ -97,10 +114,50 @@ export class CanvasView extends ItemView {
   private sidebarTab: "pages" | "outline" = "pages";
   private showSearchBar = false;
   private showPenPopover = false;
+  private showPageOptions = false;
+  private showCalculator = false;
+  private showInsertMenu = false;
+  private editingFavDock = false;
+  private draggedPresetId: string | null = null;
+  private insertPosition: "after" | "before" | "end" = "after";
+  private insertPaperTint: PaperTint = "cream";
+  private insertCustomPaperColor = "#fff8e7";
+  private insertTemplateCategory: "All" | TemplateMetadata["category"] = "All";
   private showStickerDrawer = false;
   private showPdfLinkOverlays = false;
+  private readOnlyMode = false;
+  private instructorMode = false;
+  private instructorSpotlight = false;
+  private instructorTimerRunning = false;
+  private instructorElapsedSec = 0;
+  private instructorTimerHandle: number | null = null;
+  private instructorTimerEl: HTMLElement | null = null;
+  private videoRecTimerHandle: number | null = null;
+  private videoRecTimeEl: HTMLElement | null = null;
+  private videoRecLevelBars: HTMLElement[] = [];
+  private preferredMicDeviceId = "default";
+  private preferredOutputDeviceId = "default";
+  private monitorMicDuringRec = false;
+  private spotlightScreenPos: Point2D | null = null;
   private hoveredPdfLinkId: string | null = null;
   private searchHighlights: BoundingBox[] = [];
+
+  // Study Tape drawing options & live drag state
+  private tapeColor = "#8b5cf6";
+  private tapeThickness = 26;
+  private tapePattern: TapeElement["pattern"] = "striped";
+  private tapeDragStart: Point2D | null = null;
+  private draftTape: TapeElement | null = null;
+
+  // Interactive on-canvas editor state (Text / Sticky Note / LaTeX)
+  private editingElementId: string | null = null;
+  private overlayLayerEl: HTMLElement | null = null;
+  private activeEditorEl: HTMLElement | null = null;
+  private readonly calculatorPanel: CalculatorPanel;
+
+  // Cover page image cache
+  private coverBgImage: HTMLImageElement | null = null;
+  private coverBgKey = "";
 
   // PDF / Link jump history stack (supports Back/Forward buttons & PDF /Named /GoBack /GoForward)
   private navBackStack: number[] = [];
@@ -108,7 +165,10 @@ export class CanvasView extends ItemView {
 
   // Runtime caches (bounded LRU for huge 700+ page PDFs)
   private pdfCanvasCache = new Map<string, HTMLCanvasElement>();
+  private pdfThumbCache = new Map<string, HTMLCanvasElement>();
   private readonly maxCachedPdfCanvases = 18;
+  private readonly maxCachedPdfThumbs = 60;
+  private thumbObserver: IntersectionObserver | null = null;
   private imageCache = new Map<string, HTMLImageElement>();
   private backfilledPdfPaths = new Set<string>();
 
@@ -122,6 +182,7 @@ export class CanvasView extends ItemView {
   private pointerMovedDistance = 0;
   private hoverWorldPos: Point2D | null = null;
   private draggingRuler = false;
+  private rotatingRuler = false;
   private draggingSelection = false;
   private panningWithMouse = false;
   private holdSnapTimer: number | null = null;
@@ -141,9 +202,44 @@ export class CanvasView extends ItemView {
       plugin.settings.penPresets.find((p) => p.id === plugin.settings.activePresetId) ??
       plugin.settings.penPresets[0];
     this.activeStyle = { ...activePreset.style };
+    const defaultPen =
+      plugin.settings.penPresets.find((p) => !p.style.brush.startsWith("highlighter")) ??
+      activePreset;
+    const defaultHl =
+      plugin.settings.penPresets.find((p) => p.style.brush.startsWith("highlighter")) ?? {
+        style: {
+          brush: "highlighter-chisel" as BrushType,
+          width: 16,
+          color: "#fde047",
+          opacity: 0.38,
+          smoothing: 0.5,
+          pressureSensitivity: 0.1,
+          tiltSensitivity: 0.25,
+          nibAngle: 30,
+          taperEnds: false,
+        },
+      };
+    this.lastPenStyle = { ...defaultPen.style };
+    this.lastHighlighterStyle = { ...defaultHl.style };
     this.eraserMode = plugin.settings.defaultEraserMode;
     this.eraserRadius = plugin.settings.eraserRadiusPt;
     this.showPageSidebar = plugin.settings.showPageThumbnailsSidebar;
+
+    this.calculatorPanel = new CalculatorPanel({
+      onInsertEquation: (expr, answer) => {
+        const latex = answer ? `${expr} = ${answer}` : expr;
+        this.insertMathElementAtViewportCenter(latex);
+      },
+      onInsertAnswer: (answer) => {
+        this.insertMathElementAtViewportCenter(answer);
+      },
+      onClose: () => {
+        this.showCalculator = false;
+        this.buildWorkspaceDom();
+        this.resizeCanvas();
+        this.scheduleRender();
+      },
+    });
 
     this.strokeEngine.getPressureCurve().setGamma(plugin.settings.stylus.pressureGamma);
     this.stylusManager = new StylusInputManager(plugin.settings.stylus);
@@ -177,7 +273,16 @@ export class CanvasView extends ItemView {
   }
 
   getIcon(): string {
-    return "pencil";
+    return "librenotes-logo";
+  }
+
+  private brushIconName(brush: StrokeStyle["brush"]): IconName {
+    if (brush.startsWith("highlighter")) return "highlighter";
+    if (brush === "ballpoint") return "ballpoint";
+    if (brush === "felt") return "felt";
+    if (brush === "brush") return "brush";
+    if (brush === "pencil") return "pencil";
+    return "fountain";
   }
 
   async openNotebook(dirPath: string, initialPageNumber?: number): Promise<void> {
@@ -200,6 +305,9 @@ export class CanvasView extends ItemView {
     this.lassoTool.clearSelection();
     this.searchHighlights = [];
     this.pdfCanvasCache.clear();
+    this.pdfThumbCache.clear();
+    this.thumbObserver?.disconnect();
+    this.thumbObserver = null;
     this.pdfImporter.clearCache();
     this.navBackStack = [];
     this.navForwardStack = [];
@@ -227,8 +335,12 @@ export class CanvasView extends ItemView {
     if (!this.notebook) {
       this.contentEl.empty();
       const empty = this.contentEl.createDiv({ cls: "ln-empty-state" });
+      const logoBox = empty.createDiv({ cls: "ln-empty-logo" });
+      appendIcon(logoBox, "logo", 56);
       empty.createEl("p", { text: "Open a notebook from the LibreNotes Library to start writing." });
-      const btn = empty.createEl("button", { cls: "ln-btn ln-btn-primary", text: "Open Library" });
+      const btn = empty.createEl("button", { cls: "ln-cta-pill", attr: { type: "button" } });
+      appendIcon(btn, "library", 15);
+      btn.createSpan({ text: "Open Library" });
       btn.addEventListener("click", () => void this.plugin.openLibraryView());
     }
   }
@@ -236,10 +348,22 @@ export class CanvasView extends ItemView {
   async onClose(): Promise<void> {
     await this.flushAutosave();
     this.audioEngine.destroy();
+    this.videoRecorder.destroy();
+    if (this.videoRecTimerHandle !== null) {
+      window.clearInterval(this.videoRecTimerHandle);
+      this.videoRecTimerHandle = null;
+    }
     this.pdfImporter.clearCache();
     this.pdfCanvasCache.clear();
+    this.pdfThumbCache.clear();
+    this.thumbObserver?.disconnect();
+    this.thumbObserver = null;
     if (this.rafId !== null) cancelAnimationFrame(this.rafId);
     if (this.playbackRafId !== null) cancelAnimationFrame(this.playbackRafId);
+    if (this.instructorTimerHandle !== null) {
+      window.clearInterval(this.instructorTimerHandle);
+      this.instructorTimerHandle = null;
+    }
   }
 
   // ─── Workspace UI Construction ─────────────────────────────────────────────
@@ -249,25 +373,39 @@ export class CanvasView extends ItemView {
     root.empty();
     root.addClass("ln-canvas-root");
     if (this.plugin.settings.leftHandedMode) root.addClass("is-left-handed");
+    if (this.instructorMode) root.addClass("is-instructor-mode");
+    else root.removeClass("is-instructor-mode");
 
     if (!this.notebook) return;
     const page = this.getCurrentPage();
     if (!page) return;
 
-    // 1. Top Header Bar (Navigation + Title + Audio + Search + Export)
-    const header = root.createDiv({ cls: "ln-topbar" });
+    // Instructor / Presenter Mode: distraction-free full-canvas teaching stage!
+    if (this.instructorMode) {
+      this.buildInstructorWorkspaceDom(root, page);
+      return;
+    }
 
-    const leftGroup = header.createDiv({ cls: "ln-toolbar-group" });
-    const backBtn = leftGroup.createEl("button", { cls: "ln-btn-sm", text: "← Library" });
+    // 1. Minimalist Single-Row Pill-Grouped Header Bar
+    const header = root.createDiv({ cls: "ln-topbar ln-topbar-minimal" });
+
+    // Left Navigation Pill
+    const leftPill = header.createDiv({ cls: "ln-pill-group" });
+    const backBtn = leftPill.createEl("button", {
+      cls: "ln-icon-btn",
+      attr: { type: "button", title: "Back to Library", "aria-label": "Back to Library" },
+    });
+    appendIcon(backBtn, "back", 16);
     backBtn.addEventListener("click", () => {
       void this.flushAutosave().then(() => this.plugin.openLibraryView());
     });
 
-    const pagesToggle = leftGroup.createEl("button", {
-      cls: `ln-btn-sm ${this.showPageSidebar ? "is-active" : ""}`,
-      text: `📑 ${this.currentPageIndex + 1}/${this.notebook.pages.length}`,
-      attr: { title: "Toggle Page Navigator" },
+    const pagesToggle = leftPill.createEl("button", {
+      cls: `ln-icon-btn ln-icon-btn-labeled ${this.showPageSidebar ? "is-active" : ""}`,
+      attr: { type: "button", title: "Pages & PDF Outline" },
     });
+    appendIcon(pagesToggle, "pages", 15);
+    pagesToggle.createSpan({ cls: "ln-mini-badge", text: `${this.currentPageIndex + 1}/${this.notebook.pages.length}` });
     pagesToggle.addEventListener("click", () => {
       this.showPageSidebar = !this.showPageSidebar;
       this.buildWorkspaceDom();
@@ -275,31 +413,11 @@ export class CanvasView extends ItemView {
       this.scheduleRender();
     });
 
-    leftGroup.createSpan({ cls: "ln-doc-title", text: this.notebook.handle.metadata.title });
-
-    if (this.navBackStack.length > 0 || this.navForwardStack.length > 0) {
-      const navBackBtn = leftGroup.createEl("button", {
-        cls: "ln-icon-btn",
-        text: "⬅",
-        attr: { title: "Jump Back (Alt+←)", disabled: this.navBackStack.length === 0 ? "true" : null },
-      });
-      if (this.navBackStack.length === 0) navBackBtn.disabled = true;
-      navBackBtn.addEventListener("click", () => void this.navigateHistoryBack());
-
-      const navFwdBtn = leftGroup.createEl("button", {
-        cls: "ln-icon-btn",
-        text: "➡",
-        attr: { title: "Jump Forward (Alt+→)" },
-      });
-      if (this.navForwardStack.length === 0) navFwdBtn.disabled = true;
-      navFwdBtn.addEventListener("click", () => void this.navigateHistoryForward());
-    }
-
-    const bmBtn = leftGroup.createEl("button", {
+    const bmBtn = leftPill.createEl("button", {
       cls: `ln-icon-btn ${page.bookmark ? "is-active" : ""}`,
-      text: page.bookmark ? "🔖" : "🏷️",
-      attr: { title: "Bookmark this page" },
+      attr: { type: "button", title: "Bookmark page", "aria-label": "Bookmark page" },
     });
+    appendIcon(bmBtn, page.bookmark ? "bookmark-filled" : "bookmark", 15);
     bmBtn.addEventListener("click", () => {
       this.pdfAnnotator.toggleBookmark(page);
       this.queueAutosave();
@@ -308,50 +426,266 @@ export class CanvasView extends ItemView {
       this.scheduleRender();
     });
 
-    const rightGroup = header.createDiv({ cls: "ln-toolbar-group" });
-
-    const undoBtn = rightGroup.createEl("button", {
-      cls: "ln-icon-btn",
-      text: "↩️",
-      attr: { title: "Undo (Ctrl+Z / 2-finger tap)" },
-    });
-    undoBtn.addEventListener("click", () => this.performUndo());
-
-    const redoBtn = rightGroup.createEl("button", {
-      cls: "ln-icon-btn",
-      text: "↪️",
-      attr: { title: "Redo (Ctrl+Shift+Z / 3-finger tap)" },
-    });
-    redoBtn.addEventListener("click", () => this.performRedo());
-
-    // Synchronized Audio Record / Play button
-    const isRec = this.audioEngine.isRecording();
-    const recBtn = rightGroup.createEl("button", {
-      cls: `ln-btn-sm ${isRec ? "is-recording" : ""}`,
-      text: isRec ? "⏹ Stop Rec" : "🎙️ Record",
-      attr: { title: "Notability-style synchronized lecture audio recording" },
-    });
-    recBtn.addEventListener("click", () => void this.toggleAudioRecording());
-
-    if (this.notebook.handle.metadata.audioRecordings.length > 0) {
-      const seekBtn = rightGroup.createEl("button", {
-        cls: `ln-btn-sm ${this.activeTool === "audio-seek" ? "is-active" : ""}`,
-        text: "🎧 Tap Ink",
-        attr: { title: "Tap any handwritten stroke to jump to that audio timestamp" },
+    if (this.navBackStack.length > 0 || this.navForwardStack.length > 0) {
+      const navBackBtn = leftPill.createEl("button", {
+        cls: "ln-icon-btn",
+        attr: { type: "button", title: "Jump Back (Alt+←)", "aria-label": "Jump Back" },
       });
-      seekBtn.addEventListener("click", () => {
-        this.activeTool = this.activeTool === "audio-seek" ? "pen" : "audio-seek";
+      appendIcon(navBackBtn, "back", 15);
+      if (this.navBackStack.length === 0) navBackBtn.disabled = true;
+      navBackBtn.addEventListener("click", () => void this.navigateHistoryBack());
+
+      const navFwdBtn = leftPill.createEl("button", {
+        cls: "ln-icon-btn",
+        attr: { type: "button", title: "Jump Forward (Alt+→)", "aria-label": "Jump Forward" },
+      });
+      appendIcon(navFwdBtn, "forward", 15);
+      if (this.navForwardStack.length === 0) navFwdBtn.disabled = true;
+      navFwdBtn.addEventListener("click", () => void this.navigateHistoryForward());
+    }
+
+    // Center Minimalist Tools Pill: ONLY Pen Types | Visually Separate Highlighter | Core Tools
+    if (!this.readOnlyMode) {
+      const centerPill = header.createDiv({ cls: "ln-pill-group ln-pill-center" });
+
+      // A) Pen Types ONLY (no duplicate color presets in top bar!)
+      const penTypes: { brush: BrushType; icon: IconName; label: string }[] = [
+        { brush: "fountain", icon: "fountain", label: "Fountain Pen" },
+        { brush: "ballpoint", icon: "ballpoint", label: "Ballpoint Pen" },
+        { brush: "pencil", icon: "pencil", label: "2B Graphite Pencil" },
+        { brush: "felt", icon: "felt", label: "Felt Marker" },
+        { brush: "brush", icon: "brush", label: "Calligraphy Brush" },
+      ];
+
+      const penTypeRow = centerPill.createDiv({ cls: "ln-pen-type-group" });
+      for (const pt of penTypes) {
+        const isActive = this.activeTool === "pen" && this.activeStyle.brush === pt.brush;
+        const btn = penTypeRow.createEl("button", {
+          cls: `ln-tool-btn ln-pen-type-btn ${isActive ? "is-active" : ""}`,
+          attr: { type: "button", title: `${pt.label} (click again for colors & effects)`, "aria-label": pt.label },
+        });
+        appendIcon(btn, pt.icon, 16);
+        if (isActive) {
+          const swatch = btn.createSpan({ cls: "ln-pen-active-bar" });
+          const eff = getInkEffectDef(this.activeStyle.effect);
+          if (eff) swatch.style.background = eff.cssGradient;
+          else swatch.style.backgroundColor = this.activeStyle.color;
+        }
+        btn.addEventListener("click", () => {
+          if (isActive) {
+            this.showPenPopover = !this.showPenPopover;
+          } else {
+            this.activeTool = "pen";
+            this.activeStyle = {
+              ...this.lastPenStyle,
+              brush: pt.brush,
+              opacity: pt.brush === "pencil" ? 0.88 : 1,
+            };
+            this.lastPenStyle = { ...this.activeStyle };
+            this.showPenPopover = false;
+            this.showStickerDrawer = false;
+            this.lassoTool.clearSelection();
+          }
+          this.buildWorkspaceDom();
+          this.resizeCanvas();
+          this.scheduleRender();
+        });
+      }
+
+      centerPill.createSpan({ cls: "ln-toolbar-sep" });
+
+      // B) Visually Separated Highlighter Button (distinct chisel highlight pill)
+      const isHlActive = this.activeTool === "highlighter";
+      const hlBtn = centerPill.createEl("button", {
+        cls: `ln-tool-btn ln-highlighter-btn ${isHlActive ? "is-active" : ""}`,
+        attr: {
+          type: "button",
+          title: "Highlighter (click again for Chisel / Round / Straight & colors)",
+          "aria-label": "Highlighter",
+        },
+      });
+      appendIcon(hlBtn, "highlighter", 16);
+      const hlBar = hlBtn.createSpan({ cls: "ln-hl-swatch-bar" });
+      hlBar.style.backgroundColor = this.lastHighlighterStyle.color;
+      hlBtn.addEventListener("click", () => {
+        if (isHlActive) {
+          this.showPenPopover = !this.showPenPopover;
+        } else {
+          this.activeTool = "highlighter";
+          this.activeStyle = { ...this.lastHighlighterStyle };
+          this.showPenPopover = false;
+          this.showStickerDrawer = false;
+          this.lassoTool.clearSelection();
+        }
+        this.buildWorkspaceDom();
+        this.resizeCanvas();
+        this.scheduleRender();
+      });
+
+      centerPill.createSpan({ cls: "ln-toolbar-sep" });
+
+      // C) Core Creative & STEM Tools
+      const addToolBtn = (tool: ActiveTool, icon: IconName, label: string) => {
+        const btn = centerPill.createEl("button", {
+          cls: `ln-tool-btn ${this.activeTool === tool ? "is-active" : ""}`,
+          attr: { type: "button", title: label, "aria-label": label },
+        });
+        appendIcon(btn, icon, 16);
+        btn.addEventListener("click", () => {
+          this.activeTool = tool;
+          this.showPenPopover = false;
+          this.showStickerDrawer = tool === "sticker";
+          if (tool !== "lasso") this.lassoTool.clearSelection();
+          this.buildWorkspaceDom();
+          this.resizeCanvas();
+          this.scheduleRender();
+        });
+      };
+
+      addToolBtn("eraser", "eraser", "Eraser (E)");
+      addToolBtn("lasso", "lasso", "Lasso Select / Convert (L)");
+      addToolBtn("shape", "shapes", "Auto-Shape");
+
+      const rulerBtn = centerPill.createEl("button", {
+        cls: `ln-tool-btn ${this.rulerTool.getState().visible ? "is-active" : ""}`,
+        attr: { type: "button", title: "Toggle Interactive Ruler (R) — drag middle to move, drag ends to rotate", "aria-label": "Ruler" },
+      });
+      appendIcon(rulerBtn, "ruler", 16);
+      rulerBtn.addEventListener("click", () => {
+        const center = this.getViewportCenterWorld(page);
+        this.rulerTool.toggle(center.x, center.y);
+        this.tileRenderer.markDirty();
+        this.buildWorkspaceDom();
+        this.resizeCanvas();
+        this.scheduleRender();
+      });
+
+      addToolBtn("tape", "tape", "Study Tape — click & drag to draw tape over answers");
+      addToolBtn("text", "text", "Interactive Text Box (T)");
+      addToolBtn("sticky", "sticky", "Interactive Sticky Note");
+      addToolBtn("latex", "sigma", "Insert / Edit LaTeX Equation");
+
+      const calcBtn = centerPill.createEl("button", {
+        cls: `ln-tool-btn ${this.showCalculator ? "is-active" : ""}`,
+        attr: { type: "button", title: "Scientific Calculator", "aria-label": "Calculator" },
+      });
+      appendIcon(calcBtn, "calculator", 16);
+      calcBtn.addEventListener("click", () => {
+        this.showCalculator = !this.showCalculator;
+        this.buildWorkspaceDom();
+        this.resizeCanvas();
+        this.scheduleRender();
+      });
+
+      addToolBtn("sticker", "sticker", "Stickers & Realistic Torn Paper");
+      addToolBtn("wikilink", "wikilink", "Obsidian [[Wikilink]]");
+      addToolBtn("pan", "hand", "Pan / Hand");
+    }
+
+    // Right Utility Pill (+ Insert Page/Image/PDF, Page Options, Read Mode, Export, Search)
+    const rightPill = header.createDiv({ cls: "ln-pill-group" });
+
+    if (!this.readOnlyMode) {
+      const addBtn = rightPill.createEl("button", {
+        cls: `ln-icon-btn ${this.showInsertMenu ? "is-active" : ""}`,
+        attr: {
+          type: "button",
+          title: "Add Page (choose template), Add Image, or Import PDF",
+          "aria-label": "Add Page, Image, or PDF",
+        },
+      });
+      appendIcon(addBtn, "plus", 16);
+      addBtn.addEventListener("click", (e) => {
+        e.stopPropagation();
+        this.showInsertMenu = !this.showInsertMenu;
+        if (this.showInsertMenu) {
+          this.showPenPopover = false;
+          this.insertPaperTint = page.template.paperTint === "custom" ? "cream" : page.template.paperTint;
+        }
+        this.buildWorkspaceDom();
+        this.resizeCanvas();
+        this.scheduleRender();
+      });
+
+      const optsBtn = rightPill.createEl("button", {
+        cls: `ln-icon-btn ${this.showPageOptions || this.audioEngine.isRecording() ? "is-active" : ""}`,
+        attr: { type: "button", title: "Page Paper, Audio, Palm Rejection, Laser & History", "aria-label": "Page & Studio Options" },
+      });
+      appendIcon(optsBtn, "sliders", 16);
+      optsBtn.addEventListener("click", () => {
+        this.showPageOptions = !this.showPageOptions;
         this.buildWorkspaceDom();
         this.resizeCanvas();
         this.scheduleRender();
       });
     }
 
-    const searchBtn = rightGroup.createEl("button", {
-      cls: `ln-icon-btn ${this.showSearchBar ? "is-active" : ""}`,
-      text: "🔍",
-      attr: { title: "Search handwriting, LaTeX, text & audio (Ctrl+F)" },
+    const readBtn = rightPill.createEl("button", {
+      cls: `ln-icon-btn ${this.readOnlyMode ? "is-active" : ""}`,
+      attr: {
+        type: "button",
+        title: this.readOnlyMode ? "Exit Read Mode" : "Minimalist Read Mode",
+        "aria-label": "Read Mode",
+      },
     });
+    appendIcon(readBtn, "read", 16);
+    readBtn.addEventListener("click", () => {
+      this.readOnlyMode = !this.readOnlyMode;
+      if (this.readOnlyMode) {
+        this.showPenPopover = false;
+        this.showStickerDrawer = false;
+        this.showPageOptions = false;
+        this.editingElementId = null;
+      }
+      this.buildWorkspaceDom();
+      this.resizeCanvas();
+      this.scheduleRender();
+    });
+
+    if (this.videoRecorder.isRecording()) {
+      const activeRecBtn = rightPill.createEl("button", {
+        cls: "ln-instructor-rec-btn is-recording",
+        attr: {
+          type: "button",
+          title: "Stop Lecture Video Recording & Save .webm to Vault",
+        },
+      });
+      activeRecBtn.createSpan({ cls: "ln-rec-dot" });
+      activeRecBtn.createSpan({ text: "Stop" });
+      this.videoRecTimeEl = activeRecBtn.createSpan({
+        cls: "ln-rec-time",
+        text: this.formatDurationMs(this.videoRecorder.getElapsedMs()),
+      });
+      activeRecBtn.addEventListener("click", () => void this.toggleVideoRecording());
+    }
+
+    const instructorBtn = rightPill.createEl("button", {
+      cls: "ln-icon-btn",
+      attr: {
+        type: "button",
+        title: "Instructor / Presentation Mode (Laser, Spotlight, Lecture Timer, Clean Board)",
+        "aria-label": "Instructor Mode",
+      },
+    });
+    appendIcon(instructorBtn, "presentation", 16);
+    instructorBtn.addEventListener("click", () => {
+      this.enterInstructorMode();
+    });
+
+    const exportBtn = rightPill.createEl("button", {
+      cls: "ln-icon-btn",
+      attr: { type: "button", title: "Export Notebook / PDF / SVG / PNG", "aria-label": "Export" },
+    });
+    appendIcon(exportBtn, "export", 16);
+    exportBtn.addEventListener("click", () => {
+      new ExportNotebookModal(this.app, this.plugin, this.notebook!, page).open();
+    });
+
+    const searchBtn = rightPill.createEl("button", {
+      cls: `ln-icon-btn ${this.showSearchBar ? "is-active" : ""}`,
+      attr: { type: "button", title: "Search notebook (Ctrl+F)", "aria-label": "Search" },
+    });
+    appendIcon(searchBtn, "search", 16);
     searchBtn.addEventListener("click", () => {
       this.showSearchBar = !this.showSearchBar;
       this.buildWorkspaceDom();
@@ -359,134 +693,605 @@ export class CanvasView extends ItemView {
       this.scheduleRender();
     });
 
-    const histBtn = rightGroup.createEl("button", {
-      cls: "ln-icon-btn",
-      text: "🕰️",
-      attr: { title: "Page Version History" },
-    });
-    histBtn.addEventListener("click", () => {
-      new VersionHistoryModal(
-        this.app,
-        this.plugin,
-        this.notebook!.handle.dirPath,
-        page,
-        (restored) => {
-          this.notebook!.pages[this.currentPageIndex] = restored;
-          this.tileRenderer.markDirty();
-          this.queueAutosave();
-          this.scheduleRender();
-        },
-      ).open();
-    });
+    // 2. Contextual Sub-bars (only shown when explicitly toggled or tool active!)
+    if (!this.readOnlyMode && this.showPageOptions) {
+      this.renderPageOptionsBar(root, page);
+    }
+    if (!this.readOnlyMode && this.activeTool === "eraser") {
+      this.renderEraserOptionsBar(root);
+    }
+    if (!this.readOnlyMode && this.activeTool === "tape") {
+      this.renderTapeOptionsBar(root);
+    }
+    if (!this.readOnlyMode && this.activeTool === "lasso" && this.lassoTool.hasSelection()) {
+      this.renderLassoActionBar(root, page);
+    }
+    if (!this.readOnlyMode && this.rulerTool.getState().visible) {
+      this.renderRulerBar(root);
+    }
+    if (!this.readOnlyMode && this.showStickerDrawer) {
+      this.renderStickerBar(root);
+    }
+    if (this.notebook.handle.metadata.audioRecordings.length > 0 || this.audioEngine.isRecording()) {
+      this.renderAudioPlaybackBar(root);
+    }
+    if (this.showSearchBar) {
+      this.renderInNotebookSearchBar(root);
+    }
 
-    const trainBtn = rightGroup.createEl("button", {
-      cls: "ln-icon-btn",
-      text: "✍️+",
-      attr: { title: "Train Offline Handwriting Recognizer" },
-    });
-    trainBtn.addEventListener("click", () => new HandwritingTrainerModal(this.app, this.plugin).open());
+    // 3. Main Body (Optional Page Navigator Sidebar + Interactive Canvas Stage + Optional Calculator)
+    const body = root.createDiv({ cls: "ln-workspace-body" });
 
-    const exportBtn = rightGroup.createEl("button", {
-      cls: "ln-btn-sm",
-      text: "📤 Export",
-    });
-    exportBtn.addEventListener("click", () => {
-      new ExportNotebookModal(this.app, this.plugin, this.notebook!, page).open();
-    });
+    if (this.showPageSidebar) {
+      this.renderPageNavigatorSidebar(body);
+    }
 
-    // 2. Noteshelf-Style Pen & Tools Toolbar
-    const toolBar = root.createDiv({ cls: "ln-tool-ribbon" });
+    this.stageEl = body.createDiv({ cls: "ln-canvas-stage" });
 
-    // Saved Pen & Highlighter Presets
-    const presetRow = toolBar.createDiv({ cls: "ln-preset-slots" });
-    for (const preset of this.plugin.settings.penPresets) {
-      const isHl = preset.style.brush.startsWith("highlighter");
-      const active =
-        (this.activeTool === "pen" || this.activeTool === "highlighter") &&
-        this.plugin.settings.activePresetId === preset.id;
-      const slot = presetRow.createEl("button", {
-        cls: `ln-pen-slot ${active ? "is-active" : ""}`,
-        attr: { title: `${preset.name} (${preset.style.brush}, ${preset.style.width}pt)` },
+    // Minimalist Floating Vertical Left Dock (Undo/Redo + Separate Favorite Pens & Highlighters!)
+    if (!this.readOnlyMode) {
+      const favDock = this.stageEl.createDiv({ cls: "ln-fav-pens-dock" });
+
+      const dockUndo = favDock.createEl("button", {
+        cls: "ln-dock-mini-btn",
+        attr: { type: "button", title: "Undo (Ctrl+Z)", "aria-label": "Undo" },
       });
-      const dot = slot.createSpan({ cls: "ln-pen-dot" });
-      const eff = getInkEffectDef(preset.style.effect);
-      if (eff) dot.style.background = eff.cssGradient;
-      else dot.style.backgroundColor = preset.style.color;
-      slot.createSpan({ text: isHl ? "🖍️" : preset.style.brush === "pencil" ? "✏️" : "🖋️" });
-      slot.addEventListener("click", () => {
-        if (active) {
-          this.showPenPopover = !this.showPenPopover;
-        } else {
-          this.selectPreset(preset);
-          this.showPenPopover = false;
+      appendIcon(dockUndo, "undo", 14);
+      dockUndo.addEventListener("click", () => this.performUndo());
+
+      const dockRedo = favDock.createEl("button", {
+        cls: "ln-dock-mini-btn",
+        attr: { type: "button", title: "Redo (Ctrl+Shift+Z)", "aria-label": "Redo" },
+      });
+      appendIcon(dockRedo, "redo", 14);
+      dockRedo.addEventListener("click", () => this.performRedo());
+
+      favDock.createDiv({ cls: "ln-dock-sep" });
+
+      const penPresets = this.plugin.settings.penPresets.filter(
+        (p) => !p.style.brush.startsWith("highlighter"),
+      );
+      const hlPresets = this.plugin.settings.penPresets.filter((p) =>
+        p.style.brush.startsWith("highlighter"),
+      );
+
+      const renderDockPresetSlot = (preset: PenPreset, isHl: boolean, groupList: PenPreset[]) => {
+        const active =
+          (isHl ? this.activeTool === "highlighter" : this.activeTool === "pen") &&
+          this.plugin.settings.activePresetId === preset.id;
+
+        const row = favDock.createDiv({
+          cls: `ln-fav-3d-row ${this.editingFavDock ? "is-editing" : ""}`,
+        });
+
+        const btn = row.createEl("button", {
+          cls: `ln-fav-3d-btn ${isHl ? "ln-fav-3d-hl" : ""} ${active ? "is-active" : ""}`,
+          attr: {
+            type: "button",
+            draggable: "true",
+            title: `${preset.name} (${preset.style.brush}, ${preset.style.width}pt) — drag to reorder`,
+            "aria-label": preset.name,
+          },
+        });
+        append3dPenIcon(btn, preset.style.brush, preset.style.color, preset.style.effect);
+
+        // Drag-and-drop reorder across presets in the dock
+        btn.addEventListener("dragstart", (ev) => {
+          this.draggedPresetId = preset.id;
+          btn.addClass("is-dragging");
+          ev.dataTransfer?.setData("text/plain", preset.id);
+        });
+        btn.addEventListener("dragend", () => {
+          this.draggedPresetId = null;
+          btn.removeClass("is-dragging");
+          favDock.querySelectorAll(".is-drag-target").forEach((el) => el.removeClass("is-drag-target"));
+        });
+        row.addEventListener("dragover", (ev) => {
+          if (!this.draggedPresetId || this.draggedPresetId === preset.id) return;
+          ev.preventDefault();
+          row.addClass("is-drag-target");
+        });
+        row.addEventListener("dragleave", () => row.removeClass("is-drag-target"));
+        row.addEventListener("drop", async (ev) => {
+          ev.preventDefault();
+          row.removeClass("is-drag-target");
+          const srcId = this.draggedPresetId || ev.dataTransfer?.getData("text/plain");
+          if (!srcId || srcId === preset.id) return;
+          await this.reorderPreset(srcId, preset.id);
+        });
+
+        // Right-click opens Dock Edit Mode quickly
+        btn.addEventListener("contextmenu", (ev) => {
+          ev.preventDefault();
+          this.editingFavDock = !this.editingFavDock;
+          this.buildWorkspaceDom();
+          this.resizeCanvas();
+        });
+
+        btn.addEventListener("click", () => {
+          if (this.editingFavDock) return;
+          if (active) {
+            this.showPenPopover = !this.showPenPopover;
+          } else {
+            this.selectPreset(preset);
+            this.showPenPopover = false;
+          }
+          this.buildWorkspaceDom();
+          this.resizeCanvas();
+          this.scheduleRender();
+        });
+
+        if (this.editingFavDock) {
+          const idxInGroup = groupList.findIndex((p) => p.id === preset.id);
+          const ctrls = row.createDiv({ cls: "ln-dock-edit-ctrls" });
+
+          const upBtn = ctrls.createEl("button", {
+            cls: "ln-dock-ctrl-btn",
+            text: "↑",
+            attr: { type: "button", title: "Move up", "aria-label": "Move up" },
+          });
+          if (idxInGroup <= 0) upBtn.disabled = true;
+          upBtn.addEventListener("click", (ev) => {
+            ev.stopPropagation();
+            if (idxInGroup > 0) {
+              void this.reorderPreset(preset.id, groupList[idxInGroup - 1].id);
+            }
+          });
+
+          const downBtn = ctrls.createEl("button", {
+            cls: "ln-dock-ctrl-btn",
+            text: "↓",
+            attr: { type: "button", title: "Move down", "aria-label": "Move down" },
+          });
+          if (idxInGroup >= groupList.length - 1) downBtn.disabled = true;
+          downBtn.addEventListener("click", (ev) => {
+            ev.stopPropagation();
+            if (idxInGroup < groupList.length - 1) {
+              void this.reorderPreset(preset.id, groupList[idxInGroup + 1].id);
+            }
+          });
+
+          const delBtn = ctrls.createEl("button", {
+            cls: "ln-dock-ctrl-btn is-danger",
+            text: "×",
+            attr: { type: "button", title: "Delete preset", "aria-label": "Delete preset" },
+          });
+          if (this.plugin.settings.penPresets.length <= 1) delBtn.disabled = true;
+          delBtn.addEventListener("click", (ev) => {
+            ev.stopPropagation();
+            void this.deletePreset(preset.id);
+          });
         }
+      };
+
+      for (const preset of penPresets) {
+        renderDockPresetSlot(preset, false, penPresets);
+      }
+
+      if (hlPresets.length > 0) {
+        favDock.createDiv({ cls: "ln-dock-sep" });
+        for (const preset of hlPresets) {
+          renderDockPresetSlot(preset, true, hlPresets);
+        }
+      }
+
+      favDock.createDiv({ cls: "ln-dock-sep" });
+
+      const addFavBtn = favDock.createEl("button", {
+        cls: "ln-fav-nib-btn ln-fav-add-btn",
+        attr: {
+          type: "button",
+          title: "Save current pen or highlighter style as Favorite",
+          "aria-label": "Save Favorite Preset",
+        },
+      });
+      appendIcon(addFavBtn, "plus", 14);
+      addFavBtn.addEventListener("click", async () => {
+        const isHl = this.activeStyle.brush.startsWith("highlighter");
+        const newPreset: PenPreset = {
+          id: generateId("preset"),
+          name: `${isHl ? "Highlighter" : "Pen"} ${this.plugin.settings.penPresets.length + 1}`,
+          isFavorite: true,
+          style: { ...this.activeStyle },
+        };
+        this.plugin.settings.penPresets.push(newPreset);
+        this.plugin.settings.activePresetId = newPreset.id;
+        await this.plugin.saveSettings();
+        new Notice(`Saved "${newPreset.name}" to dock.`);
         this.buildWorkspaceDom();
         this.resizeCanvas();
         this.scheduleRender();
+      });
+
+      const editDockBtn = favDock.createEl("button", {
+        cls: `ln-dock-mini-btn ${this.editingFavDock ? "is-active" : ""}`,
+        attr: {
+          type: "button",
+          title: this.editingFavDock ? "Done reordering / deleting" : "Reorder or delete favorite pens",
+          "aria-label": "Reorder or delete favorite pens",
+        },
+      });
+      appendIcon(editDockBtn, this.editingFavDock ? "check" : "edit", 14);
+      editDockBtn.addEventListener("click", () => {
+        this.editingFavDock = !this.editingFavDock;
+        this.buildWorkspaceDom();
+        this.resizeCanvas();
       });
     }
 
-    // Core tools
-    const toolGroup = toolBar.createDiv({ cls: "ln-toolbar-group" });
-    const addToolBtn = (tool: ActiveTool, icon: string, label: string) => {
-      const btn = toolGroup.createEl("button", {
-        cls: `ln-tool-btn ${this.activeTool === tool ? "is-active" : ""}`,
-        attr: { title: label, "aria-label": label },
+    this.canvasEl = this.stageEl.createEl("canvas", { cls: "ln-canvas" });
+    this.canvasEl.style.touchAction = "none";
+    this.bindCanvasEvents(this.canvasEl);
+
+    // Interactive on-canvas overlay layer for live Text / Sticky Note / LaTeX editors
+    this.overlayLayerEl = this.stageEl.createDiv({ cls: "ln-canvas-overlay-layer" });
+    this.renderInteractiveEditorOverlay();
+
+    // Slide-over Scientific Calculator panel
+    if (this.showCalculator) {
+      this.calculatorPanel.mount(this.stageEl);
+    }
+
+    // Floating sleek Pen / Highlighter Studio Popover Card
+    if (!this.readOnlyMode && this.showPenPopover) {
+      this.renderPenCustomizerBar(this.stageEl);
+    }
+
+    // Floating Add Page (all page types) + Add Image + Import PDF Popover Card
+    if (!this.readOnlyMode && this.showInsertMenu) {
+      this.renderInsertPagePopover(this.stageEl, page);
+    }
+
+    // 4. Floating Bottom Page & Zoom Pill
+    const bottomBar = this.stageEl.createDiv({ cls: "ln-bottom-pill" });
+    const prevBtn = bottomBar.createEl("button", {
+      cls: "ln-ghost-icon-btn ln-ghost-icon-sm",
+      attr: { type: "button", title: "Previous page", "aria-label": "Previous page" },
+    });
+    appendIcon(prevBtn, "chevron-left", 15);
+    prevBtn.addEventListener("click", () => void this.goToPage(this.currentPageIndex - 1));
+
+    const pageTitleLabel =
+      page.template.kind === "cover"
+        ? `Cover · 1 / ${this.notebook.pages.length}`
+        : `Page ${this.currentPageIndex + 1} / ${this.notebook.pages.length}`;
+    bottomBar.createSpan({ cls: "ln-page-counter", text: pageTitleLabel });
+
+    const nextBtn = bottomBar.createEl("button", {
+      cls: "ln-ghost-icon-btn ln-ghost-icon-sm",
+      attr: { type: "button", title: "Next page", "aria-label": "Next page" },
+    });
+    appendIcon(nextBtn, "chevron-right", 15);
+    nextBtn.addEventListener("click", () => void this.goToPage(this.currentPageIndex + 1));
+
+    const addPageBtn = bottomBar.createEl("button", {
+      cls: "ln-btn-sm",
+      attr: { type: "button", title: "Add new page after current" },
+    });
+    appendIcon(addPageBtn, "plus", 13);
+    addPageBtn.createSpan({ text: "Page" });
+    addPageBtn.addEventListener("click", async () => {
+      await this.plugin.store.addPage(this.notebook!.handle, this.notebook!.pages, {
+        insertIndex: this.currentPageIndex + 1,
       });
-      btn.setText(icon);
-      btn.addEventListener("click", () => {
-        this.activeTool = tool;
-        this.showPenPopover = false;
-        this.showStickerDrawer = tool === "sticker";
-        if (tool !== "lasso") this.lassoTool.clearSelection();
-        this.buildWorkspaceDom();
-        this.resizeCanvas();
-        this.scheduleRender();
+      await this.goToPage(this.currentPageIndex + 1);
+    });
+
+    const zoomOutBtn = bottomBar.createEl("button", {
+      cls: "ln-ghost-icon-btn ln-ghost-icon-sm",
+      attr: { type: "button", title: "Zoom out", "aria-label": "Zoom out" },
+    });
+    appendIcon(zoomOutBtn, "minus", 14);
+    zoomOutBtn.addEventListener("click", () => {
+      if (!this.stageEl) return;
+      this.viewport.zoomByFactor(0.85, this.stageEl.clientWidth * 0.5, this.stageEl.clientHeight * 0.5);
+      this.scheduleRender();
+    });
+
+    const fitBtn = bottomBar.createEl("button", {
+      cls: "ln-btn-sm",
+      text: "Fit",
+      attr: { type: "button", title: "Fit page to width" },
+    });
+    fitBtn.addEventListener("click", () => {
+      this.fitPageToWidth();
+      this.scheduleRender();
+    });
+
+    const zoomInBtn = bottomBar.createEl("button", {
+      cls: "ln-ghost-icon-btn ln-ghost-icon-sm",
+      attr: { type: "button", title: "Zoom in", "aria-label": "Zoom in" },
+    });
+    appendIcon(zoomInBtn, "plus", 14);
+    zoomInBtn.addEventListener("click", () => {
+      if (!this.stageEl) return;
+      this.viewport.zoomByFactor(1.18, this.stageEl.clientWidth * 0.5, this.stageEl.clientHeight * 0.5);
+      this.scheduleRender();
+    });
+
+    this.resizeCanvas();
+  }
+
+  private enterInstructorMode(): void {
+    this.instructorMode = true;
+    this.readOnlyMode = false;
+    this.showPageSidebar = false;
+    this.showPenPopover = false;
+    this.showInsertMenu = false;
+    this.showPageOptions = false;
+    this.showStickerDrawer = false;
+    this.showSearchBar = false;
+    this.editingFavDock = false;
+    this.editingElementId = null;
+    this.buildWorkspaceDom();
+    this.fitPageToWidth();
+    this.tileRenderer.markDirty();
+    this.scheduleRender();
+    new Notice("Instructor Mode active — press Esc or Exit to return.");
+  }
+
+  private exitInstructorMode(): void {
+    if (this.videoRecorder.isRecording()) {
+      void this.stopVideoRecordingAndSave(true);
+    }
+    this.instructorMode = false;
+    this.instructorSpotlight = false;
+    this.spotlightScreenPos = null;
+    this.stopInstructorTimer();
+    this.buildWorkspaceDom();
+    this.resizeCanvas();
+    this.fitPageToWidth();
+    this.tileRenderer.markDirty();
+    this.scheduleRender();
+  }
+
+  private formatLectureTimer(): string {
+    const mins = Math.floor(this.instructorElapsedSec / 60);
+    const secs = this.instructorElapsedSec % 60;
+    return `${String(mins).padStart(2, "0")}:${String(secs).padStart(2, "0")}`;
+  }
+
+  private toggleInstructorTimer(): void {
+    if (this.instructorTimerRunning) {
+      this.stopInstructorTimer();
+    } else {
+      this.instructorTimerRunning = true;
+      this.instructorTimerHandle = window.setInterval(() => {
+        this.instructorElapsedSec++;
+        if (this.instructorTimerEl) {
+          this.instructorTimerEl.setText(this.formatLectureTimer());
+        }
+      }, 1000);
+    }
+    this.buildWorkspaceDom();
+    this.resizeCanvas();
+    this.scheduleRender();
+  }
+
+  private stopInstructorTimer(): void {
+    this.instructorTimerRunning = false;
+    if (this.instructorTimerHandle !== null) {
+      window.clearInterval(this.instructorTimerHandle);
+      this.instructorTimerHandle = null;
+    }
+  }
+
+  private buildInstructorWorkspaceDom(root: HTMLElement, page: PageData): void {
+    const nb = this.notebook!;
+    const body = root.createDiv({ cls: "ln-workspace-body" });
+    this.stageEl = body.createDiv({ cls: "ln-canvas-stage" });
+
+    // Compact Floating Top Instructor Bar (Timer + Pen/Highlighter/Laser/Spotlight/Eraser + Page Nav + Exit)
+    const bar = this.stageEl.createDiv({ cls: "ln-instructor-pill" });
+
+    // Live lecture timer
+    const timerBtn = bar.createEl("button", {
+      cls: `ln-instructor-timer ${this.instructorTimerRunning ? "is-running" : ""}`,
+      attr: { type: "button", title: "Click to Start/Pause lecture timer (double-click to reset)" },
+    });
+    appendIcon(timerBtn, "clock", 13);
+    this.instructorTimerEl = timerBtn.createSpan({ text: this.formatLectureTimer() });
+    timerBtn.addEventListener("click", () => this.toggleInstructorTimer());
+    timerBtn.addEventListener("dblclick", (e) => {
+      e.stopPropagation();
+      this.stopInstructorTimer();
+      this.instructorElapsedSec = 0;
+      this.buildWorkspaceDom();
+      this.resizeCanvas();
+    });
+
+    bar.createSpan({ cls: "ln-toolbar-sep" });
+
+    const addInstTool = (
+      icon: IconName,
+      title: string,
+      active: boolean,
+      onClick: () => void,
+    ) => {
+      const b = bar.createEl("button", {
+        cls: `ln-icon-btn ${active ? "is-active" : ""}`,
+        attr: { type: "button", title, "aria-label": title },
       });
+      appendIcon(b, icon, 16);
+      b.addEventListener("click", onClick);
     };
 
-    addToolBtn("eraser", "🧽", "Eraser (E) — Wacom tail & S Pen button supported");
-    addToolBtn("lasso", "🪢", "Lasso Select / Transform / Convert (L)");
-    addToolBtn("shape", "📐", "Auto-Shape Tool");
-    addToolBtn("laser", "🔴", "Laser Pointer (Presentation / Study Mode)");
-    addToolBtn("add-space", "↕️", "Add Vertical Space to Page (Drag down to shift ink below)");
-
-    const rulerBtn = toolGroup.createEl("button", {
-      cls: `ln-tool-btn ${this.rulerTool.getState().visible ? "is-active" : ""}`,
-      text: "📏",
-      attr: { title: "Toggle Straight-Edge Ruler (R)" },
-    });
-    rulerBtn.addEventListener("click", () => {
-      this.rulerTool.toggle(page.width * 0.5, page.height * 0.45);
+    addInstTool("pen", "Write with Pen", this.activeTool === "pen", () => {
+      this.activeTool = "pen";
+      this.activeStyle = { ...this.lastPenStyle };
       this.buildWorkspaceDom();
       this.resizeCanvas();
       this.scheduleRender();
     });
 
-    addToolBtn("text", "T", "Insert Text Box (T)");
-    addToolBtn("sticky", "🗒️", "Insert Sticky Note");
-    addToolBtn("tape", "🩹", "Insert Study Tape (Tap to Hide/Reveal)");
-    addToolBtn("sticker", "⭐", "Insert Vector Sticker");
-    addToolBtn("wikilink", "🔗", "Insert Obsidian [[Wikilink]]");
-    addToolBtn("pan", "✋", "Pan / Hand Tool");
+    addInstTool("highlighter", "Highlight", this.activeTool === "highlighter", () => {
+      this.activeTool = "highlighter";
+      this.activeStyle = { ...this.lastHighlighterStyle };
+      this.buildWorkspaceDom();
+      this.resizeCanvas();
+      this.scheduleRender();
+    });
 
-    // Paper template quick switcher
-    const tplSelect = toolBar.createEl("select", {
+    addInstTool("laser", "Laser Pointer (fading red beam)", this.activeTool === "laser", () => {
+      this.activeTool = "laser";
+      this.buildWorkspaceDom();
+      this.resizeCanvas();
+      this.scheduleRender();
+    });
+
+    addInstTool(
+      "spotlight",
+      "Equation Spotlight (dims background & highlights pointer)",
+      this.instructorSpotlight,
+      () => {
+        this.instructorSpotlight = !this.instructorSpotlight;
+        this.buildWorkspaceDom();
+        this.resizeCanvas();
+        this.scheduleRender();
+      },
+    );
+
+    addInstTool("eraser", "Eraser", this.activeTool === "eraser", () => {
+      this.activeTool = "eraser";
+      this.buildWorkspaceDom();
+      this.resizeCanvas();
+      this.scheduleRender();
+    });
+
+    addInstTool("undo", "Undo", false, () => this.performUndo());
+
+    bar.createSpan({ cls: "ln-toolbar-sep" });
+
+    // Page navigation & quick blank board page
+    addInstTool("chevron-left", "Previous Page", false, () => void this.goToPage(this.currentPageIndex - 1));
+    bar.createSpan({
+      cls: "ln-instructor-page-num",
+      text: `${this.currentPageIndex + 1} / ${nb.pages.length}`,
+    });
+    addInstTool("chevron-right", "Next Page", false, () => void this.goToPage(this.currentPageIndex + 1));
+
+    addInstTool("plus", "Insert Blank Whiteboard Page", false, () => {
+      void this.plugin.store
+        .addPage(nb.handle, nb.pages, {
+          insertIndex: this.currentPageIndex + 1,
+          template: { kind: "blank", paperTint: page.template.paperTint },
+        })
+        .then(() => this.goToPage(this.currentPageIndex + 1));
+    });
+
+    const isRec = this.audioEngine.isRecording();
+    const recBtn = bar.createEl("button", {
+      cls: `ln-icon-btn ${isRec ? "is-recording" : ""}`,
+      attr: {
+        type: "button",
+        title: isRec
+          ? "Stop Synchronized Audio Recording"
+          : "Record Synchronized Audio (tap ink to seek)",
+      },
+    });
+    appendIcon(recBtn, isRec ? "stop" : "mic", 15);
+    recBtn.addEventListener("click", () => void this.toggleAudioRecording());
+
+    const isVideoRec = this.videoRecorder.isRecording();
+    const vidRecBtn = bar.createEl("button", {
+      cls: `ln-instructor-rec-btn ${isVideoRec ? "is-recording" : ""}`,
+      attr: {
+        type: "button",
+        title: isVideoRec
+          ? "Stop Lecture Video Recording & Save .webm to Vault"
+          : "Record Lecture Video (Canvas + Mic → Vault .webm)",
+      },
+    });
+    if (isVideoRec) {
+      vidRecBtn.createSpan({ cls: "ln-rec-dot" });
+      vidRecBtn.createSpan({ text: "Stop" });
+      this.videoRecTimeEl = vidRecBtn.createSpan({
+        cls: "ln-rec-time",
+        text: this.formatDurationMs(this.videoRecorder.getElapsedMs()),
+      });
+      const eq = vidRecBtn.createSpan({ cls: "ln-live-eq" });
+      this.videoRecLevelBars = [
+        eq.createSpan({ cls: "ln-live-eq-bar" }),
+        eq.createSpan({ cls: "ln-live-eq-bar" }),
+        eq.createSpan({ cls: "ln-live-eq-bar" }),
+      ];
+    } else {
+      this.videoRecTimeEl = null;
+      this.videoRecLevelBars = [];
+      appendIcon(vidRecBtn, "video", 14);
+      vidRecBtn.createSpan({ text: "Rec" });
+    }
+    vidRecBtn.addEventListener("click", () => void this.toggleVideoRecording());
+
+    bar.createSpan({ cls: "ln-toolbar-sep" });
+
+    const exitBtn = bar.createEl("button", {
+      cls: "ln-instructor-exit-btn",
+      text: "Exit",
+      attr: { type: "button", title: "Exit Instructor Mode (Esc)" },
+    });
+    exitBtn.addEventListener("click", () => this.exitInstructorMode());
+
+    // Compact Left 3D Pen Dock for instant color switching mid-lecture
+    const favDock = this.stageEl.createDiv({ cls: "ln-fav-pens-dock" });
+    const penPresets = this.plugin.settings.penPresets.slice(0, 8);
+    for (const preset of penPresets) {
+      const isHl = preset.style.brush.startsWith("highlighter");
+      const active =
+        (isHl ? this.activeTool === "highlighter" : this.activeTool === "pen") &&
+        this.plugin.settings.activePresetId === preset.id;
+      const btn = favDock.createEl("button", {
+        cls: `ln-fav-3d-btn ${isHl ? "ln-fav-3d-hl" : ""} ${active ? "is-active" : ""}`,
+        attr: { type: "button", title: preset.name, "aria-label": preset.name },
+      });
+      append3dPenIcon(btn, preset.style.brush, preset.style.color, preset.style.effect);
+      btn.addEventListener("click", () => {
+        this.selectPreset(preset);
+        this.buildWorkspaceDom();
+        this.resizeCanvas();
+        this.scheduleRender();
+      });
+    }
+
+    this.canvasEl = this.stageEl.createEl("canvas", { cls: "ln-canvas" });
+    this.canvasEl.style.touchAction = "none";
+    this.bindCanvasEvents(this.canvasEl);
+
+    this.overlayLayerEl = this.stageEl.createDiv({ cls: "ln-canvas-overlay-layer" });
+    this.resizeCanvas();
+  }
+
+  private getViewportCenterWorld(page: PageData): Point2D {
+    if (this.stageEl && this.stageEl.clientWidth > 0 && this.stageEl.clientHeight > 0) {
+      return this.viewport.screenToWorld(
+        this.stageEl.clientWidth * 0.5,
+        this.stageEl.clientHeight * 0.45,
+      );
+    }
+    return { x: page.width * 0.5, y: page.height * 0.45 };
+  }
+
+  private renderPageOptionsBar(root: HTMLElement, page: PageData): void {
+    const bar = root.createDiv({ cls: "ln-subbar ln-studio-options-bar" });
+
+    // Paper template & tint
+    const tplSelect = bar.createEl("select", {
       cls: "ln-compact-select",
-      attr: { title: "Change current page template" },
+      attr: { title: "Page template" },
     });
     for (const t of TEMPLATE_CATALOG) {
       const opt = tplSelect.createEl("option", { value: t.kind, text: t.name });
       if (page.template.kind === t.kind) opt.selected = true;
     }
-    tplSelect.addEventListener("change", () => {
+    tplSelect.addEventListener("change", async () => {
       page.template.kind = tplSelect.value as TemplateKind;
+      await this.preloadCurrentPageAssets();
       this.tileRenderer.markDirty();
       this.queueAutosave();
       this.scheduleRender();
     });
 
-    const tintSelect = toolBar.createEl("select", {
+    const tintSelect = bar.createEl("select", {
       cls: "ln-compact-select",
       attr: { title: "Paper tint" },
     });
@@ -508,11 +1313,14 @@ export class CanvasView extends ItemView {
       this.scheduleRender();
     });
 
-    // Palm rejection quick indicator/toggle
-    const palmBtn = toolBar.createEl("button", {
+    // Palm rejection toggle
+    const palmBtn = bar.createEl("button", {
       cls: `ln-btn-sm ${this.plugin.settings.stylus.palmRejection ? "is-active" : ""}`,
-      text: this.plugin.settings.stylus.palmRejection ? "🖐️ Palm Reject ON" : "🖐️ Touch Draw",
-      attr: { title: "Toggle Palm Rejection (S Pen / Wacom pen-only drawing)" },
+      attr: { type: "button", title: "Toggle Palm Rejection" },
+    });
+    appendIcon(palmBtn, this.plugin.settings.stylus.palmRejection ? "palm" : "hand", 14);
+    palmBtn.createSpan({
+      text: this.plugin.settings.stylus.palmRejection ? "Palm Reject ON" : "Touch Draw",
     });
     palmBtn.addEventListener("click", async () => {
       this.plugin.settings.stylus.palmRejection = !this.plugin.settings.stylus.palmRejection;
@@ -523,20 +1331,87 @@ export class CanvasView extends ItemView {
       this.scheduleRender();
     });
 
-    // PDF Interactive Links / Macros overlay toggle (shown when notebook contains PDF pages or links)
+    // Audio Recording
+    const isRec = this.audioEngine.isRecording();
+    const recBtn = bar.createEl("button", {
+      cls: `ln-btn-sm ${isRec ? "is-recording" : ""}`,
+      attr: { type: "button", title: "Synchronized lecture audio recording" },
+    });
+    appendIcon(recBtn, isRec ? "stop" : "mic", 14);
+    recBtn.createSpan({ text: isRec ? "Stop Audio" : "Audio Rec" });
+    recBtn.addEventListener("click", () => void this.toggleAudioRecording());
+
+    // Lecture Video Recording (Canvas + Mic -> .webm)
+    const isVidRec = this.videoRecorder.isRecording();
+    const vidBtn = bar.createEl("button", {
+      cls: `ln-btn-sm ${isVidRec ? "is-recording" : ""}`,
+      attr: { type: "button", title: "Record Lecture Video (Canvas + Mic → .webm)" },
+    });
+    appendIcon(vidBtn, isVidRec ? "stop" : "video", 14);
+    if (isVidRec) {
+      vidBtn.createSpan({ text: "Stop Video " });
+      this.videoRecTimeEl = vidBtn.createSpan({
+        text: this.formatDurationMs(this.videoRecorder.getElapsedMs()),
+      });
+    } else {
+      vidBtn.createSpan({ text: "Video Rec" });
+    }
+    vidBtn.addEventListener("click", () => void this.toggleVideoRecording());
+
+    if (this.notebook!.handle.metadata.audioRecordings.length > 0) {
+      const seekBtn = bar.createEl("button", {
+        cls: `ln-btn-sm ${this.activeTool === "audio-seek" ? "is-active" : ""}`,
+        attr: { type: "button", title: "Tap any handwritten stroke to jump to audio timestamp" },
+      });
+      appendIcon(seekBtn, "headphones", 14);
+      seekBtn.createSpan({ text: "Tap Ink" });
+      seekBtn.addEventListener("click", () => {
+        this.activeTool = this.activeTool === "audio-seek" ? "pen" : "audio-seek";
+        this.buildWorkspaceDom();
+        this.resizeCanvas();
+        this.scheduleRender();
+      });
+    }
+
+    // Laser & Add Vertical Space
+    const laserBtn = bar.createEl("button", {
+      cls: `ln-btn-sm ${this.activeTool === "laser" ? "is-active" : ""}`,
+      attr: { type: "button", title: "Laser Pointer" },
+    });
+    appendIcon(laserBtn, "laser", 14);
+    laserBtn.createSpan({ text: "Laser" });
+    laserBtn.addEventListener("click", () => {
+      this.activeTool = "laser";
+      this.buildWorkspaceDom();
+      this.resizeCanvas();
+      this.scheduleRender();
+    });
+
+    const spaceBtn = bar.createEl("button", {
+      cls: `ln-btn-sm ${this.activeTool === "add-space" ? "is-active" : ""}`,
+      attr: { type: "button", title: "Drag vertically to insert space" },
+    });
+    appendIcon(spaceBtn, "add-space", 14);
+    spaceBtn.createSpan({ text: "Add Space" });
+    spaceBtn.addEventListener("click", () => {
+      this.activeTool = "add-space";
+      this.buildWorkspaceDom();
+      this.resizeCanvas();
+      this.scheduleRender();
+    });
+
+    // PDF Links toggle
     const hasAnyPdf =
       Boolean(page.pdfBackground) ||
-      this.notebook.pages.some((p) => Boolean(p.pdfBackground) || (p.pdfLinks && p.pdfLinks.length > 0));
+      this.notebook!.pages.some((p) => Boolean(p.pdfBackground) || (p.pdfLinks && p.pdfLinks.length > 0));
     if (hasAnyPdf) {
       const linkCount = page.pdfLinks?.length ?? 0;
-      const pdfLinksBtn = toolBar.createEl("button", {
+      const pdfLinksBtn = bar.createEl("button", {
         cls: `ln-btn-sm ${this.showPdfLinkOverlays ? "is-active" : ""}`,
-        text: linkCount > 0 ? `🧭 PDF Links (${linkCount})` : "🧭 PDF Links",
-        attr: {
-          title:
-            "Highlight interactive PDF links/tabs/macros. Tap with finger (Palm Reject ON), click in Pan mode, or Ctrl+Click from any tool!",
-        },
+        attr: { type: "button", title: "Highlight interactive PDF links/tabs" },
       });
+      appendIcon(pdfLinksBtn, "pdf-links", 14);
+      pdfLinksBtn.createSpan({ text: linkCount > 0 ? `PDF Links (${linkCount})` : "PDF Links" });
       pdfLinksBtn.addEventListener("click", () => {
         this.showPdfLinkOverlays = !this.showPdfLinkOverlays;
         this.tileRenderer.markDirty();
@@ -546,217 +1421,551 @@ export class CanvasView extends ItemView {
       });
     }
 
-    // 3. Contextual Sub-bars (Pen Customizer, Eraser Mode, Lasso Actions, Ruler, Stickers, Audio, Search)
-    if (this.showPenPopover) {
-      this.renderPenCustomizerBar(root);
-    }
-    if (this.activeTool === "eraser") {
-      this.renderEraserOptionsBar(root);
-    }
-    if (this.activeTool === "lasso" && this.lassoTool.hasSelection()) {
-      this.renderLassoActionBar(root, page);
-    }
-    if (this.rulerTool.getState().visible) {
-      this.renderRulerBar(root);
-    }
-    if (this.showStickerDrawer) {
-      this.renderStickerBar(root);
-    }
-    if (this.notebook.handle.metadata.audioRecordings.length > 0 || this.audioEngine.isRecording()) {
-      this.renderAudioPlaybackBar(root);
-    }
-    if (this.showSearchBar) {
-      this.renderInNotebookSearchBar(root);
-    }
-
-    // 4. Main Body (Optional Page Navigator Sidebar + Interactive Canvas Stage)
-    const body = root.createDiv({ cls: "ln-workspace-body" });
-
-    if (this.showPageSidebar) {
-      this.renderPageNavigatorSidebar(body);
-    }
-
-    this.stageEl = body.createDiv({ cls: "ln-canvas-stage" });
-
-    // Noteshelf-style floating vertical Favorite Pens dock on left (or right in left-handed mode)
-    const favDock = this.stageEl.createDiv({ cls: "ln-fav-pens-dock" });
-    for (const preset of this.plugin.settings.penPresets) {
-      const active =
-        (this.activeTool === "pen" || this.activeTool === "highlighter") &&
-        this.plugin.settings.activePresetId === preset.id;
-      const favBtn = favDock.createEl("button", {
-        cls: `ln-fav-nib-btn ${active ? "is-active" : ""}`,
-        attr: {
-          type: "button",
-          title: `${preset.name} (${preset.style.brush})`,
-          "aria-label": preset.name,
+    // Version History & Handwriting Trainer
+    const histBtn = bar.createEl("button", {
+      cls: "ln-btn-sm",
+      attr: { type: "button", title: "Page Version History" },
+    });
+    appendIcon(histBtn, "history", 14);
+    histBtn.createSpan({ text: "History" });
+    histBtn.addEventListener("click", () => {
+      new VersionHistoryModal(
+        this.app,
+        this.plugin,
+        this.notebook!.handle.dirPath,
+        page,
+        (restored) => {
+          this.notebook!.pages[this.currentPageIndex] = restored;
+          this.tileRenderer.markDirty();
+          this.queueAutosave();
+          this.scheduleRender();
         },
+      ).open();
+    });
+
+    const trainBtn = bar.createEl("button", {
+      cls: "ln-btn-sm",
+      attr: { type: "button", title: "Train Offline Handwriting Recognizer" },
+    });
+    appendIcon(trainBtn, "trainer", 14);
+    trainBtn.createSpan({ text: "Trainer" });
+    trainBtn.addEventListener("click", () => new HandwritingTrainerModal(this.app, this.plugin).open());
+
+    const renameNbBtn = bar.createEl("button", {
+      cls: "ln-btn-sm",
+      attr: { type: "button", title: "Rename this notebook" },
+    });
+    appendIcon(renameNbBtn, "edit", 14);
+    renameNbBtn.createSpan({ text: "Rename" });
+    renameNbBtn.addEventListener("click", () => {
+      const nb = this.notebook;
+      if (!nb) return;
+      new RenameModal(
+        this.app,
+        `Rename "${nb.handle.metadata.title}"`,
+        nb.handle.metadata.title,
+        async (newTitle) => {
+          try {
+            await this.flushAutosave();
+            const updated = await this.plugin.store.renameNotebook(nb.handle, newTitle);
+            nb.handle = updated;
+            this.coverBgKey = "";
+            new Notice(`Renamed notebook to "${updated.metadata.title}".`);
+            this.buildWorkspaceDom();
+            this.resizeCanvas();
+            this.scheduleRender();
+          } catch (err) {
+            new Notice(`Rename failed: ${err instanceof Error ? err.message : String(err)}`);
+          }
+        },
+      ).open();
+    });
+  }
+
+  private renderTapeOptionsBar(root: HTMLElement): void {
+    const bar = root.createDiv({ cls: "ln-subbar" });
+    bar.createSpan({ cls: "ln-subbar-label", text: "Study Tape (drag on page to draw, tap tape to hide/reveal):" });
+
+    const colors = ["#8b5cf6", "#f59e0b", "#0ea5e9", "#10b981", "#ec4899", "#334155"];
+    const cRow = bar.createDiv({ cls: "ln-color-row" });
+    for (const hex of colors) {
+      const sw = cRow.createEl("button", {
+        cls: `ln-color-dot ${this.tapeColor === hex ? "is-selected" : ""}`,
+        attr: { type: "button", title: hex },
       });
-      const tip = favBtn.createSpan({ cls: "ln-fav-nib-tip" });
-      const eff = getInkEffectDef(preset.style.effect);
-      if (eff) tip.style.background = eff.cssGradient;
-      else tip.style.backgroundColor = preset.style.color;
-      favBtn.addEventListener("click", () => {
-        if (active) {
-          this.showPenPopover = !this.showPenPopover;
-        } else {
-          this.selectPreset(preset);
-          this.showPenPopover = false;
-        }
+      sw.style.backgroundColor = hex;
+      sw.addEventListener("click", () => {
+        this.tapeColor = hex;
         this.buildWorkspaceDom();
         this.resizeCanvas();
-        this.scheduleRender();
       });
     }
-    const addFavBtn = favDock.createEl("button", {
-      cls: "ln-fav-nib-btn ln-fav-add-btn",
-      text: "+",
-      attr: { type: "button", title: "Save current pen style as a new Favorite Preset" },
+
+    const patterns: [TapeElement["pattern"], string][] = [
+      ["striped", "Striped"],
+      ["dots", "Dotted"],
+      ["stars", "Stars"],
+      ["solid", "Solid"],
+    ];
+    for (const [pat, label] of patterns) {
+      const b = bar.createEl("button", {
+        cls: `ln-btn-sm ${this.tapePattern === pat ? "is-active" : ""}`,
+        text: label,
+        attr: { type: "button" },
+      });
+      b.addEventListener("click", () => {
+        this.tapePattern = pat;
+        this.buildWorkspaceDom();
+        this.resizeCanvas();
+      });
+    }
+
+    bar.createSpan({ cls: "ln-subbar-label", text: `${this.tapeThickness}pt` });
+    const slider = bar.createEl("input", {
+      attr: { type: "range", min: "14", max: "48", step: "2", value: String(this.tapeThickness) },
     });
-    addFavBtn.addEventListener("click", async () => {
-      const newPreset: PenPreset = {
-        id: generateId("preset"),
-        name: `Favorite ${this.plugin.settings.penPresets.length + 1}`,
-        isFavorite: true,
-        style: { ...this.activeStyle },
-      };
-      this.plugin.settings.penPresets.push(newPreset);
-      this.plugin.settings.activePresetId = newPreset.id;
-      await this.plugin.saveSettings();
-      new Notice(`Saved "${newPreset.name}" to Favorite Pens dock.`);
+    slider.addEventListener("input", () => {
+      this.tapeThickness = parseInt(slider.value, 10);
+    });
+  }
+
+  private renderInsertPagePopover(stage: HTMLElement, page: PageData): void {
+    const nb = this.notebook;
+    if (!nb) return;
+    const card = stage.createDiv({ cls: "ln-insert-popover" });
+    card.addEventListener("pointerdown", (e) => e.stopPropagation());
+
+    // Header
+    const head = card.createDiv({ cls: "ln-pen-pop-head" });
+    const titleWrap = head.createDiv({ cls: "ln-pen-pop-title" });
+    appendIcon(titleWrap, "plus", 15);
+    titleWrap.createSpan({ text: "Add Page & Insert" });
+    const headActions = head.createDiv({ cls: "ln-inline-flex" });
+    if (this.plugin.settings.penPresets.length > 1) {
+      const delPresetBtn = headActions.createEl("button", {
+        cls: "ln-ghost-icon-btn ln-ghost-icon-sm",
+        attr: { type: "button", title: "Delete this preset from dock", "aria-label": "Delete preset" },
+      });
+      appendIcon(delPresetBtn, "trash", 14);
+      delPresetBtn.addEventListener("click", () => {
+        this.showPenPopover = false;
+        void this.deletePreset(this.plugin.settings.activePresetId);
+      });
+    }
+
+    const closeBtn = headActions.createEl("button", {
+      cls: "ln-ghost-icon-btn ln-ghost-icon-sm",
+      text: "×",
+      attr: { type: "button", title: "Close", "aria-label": "Close" },
+    });
+    closeBtn.addEventListener("click", () => {
+      this.showInsertMenu = false;
       this.buildWorkspaceDom();
       this.resizeCanvas();
       this.scheduleRender();
     });
 
-    this.canvasEl = this.stageEl.createEl("canvas", { cls: "ln-canvas" });
-    this.canvasEl.style.touchAction = "none"; // Crucial for S Pen / Wacom / multi-touch!
-    this.bindCanvasEvents(this.canvasEl);
-
-    // 5. Floating Bottom Page & Zoom Pill
-    const bottomBar = this.stageEl.createDiv({ cls: "ln-bottom-pill" });
-    const prevBtn = bottomBar.createEl("button", { cls: "ln-btn-sm", text: "◀" });
-    prevBtn.addEventListener("click", () => void this.goToPage(this.currentPageIndex - 1));
-
-    bottomBar.createSpan({
-      cls: "ln-page-counter",
-      text: `Page ${this.currentPageIndex + 1} / ${this.notebook.pages.length}`,
+    // Quick Media / Import Row (Add Image + Import PDF)
+    const mediaRow = card.createDiv({ cls: "ln-insert-media-row" });
+    const imgBtn = mediaRow.createEl("button", {
+      cls: "ln-insert-media-btn",
+      attr: { type: "button" },
+    });
+    appendIcon(imgBtn, "upload", 14);
+    imgBtn.createSpan({ text: "Add Image…" });
+    imgBtn.addEventListener("click", () => {
+      this.showInsertMenu = false;
+      this.buildWorkspaceDom();
+      this.resizeCanvas();
+      this.pickAndInsertImageOntoPage(page);
     });
 
-    const nextBtn = bottomBar.createEl("button", { cls: "ln-btn-sm", text: "▶" });
-    nextBtn.addEventListener("click", () => void this.goToPage(this.currentPageIndex + 1));
-
-    const addPageBtn = bottomBar.createEl("button", {
-      cls: "ln-btn-sm",
-      text: "+ Page",
-      attr: { title: "Add new page after current" },
+    const pdfBtn = mediaRow.createEl("button", {
+      cls: "ln-insert-media-btn",
+      attr: { type: "button" },
     });
-    addPageBtn.addEventListener("click", async () => {
-      await this.plugin.store.addPage(this.notebook!.handle, this.notebook!.pages, {
-        insertIndex: this.currentPageIndex + 1,
+    appendIcon(pdfBtn, "import", 14);
+    pdfBtn.createSpan({ text: "Import PDF…" });
+    pdfBtn.addEventListener("click", () => {
+      this.showInsertMenu = false;
+      this.buildWorkspaceDom();
+      this.resizeCanvas();
+      this.pickAndAppendPdfIntoNotebook();
+    });
+
+    // Position selector (After Current / Before Current / At End)
+    const posSec = card.createDiv({ cls: "ln-pen-pop-section" });
+    posSec.createDiv({ cls: "ln-pen-sec-head" }).createSpan({ text: "Insert Position" });
+    const posRow = posSec.createDiv({ cls: "ln-pen-seg-row" });
+    const positions: ["after" | "before" | "end", string][] = [
+      ["after", "After Page"],
+      ["before", "Before Page"],
+      ["end", "At End"],
+    ];
+    for (const [val, label] of positions) {
+      const b = posRow.createEl("button", {
+        cls: `ln-pen-seg-btn ${this.insertPosition === val ? "is-active" : ""}`,
+        text: label,
+        attr: { type: "button" },
       });
-      await this.goToPage(this.currentPageIndex + 1);
+      b.addEventListener("click", () => {
+        this.insertPosition = val;
+        this.buildWorkspaceDom();
+        this.resizeCanvas();
+      });
+    }
+
+    // Paper Tint selector
+    const tintSec = card.createDiv({ cls: "ln-pen-pop-section" });
+    tintSec.createDiv({ cls: "ln-pen-sec-head" }).createSpan({ text: "Paper Color" });
+    const tintRow = tintSec.createDiv({ cls: "ln-insert-tint-row" });
+    const tints: { id: PaperTint; label: string; bg: string }[] = [
+      { id: "cream", label: "Cream", bg: "#fdfbf3" },
+      { id: "white", label: "White", bg: "#ffffff" },
+      { id: "vintage", label: "Vintage", bg: "#f7efda" },
+      { id: "dark", label: "Dark", bg: "#161922" },
+      { id: "blueprint", label: "Blueprint", bg: "#0f2c59" },
+    ];
+    for (const t of tints) {
+      const b = tintRow.createEl("button", {
+        cls: `ln-insert-tint-pill ${this.insertPaperTint === t.id ? "is-selected" : ""}`,
+        attr: { type: "button", title: t.label },
+      });
+      const dot = b.createSpan({ cls: "ln-insert-tint-dot" });
+      dot.style.backgroundColor = t.bg;
+      b.createSpan({ text: t.label });
+      b.addEventListener("click", () => {
+        this.insertPaperTint = t.id;
+        this.buildWorkspaceDom();
+        this.resizeCanvas();
+      });
+    }
+
+    const customTintWrap = tintRow.createEl("label", {
+      cls: `ln-insert-tint-custom ${this.insertPaperTint === "custom" ? "is-selected" : ""}`,
+      attr: { title: "Custom paper hex color" },
+    });
+    const customTintInput = customTintWrap.createEl("input", {
+      attr: { type: "color", value: this.insertCustomPaperColor },
+    });
+    customTintWrap.createSpan({ text: "Custom" });
+    customTintInput.addEventListener("input", () => {
+      this.insertPaperTint = "custom";
+      this.insertCustomPaperColor = customTintInput.value;
+      this.buildWorkspaceDom();
+      this.resizeCanvas();
     });
 
-    const zoomOutBtn = bottomBar.createEl("button", { cls: "ln-btn-sm", text: "−" });
-    zoomOutBtn.addEventListener("click", () => {
-      if (!this.stageEl) return;
-      this.viewport.zoomByFactor(0.85, this.stageEl.clientWidth * 0.5, this.stageEl.clientHeight * 0.5);
-      this.scheduleRender();
-    });
+    // Page Templates Grid (choose ANY page type, including Checkered, with category filters & uniform thumbnails!)
+    const tplSec = card.createDiv({ cls: "ln-pen-pop-section" });
+    tplSec.createDiv({ cls: "ln-pen-sec-head" }).createSpan({ text: "Add Page Type" });
 
-    const fitBtn = bottomBar.createEl("button", { cls: "ln-btn-sm", text: "Fit" });
-    fitBtn.addEventListener("click", () => {
-      this.fitPageToWidth();
-      this.scheduleRender();
-    });
+    const catRow = tplSec.createDiv({ cls: "ln-insert-cat-row" });
+    const tplCats: Array<"All" | TemplateMetadata["category"]> = [
+      "All",
+      "Basic",
+      "Academic / STEM",
+      "Planning",
+      "Creative",
+    ];
+    for (const cat of tplCats) {
+      const chip = catRow.createEl("button", {
+        cls: `ln-insert-cat-chip ${this.insertTemplateCategory === cat ? "is-active" : ""}`,
+        text: cat,
+        attr: { type: "button" },
+      });
+      chip.addEventListener("click", () => {
+        this.insertTemplateCategory = cat;
+        this.buildWorkspaceDom();
+        this.resizeCanvas();
+      });
+    }
 
-    const zoomInBtn = bottomBar.createEl("button", { cls: "ln-btn-sm", text: "+" });
-    zoomInBtn.addEventListener("click", () => {
-      if (!this.stageEl) return;
-      this.viewport.zoomByFactor(1.18, this.stageEl.clientWidth * 0.5, this.stageEl.clientHeight * 0.5);
-      this.scheduleRender();
-    });
+    const tplGrid = tplSec.createDiv({ cls: "ln-insert-tpl-grid" });
 
-    this.resizeCanvas();
+    const resolveInsertIndex = (): number => {
+      if (this.insertPosition === "before") return this.currentPageIndex;
+      if (this.insertPosition === "end") return nb.pages.length;
+      return this.currentPageIndex + 1;
+    };
+
+    const visibleTemplates = TEMPLATE_CATALOG.filter(
+      (t) => this.insertTemplateCategory === "All" || t.category === this.insertTemplateCategory,
+    );
+
+    for (const tpl of visibleTemplates) {
+      const btn = tplGrid.createEl("button", {
+        cls: "ln-insert-tpl-card",
+        attr: { type: "button", title: tpl.description },
+      });
+
+      // Live visual paper template thumbnail (updates dynamically with selected Paper Color!)
+      const thumbWrap = btn.createDiv({ cls: "ln-insert-tpl-thumb" });
+      if (tpl.kind === "cover") {
+        const cover = nb.handle.metadata.cover;
+        if (cover.style === "custom" && cover.customImageDataUrl) {
+          const img = thumbWrap.createEl("img", {
+            cls: "ln-insert-tpl-cover-img",
+            attr: { src: cover.customImageDataUrl, alt: "Cover" },
+          });
+          img.style.width = "100%";
+          img.style.height = "100%";
+          img.style.objectFit = "cover";
+        } else {
+          const doc = new DOMParser().parseFromString(generateCoverSvg(cover), "image/svg+xml");
+          if (doc.documentElement && doc.documentElement.nodeName.toLowerCase() === "svg") {
+            thumbWrap.appendChild(document.importNode(doc.documentElement, true));
+          }
+        }
+      } else {
+        const tCanvas = thumbWrap.createEl("canvas", { cls: "ln-insert-tpl-canvas" });
+        const cw = 120;
+        const ch = 160;
+        tCanvas.width = cw;
+        tCanvas.height = ch;
+        const tctx = tCanvas.getContext("2d");
+        if (tctx) {
+          tctx.save();
+          const scale = cw / 595;
+          tctx.scale(scale, scale);
+          renderPageTemplate(tctx, 595, Math.round(ch / scale), {
+            kind: tpl.kind,
+            paperTint: this.insertPaperTint,
+            customPaperColor:
+              this.insertPaperTint === "custom" ? this.insertCustomPaperColor : undefined,
+          });
+          tctx.restore();
+        }
+      }
+
+      const info = btn.createDiv({ cls: "ln-insert-tpl-meta" });
+      info.createDiv({ cls: "ln-insert-tpl-name", text: tpl.name });
+      info.createDiv({ cls: "ln-insert-tpl-cat", text: tpl.category });
+      btn.addEventListener("click", async () => {
+        const targetIdx = resolveInsertIndex();
+        this.showInsertMenu = false;
+        await this.plugin.store.addPage(nb.handle, nb.pages, {
+          insertIndex: targetIdx,
+          template: {
+            kind: tpl.kind,
+            paperTint: this.insertPaperTint,
+            customPaperColor:
+              this.insertPaperTint === "custom" ? this.insertCustomPaperColor : undefined,
+            lineSpacingPt: 24,
+            marginLeftPt: 64,
+          },
+        });
+        new Notice(`Added "${tpl.name}" page.`);
+        await this.goToPage(targetIdx);
+      });
+    }
   }
 
-  private renderPenCustomizerBar(root: HTMLElement): void {
-    const bar = root.createDiv({ cls: "ln-subbar" });
-    bar.createSpan({ cls: "ln-subbar-label", text: "Brush:" });
+  private renderPenCustomizerBar(stage: HTMLElement): void {
+    const isHl = this.activeTool === "highlighter" || this.activeStyle.brush.startsWith("highlighter");
+    const card = stage.createDiv({ cls: "ln-pen-popover" });
+    card.addEventListener("pointerdown", (e) => e.stopPropagation());
 
-    const brushes: StrokeStyle["brush"][] = [
-      "fountain",
-      "ballpoint",
-      "felt",
-      "brush",
-      "pencil",
-      "highlighter-chisel",
-      "highlighter-round",
-      "highlighter-straight",
-    ];
-    const bSel = bar.createEl("select", { cls: "ln-compact-select" });
-    for (const b of brushes) {
-      const opt = bSel.createEl("option", { value: b, text: b });
-      if (this.activeStyle.brush === b) opt.selected = true;
+    // Header: Brush Name + Close button
+    const head = card.createDiv({ cls: "ln-pen-pop-head" });
+    const titleWrap = head.createDiv({ cls: "ln-pen-pop-title" });
+    appendIcon(titleWrap, this.brushIconName(this.activeStyle.brush), 15);
+    const brushTitle = isHl
+      ? "Highlighter"
+      : this.activeStyle.brush.charAt(0).toUpperCase() + this.activeStyle.brush.slice(1) + " Pen";
+    titleWrap.createSpan({ text: brushTitle });
+
+    const headActions = head.createDiv({ cls: "ln-inline-flex" });
+    if (this.plugin.settings.penPresets.length > 1) {
+      const delPresetBtn = headActions.createEl("button", {
+        cls: "ln-ghost-icon-btn ln-ghost-icon-sm",
+        attr: { type: "button", title: "Delete this preset from dock", "aria-label": "Delete preset" },
+      });
+      appendIcon(delPresetBtn, "trash", 14);
+      delPresetBtn.addEventListener("click", () => {
+        this.showPenPopover = false;
+        void this.deletePreset(this.plugin.settings.activePresetId);
+      });
     }
-    bSel.addEventListener("change", () => {
-      this.activeStyle.brush = bSel.value as StrokeStyle["brush"];
-      this.syncActivePreset();
+
+    const closeBtn = headActions.createEl("button", {
+      cls: "ln-ghost-icon-btn ln-ghost-icon-sm",
+      text: "×",
+      attr: { type: "button", title: "Close", "aria-label": "Close" },
+    });
+    closeBtn.addEventListener("click", () => {
+      this.showPenPopover = false;
+      this.buildWorkspaceDom();
+      this.resizeCanvas();
+      this.scheduleRender();
     });
 
-    bar.createSpan({ cls: "ln-subbar-label", text: `Size ${this.activeStyle.width.toFixed(1)}pt` });
-    const sizeSlider = bar.createEl("input", {
-      attr: { type: "range", min: "0.8", max: "32", step: "0.4", value: String(this.activeStyle.width) },
+    // Live Curved Stroke Preview Strip
+    const previewWrap = card.createDiv({ cls: "ln-pen-preview-box" });
+    const renderPreviewSvg = () => {
+      previewWrap.empty();
+      const eff = getInkEffectDef(this.activeStyle.effect);
+      const sw = Math.min(22, Math.max(1.2, this.activeStyle.width * (isHl ? 0.72 : 1.35)));
+      const op = isHl ? Math.min(0.6, Math.max(0.22, this.activeStyle.opacity)) : this.activeStyle.opacity;
+      const gradMarkup = eff
+        ? `<defs><linearGradient id="lnPrevGrad" x1="0%" y1="0%" x2="100%" y2="0%">${eff.stops
+            .map((c, i) => `<stop offset="${Math.round((i / Math.max(1, eff.stops.length - 1)) * 100)}%" stop-color="${c}"/>`)
+            .join("")}</linearGradient></defs>`
+        : "";
+      const strokePaint = eff ? "url(#lnPrevGrad)" : this.activeStyle.color;
+      const svgStr = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 260 44" class="ln-pen-preview-svg">${gradMarkup}<path d="M 18 28 Q 75 6 130 22 T 242 18" fill="none" stroke="${strokePaint}" stroke-width="${sw.toFixed(1)}" stroke-linecap="round" opacity="${op.toFixed(2)}"/></svg>`;
+      const doc = new DOMParser().parseFromString(svgStr, "image/svg+xml");
+      if (doc.documentElement && doc.documentElement.nodeName.toLowerCase() === "svg") {
+        previewWrap.appendChild(document.importNode(doc.documentElement, true));
+      }
+    };
+    renderPreviewSvg();
+
+    // Highlighter tip selector (Chisel / Round / Straight)
+    if (isHl) {
+      const tipRow = card.createDiv({ cls: "ln-pen-seg-row" });
+      const hlTypes: [BrushType, string][] = [
+        ["highlighter-chisel", "Chisel"],
+        ["highlighter-round", "Round"],
+        ["highlighter-straight", "Straight"],
+      ];
+      for (const [b, label] of hlTypes) {
+        const btn = tipRow.createEl("button", {
+          cls: `ln-pen-seg-btn ${this.activeStyle.brush === b ? "is-active" : ""}`,
+          text: label,
+          attr: { type: "button" },
+        });
+        btn.addEventListener("click", () => {
+          this.activeStyle.brush = b;
+          this.lastHighlighterStyle = { ...this.activeStyle };
+          this.syncActivePreset();
+          this.buildWorkspaceDom();
+          this.resizeCanvas();
+        });
+      }
+    }
+
+    // Size Section: Quick Thickness Pills + Sleek Slider
+    const sizeSec = card.createDiv({ cls: "ln-pen-pop-section" });
+    const sizeHead = sizeSec.createDiv({ cls: "ln-pen-sec-head" });
+    sizeHead.createSpan({ text: "Stroke Size" });
+    const sizeVal = sizeHead.createSpan({
+      cls: "ln-pen-sec-val",
+      text: `${this.activeStyle.width.toFixed(1)} pt`,
+    });
+
+    const quickSizes = isHl ? [10, 16, 22, 30] : [1.4, 2.4, 3.8, 6.4];
+    const quickRow = sizeSec.createDiv({ cls: "ln-size-presets" });
+    for (const sz of quickSizes) {
+      const activeSz = Math.abs(this.activeStyle.width - sz) < 0.25;
+      const b = quickRow.createEl("button", {
+        cls: `ln-size-pill ${activeSz ? "is-active" : ""}`,
+        attr: { type: "button", title: `${sz} pt` },
+      });
+      const dot = b.createSpan({ cls: "ln-size-pill-dot" });
+      const px = isHl ? Math.round(6 + sz * 0.28) : Math.round(3 + sz * 1.45);
+      dot.style.width = `${px}px`;
+      dot.style.height = `${px}px`;
+      b.addEventListener("click", () => {
+        this.activeStyle.width = sz;
+        if (isHl) this.lastHighlighterStyle = { ...this.activeStyle };
+        else this.lastPenStyle = { ...this.activeStyle };
+        this.syncActivePreset();
+        this.buildWorkspaceDom();
+        this.resizeCanvas();
+        this.scheduleRender();
+      });
+    }
+
+    const sizeSlider = sizeSec.createEl("input", {
+      cls: "ln-slim-slider",
+      attr: {
+        type: "range",
+        min: isHl ? "8" : "0.8",
+        max: isHl ? "36" : "16",
+        step: isHl ? "1" : "0.2",
+        value: String(this.activeStyle.width),
+      },
     });
     sizeSlider.addEventListener("input", () => {
       this.activeStyle.width = parseFloat(sizeSlider.value);
+      sizeVal.setText(`${this.activeStyle.width.toFixed(1)} pt`);
+      if (isHl) this.lastHighlighterStyle = { ...this.activeStyle };
+      else this.lastPenStyle = { ...this.activeStyle };
       this.syncActivePreset();
+      renderPreviewSvg();
     });
 
-    // Favorite color swatches + arbitrary color picker
-    const colors = bar.createDiv({ cls: "ln-color-row" });
-    for (const hex of this.plugin.settings.favoriteColors) {
-      const sw = colors.createEl("button", {
-        cls: `ln-color-dot ${!this.activeStyle.effect && this.activeStyle.color.toLowerCase() === hex.toLowerCase() ? "is-selected" : ""}`,
-        attr: { type: "button", title: hex },
+    // Color Palette Grid
+    const colorSec = card.createDiv({ cls: "ln-pen-pop-section" });
+    const colorHead = colorSec.createDiv({ cls: "ln-pen-sec-head" });
+    colorHead.createSpan({ text: "Color" });
+    const customLabel = colorHead.createEl("label", { cls: "ln-pen-custom-color-btn" });
+    customLabel.createSpan({ text: "Custom" });
+    const picker = customLabel.createEl("input", {
+      attr: { type: "color", value: this.activeStyle.color, title: "Pick any color" },
+    });
+    picker.addEventListener("input", () => {
+      this.activeStyle.color = picker.value;
+      this.activeStyle.effect = undefined;
+      if (isHl) this.lastHighlighterStyle = { ...this.activeStyle };
+      else this.lastPenStyle = { ...this.activeStyle };
+      this.syncActivePreset();
+      renderPreviewSvg();
+    });
+
+    const palette = isHl
+      ? ["#fde047", "#6ee7b7", "#93c5fd", "#fda4af", "#d8b4fe", "#fdba74", "#fef08a", "#a5f3fc"]
+      : this.plugin.settings.favoriteColors;
+
+    const swatchGrid = colorSec.createDiv({ cls: "ln-pen-swatch-grid" });
+    for (const hex of palette) {
+      const selected =
+        !this.activeStyle.effect && this.activeStyle.color.toLowerCase() === hex.toLowerCase();
+      const sw = swatchGrid.createEl("button", {
+        cls: `ln-pen-swatch ${selected ? "is-selected" : ""}`,
+        attr: { type: "button", title: hex, "aria-label": hex },
       });
       sw.style.backgroundColor = hex;
       sw.addEventListener("click", () => {
         this.activeStyle.color = hex;
         this.activeStyle.effect = undefined;
+        if (isHl) this.lastHighlighterStyle = { ...this.activeStyle };
+        else this.lastPenStyle = { ...this.activeStyle };
         this.syncActivePreset();
         this.buildWorkspaceDom();
         this.resizeCanvas();
         this.scheduleRender();
       });
     }
-    const picker = colors.createEl("input", {
-      attr: { type: "color", value: this.activeStyle.color, title: "Arbitrary color" },
-    });
-    picker.addEventListener("input", () => {
-      this.activeStyle.color = picker.value;
-      this.activeStyle.effect = undefined;
-      this.syncActivePreset();
-    });
 
-    // OneNote-style Special Effect Inks (Rainbow, Galaxy, Lava, Ocean, Gold, Silver, Bronze)
-    bar.createSpan({ cls: "ln-subbar-label", text: "Effects:" });
-    const effectsRow = bar.createDiv({ cls: "ln-color-row" });
-    for (const ef of INK_EFFECTS) {
-      const btn = effectsRow.createEl("button", {
-        cls: `ln-color-dot ln-effect-dot ${this.activeStyle.effect === ef.id ? "is-selected" : ""}`,
-        attr: { type: "button", title: `${ef.label} Ink`, "aria-label": `${ef.label} Ink` },
-      });
-      btn.style.background = ef.cssGradient;
-      btn.addEventListener("click", () => {
-        this.activeStyle.effect = ef.id;
-        this.activeStyle.color = ef.stops[1] ?? ef.stops[0];
-        this.syncActivePreset();
-        this.buildWorkspaceDom();
-        this.resizeCanvas();
-        this.scheduleRender();
-      });
+    // Special Effect Inks (for Pens only)
+    if (!isHl) {
+      const effSec = card.createDiv({ cls: "ln-pen-pop-section" });
+      effSec.createDiv({ cls: "ln-pen-sec-head" }).createSpan({ text: "Special Inks" });
+      const effGrid = effSec.createDiv({ cls: "ln-effect-pill-grid" });
+      for (const ef of INK_EFFECTS) {
+        const selected = this.activeStyle.effect === ef.id;
+        const btn = effGrid.createEl("button", {
+          cls: `ln-effect-pill ${selected ? "is-selected" : ""}`,
+          attr: { type: "button", title: ef.label, "aria-label": ef.label },
+        });
+        const orb = btn.createSpan({ cls: "ln-effect-pill-orb" });
+        orb.style.background = ef.cssGradient;
+        btn.createSpan({
+          cls: "ln-effect-pill-name",
+          text: ef.label.replace(/\s*\(.*?\)/g, "").replace(/^Metallic\s+/i, ""),
+        });
+        btn.addEventListener("click", () => {
+          this.activeStyle.effect = ef.id;
+          this.activeStyle.color = ef.stops[2] ?? ef.stops[0];
+          this.lastPenStyle = { ...this.activeStyle };
+          this.syncActivePreset();
+          this.buildWorkspaceDom();
+          this.resizeCanvas();
+          this.scheduleRender();
+        });
+      }
     }
   }
 
@@ -792,8 +2001,10 @@ export class CanvasView extends ItemView {
     const bar = root.createDiv({ cls: "ln-subbar ln-lasso-bar" });
     bar.createSpan({ cls: "ln-subbar-label", text: "Selection:" });
 
-    const act = (label: string, fn: () => void) => {
-      const btn = bar.createEl("button", { cls: "ln-btn-sm", text: label });
+    const act = (label: string, fn: () => void, icon?: IconName) => {
+      const btn = bar.createEl("button", { cls: "ln-btn-sm", attr: { type: "button" } });
+      if (icon) appendIcon(btn, icon, 13);
+      if (label) btn.createSpan({ text: label });
       btn.addEventListener("click", () => {
         fn();
         this.tileRenderer.markDirty();
@@ -806,40 +2017,49 @@ export class CanvasView extends ItemView {
     const pivotX = sel.bbox ? (sel.bbox.minX + sel.bbox.maxX) * 0.5 : 0;
     const pivotY = sel.bbox ? (sel.bbox.minY + sel.bbox.maxY) * 0.5 : 0;
 
-    act("↻ +15°", () =>
-      this.lassoTool.applyTransform(page, {
-        dx: 0,
-        dy: 0,
-        scaleX: 1,
-        scaleY: 1,
-        rotation: (15 * Math.PI) / 180,
-        pivotX,
-        pivotY,
-      }),
+    act(
+      "+15°",
+      () =>
+        this.lassoTool.applyTransform(page, {
+          dx: 0,
+          dy: 0,
+          scaleX: 1,
+          scaleY: 1,
+          rotation: (15 * Math.PI) / 180,
+          pivotX,
+          pivotY,
+        }),
+      "rotate",
     );
-    act("🔍+", () =>
-      this.lassoTool.applyTransform(page, {
-        dx: 0,
-        dy: 0,
-        scaleX: 1.15,
-        scaleY: 1.15,
-        rotation: 0,
-        pivotX,
-        pivotY,
-      }),
+    act(
+      "Larger",
+      () =>
+        this.lassoTool.applyTransform(page, {
+          dx: 0,
+          dy: 0,
+          scaleX: 1.15,
+          scaleY: 1.15,
+          rotation: 0,
+          pivotX,
+          pivotY,
+        }),
+      "plus",
     );
-    act("🔍−", () =>
-      this.lassoTool.applyTransform(page, {
-        dx: 0,
-        dy: 0,
-        scaleX: 0.87,
-        scaleY: 0.87,
-        rotation: 0,
-        pivotX,
-        pivotY,
-      }),
+    act(
+      "Smaller",
+      () =>
+        this.lassoTool.applyTransform(page, {
+          dx: 0,
+          dy: 0,
+          scaleX: 0.87,
+          scaleY: 0.87,
+          rotation: 0,
+          pivotX,
+          pivotY,
+        }),
+      "minus",
     );
-    act("Duplicate", () => this.lassoTool.duplicateSelection(page));
+    act("Duplicate", () => this.lassoTool.duplicateSelection(page), "duplicate");
     act("Group", () => this.lassoTool.groupSelection(page));
 
     const recolor = bar.createEl("input", {
@@ -864,25 +2084,29 @@ export class CanvasView extends ItemView {
       act(label, () => this.convertLassoSelection(page, target));
     }
 
-    act("🗑️ Delete", () => {
-      const removed = this.lassoTool.deleteSelection(page);
-      this.undoManager.pushExecuted({
-        label: "Delete selection",
-        timestamp: Date.now(),
-        execute: () => {
-          const rIds = new Set(removed.removedStrokes.map((s) => s.id));
-          const eIds = new Set(removed.removedElements.map((e) => e.id));
-          page.strokes = page.strokes.filter((s) => !rIds.has(s.id));
-          page.elements = page.elements.filter((e) => !eIds.has(e.id));
-        },
-        undo: () => {
-          page.strokes.push(...removed.removedStrokes);
-          page.elements.push(...removed.removedElements);
-        },
-      });
-      this.buildWorkspaceDom();
-      this.resizeCanvas();
-    });
+    act(
+      "Delete",
+      () => {
+        const removed = this.lassoTool.deleteSelection(page);
+        this.undoManager.pushExecuted({
+          label: "Delete selection",
+          timestamp: Date.now(),
+          execute: () => {
+            const rIds = new Set(removed.removedStrokes.map((s) => s.id));
+            const eIds = new Set(removed.removedElements.map((e) => e.id));
+            page.strokes = page.strokes.filter((s) => !rIds.has(s.id));
+            page.elements = page.elements.filter((e) => !eIds.has(e.id));
+          },
+          undo: () => {
+            page.strokes.push(...removed.removedStrokes);
+            page.elements.push(...removed.removedElements);
+          },
+        });
+        this.buildWorkspaceDom();
+        this.resizeCanvas();
+      },
+      "trash",
+    );
   }
 
   private renderRulerBar(root: HTMLElement): void {
@@ -968,7 +2192,9 @@ export class CanvasView extends ItemView {
     });
 
     if (this.plugin.settings.speechToText.enabled) {
-      const sttBtn = bar.createEl("button", { cls: "ln-btn-sm", text: "📝 Transcribe (Local Whisper)" });
+      const sttBtn = bar.createEl("button", { cls: "ln-btn-sm", attr: { type: "button" } });
+      appendIcon(sttBtn, "sparkles", 13);
+      sttBtn.createSpan({ text: "Transcribe (Local Whisper)" });
       sttBtn.addEventListener("click", async () => {
         const rec = recordings.find((r) => r.id === sel.value) ?? recordings[0];
         if (!rec) return;
@@ -1028,7 +2254,11 @@ export class CanvasView extends ItemView {
     const side = body.createDiv({ cls: "ln-page-sidebar" });
     const head = side.createDiv({ cls: "ln-page-sidebar-head" });
     head.createSpan({ text: `Pages (${nb.pages.length})` });
-    const addBtn = head.createEl("button", { cls: "ln-btn-sm", text: "+" });
+    const addBtn = head.createEl("button", {
+      cls: "ln-ghost-icon-btn ln-ghost-icon-sm",
+      attr: { type: "button", title: "Add page", "aria-label": "Add page" },
+    });
+    appendIcon(addBtn, "plus", 14);
     addBtn.addEventListener("click", async () => {
       await this.plugin.store.addPage(nb.handle, nb.pages);
       await this.goToPage(nb.pages.length - 1);
@@ -1099,6 +2329,26 @@ export class CanvasView extends ItemView {
     }
 
     const list = side.createDiv({ cls: "ln-page-thumb-list" });
+    this.thumbObserver?.disconnect();
+    this.thumbObserver = null;
+
+    const pendingThumbs = new Map<Element, { canvas: HTMLCanvasElement; page: PageData }>();
+    if (typeof IntersectionObserver !== "undefined") {
+      this.thumbObserver = new IntersectionObserver(
+        (entries) => {
+          for (const entry of entries) {
+            if (!entry.isIntersecting) continue;
+            const job = pendingThumbs.get(entry.target);
+            if (!job) continue;
+            pendingThumbs.delete(entry.target);
+            this.thumbObserver?.unobserve(entry.target);
+            void this.paintPageThumbnail(job.canvas, job.page);
+          }
+        },
+        { root: side, rootMargin: "220px 0px" },
+      );
+    }
+
     // Windowed rendering for huge notebooks (e.g. 791-page coursepacks) to stay 60fps
     const windowRadius = 40;
     const isLarge = nb.pages.length > 120;
@@ -1120,34 +2370,67 @@ export class CanvasView extends ItemView {
       const card = list.createDiv({
         cls: `ln-page-thumb ${idx === this.currentPageIndex ? "is-active" : ""}`,
       });
-      const linkBadge = p.pdfLinks && p.pdfLinks.length > 0 ? ` 🧭${p.pdfLinks.length}` : "";
-      card.createDiv({
-        cls: "ln-page-thumb-title",
-        text: `Page ${p.pageNumber}${p.bookmark ? " 🔖" : ""}${linkBadge}`,
+
+      // Miniature live page visual thumbnail
+      const previewBox = card.createDiv({ cls: "ln-page-thumb-preview" });
+      const thumbCanvas = previewBox.createEl("canvas", { cls: "ln-page-thumb-canvas" });
+      if (this.thumbObserver) {
+        pendingThumbs.set(card, { canvas: thumbCanvas, page: p });
+        this.thumbObserver.observe(card);
+      } else {
+        void this.paintPageThumbnail(thumbCanvas, p);
+      }
+
+      const infoRow = card.createDiv({ cls: "ln-page-thumb-footer" });
+      const titleRow = infoRow.createDiv({ cls: "ln-page-thumb-title" });
+      titleRow.createSpan({
+        text: p.template.kind === "cover" ? "Cover" : `Page ${p.pageNumber}`,
       });
-      card.createDiv({
+      if (p.bookmark) {
+        appendIcon(titleRow, "bookmark-filled", 12);
+      }
+      if (p.pdfLinks && p.pdfLinks.length > 0) {
+        const lBadge = titleRow.createSpan({ cls: "ln-page-link-badge" });
+        appendIcon(lBadge, "pdf-links", 11);
+        lBadge.createSpan({ text: String(p.pdfLinks.length) });
+      }
+      infoRow.createDiv({
         cls: "ln-page-thumb-meta",
-        text: `${p.strokes.length} strokes · ${p.template.kind}`,
+        text: `${p.strokes.length} strokes`,
       });
       card.addEventListener("click", () => void this.goToPage(idx));
 
       const ops = card.createDiv({ cls: "ln-page-thumb-ops" });
-      const dup = ops.createEl("button", { cls: "ln-icon-btn", text: "⧉", attr: { title: "Duplicate page" } });
+      const dup = ops.createEl("button", {
+        cls: "ln-ghost-icon-btn ln-ghost-icon-sm",
+        attr: { type: "button", title: "Duplicate page", "aria-label": "Duplicate page" },
+      });
+      appendIcon(dup, "duplicate", 13);
       dup.addEventListener("click", async (e) => {
         e.stopPropagation();
         await this.plugin.store.duplicatePage(nb.handle, nb.pages, p.id);
         this.buildWorkspaceDom();
         this.resizeCanvas();
       });
-      const rot = ops.createEl("button", { cls: "ln-icon-btn", text: "↻", attr: { title: "Rotate page 90°" } });
+      const rot = ops.createEl("button", {
+        cls: "ln-ghost-icon-btn ln-ghost-icon-sm",
+        attr: { type: "button", title: "Rotate page 90°", "aria-label": "Rotate page 90°" },
+      });
+      appendIcon(rot, "rotate", 13);
       rot.addEventListener("click", async (e) => {
         e.stopPropagation();
         await this.plugin.store.rotatePage(nb.handle, nb.pages, p.id, 90);
         this.tileRenderer.markDirty();
         this.scheduleRender();
+        this.buildWorkspaceDom();
+        this.resizeCanvas();
       });
       if (nb.pages.length > 1) {
-        const del = ops.createEl("button", { cls: "ln-icon-btn", text: "🗑️", attr: { title: "Move page to Trash" } });
+        const del = ops.createEl("button", {
+          cls: "ln-ghost-icon-btn ln-ghost-icon-sm",
+          attr: { type: "button", title: "Move page to Trash", "aria-label": "Move page to Trash" },
+        });
+        appendIcon(del, "trash", 13);
         del.addEventListener("click", async (e) => {
           e.stopPropagation();
           await this.plugin.store.trashPage(nb.handle, nb.pages, p.id);
@@ -1168,6 +2451,97 @@ export class CanvasView extends ItemView {
         void this.goToPage(nb.pages.length - 1, { recordHistory: true }),
       );
     }
+  }
+
+  private async paintPageThumbnail(canvas: HTMLCanvasElement, page: PageData): Promise<void> {
+    const nb = this.notebook;
+    if (!nb || !canvas.isConnected) return;
+
+    const targetCssW = 160;
+    const aspect = Math.max(0.45, Math.min(2.2, page.height / Math.max(1, page.width)));
+    const targetCssH = Math.round(targetCssW * aspect);
+    const dpr = Math.min(2, window.devicePixelRatio || 1);
+
+    canvas.width = Math.max(1, Math.round(targetCssW * dpr));
+    canvas.height = Math.max(1, Math.round(targetCssH * dpr));
+    canvas.style.width = "100%";
+    canvas.style.aspectRatio = `${page.width} / ${page.height}`;
+
+    const drawWithAssets = (
+      pdfImg: HTMLCanvasElement | null,
+      coverImg: HTMLImageElement | null,
+    ) => {
+      if (!canvas.isConnected) return;
+      const ctx = canvas.getContext("2d");
+      if (!ctx) return;
+      const scaleX = canvas.width / Math.max(1, page.width);
+      const scaleY = canvas.height / Math.max(1, page.height);
+      ctx.setTransform(1, 0, 0, 1, 0, 0);
+      ctx.clearRect(0, 0, canvas.width, canvas.height);
+      ctx.setTransform(scaleX, 0, 0, scaleY, 0, 0);
+      this.pageRenderer.renderPage(
+        ctx,
+        page,
+        { minX: 0, minY: 0, maxX: page.width, maxY: page.height },
+        {
+          pdfBackgroundImage: pdfImg,
+          coverBackgroundImage: coverImg,
+          imageCache: this.imageCache,
+        },
+      );
+    };
+
+    // Cover page thumbnail
+    if (page.template.kind === "cover") {
+      if (this.coverBgImage) {
+        drawWithAssets(null, this.coverBgImage);
+        return;
+      }
+      const cover = nb.handle.metadata.cover;
+      const img = new Image();
+      img.onload = () => {
+        this.coverBgImage = img;
+        drawWithAssets(null, img);
+      };
+      img.src =
+        cover.style === "custom" && cover.customImageDataUrl
+          ? cover.customImageDataUrl
+          : `data:image/svg+xml;charset=utf-8,${encodeURIComponent(generateCoverSvg(cover))}`;
+      return;
+    }
+
+    // PDF page thumbnail (use full cache or low-res thumbnail cache; lazily render if missing)
+    if (page.pdfBackground) {
+      const key = `${page.pdfBackground.pdfPath}#${page.pdfBackground.pdfPageNumber}`;
+      const existing = this.pdfCanvasCache.get(key) ?? this.pdfThumbCache.get(key) ?? null;
+      drawWithAssets(existing, null);
+      if (existing) return;
+
+      try {
+        const full = joinVaultPath(nb.handle.dirPath, page.pdfBackground.pdfPath);
+        const bytes = await this.plugin.fsAdapter.readBinary(full);
+        const rendered = await this.pdfImporter.renderPdfPageToCanvas(
+          bytes,
+          page.pdfBackground.pdfPageNumber,
+          0.35,
+          full,
+        );
+        if (rendered) {
+          if (this.pdfThumbCache.size >= this.maxCachedPdfThumbs) {
+            const oldest = this.pdfThumbCache.keys().next().value;
+            if (oldest) this.pdfThumbCache.delete(oldest);
+          }
+          this.pdfThumbCache.set(key, rendered);
+          drawWithAssets(rendered, null);
+        }
+      } catch {
+        // Non-fatal if PDF.js is busy or unavailable
+      }
+      return;
+    }
+
+    // Regular template + ink + elements thumbnail
+    drawWithAssets(null, null);
   }
 
   private renderOutlineAndLinksSidebar(
@@ -1238,7 +2612,9 @@ export class CanvasView extends ItemView {
       list.createDiv({ cls: "ln-sidebar-section-label", text: `Bookmarks (${bookmarked.length})` });
       for (const { page: p, idx } of bookmarked) {
         const row = list.createEl("button", { cls: "ln-outline-item", attr: { type: "button" } });
-        row.createSpan({ cls: "ln-outline-title", text: `🔖 ${p.bookmark!.title}` });
+        const titleWrap = row.createSpan({ cls: "ln-outline-title ln-inline-flex" });
+        appendIcon(titleWrap, "bookmark-filled", 12);
+        titleWrap.createSpan({ text: p.bookmark!.title });
         row.createSpan({ cls: "ln-outline-page", text: `p.${p.pageNumber}` });
         row.addEventListener("click", () => void this.goToPage(idx, { recordHistory: true }));
       }
@@ -1265,6 +2641,13 @@ export class CanvasView extends ItemView {
         const rect = canvas.getBoundingClientRect();
         const sx = ev.clientX - rect.left;
         const sy = ev.clientY - rect.top;
+        const worldHover = this.viewport.screenToWorld(sx, sy);
+        if (this.rulerTool.hitTestBody(worldHover)) {
+          const step = ev.deltaY < 0 ? -5 : 5;
+          this.rulerTool.setAngleDegrees(this.rulerTool.getAngleDegrees() + step, false);
+          this.scheduleRender();
+          return;
+        }
         if (ev.ctrlKey || ev.metaKey) {
           const factor = ev.deltaY < 0 ? 1.1 : 0.9;
           this.viewport.zoomByFactor(factor, sx, sy);
@@ -1290,6 +2673,14 @@ export class CanvasView extends ItemView {
     if (!page || !this.canvasEl) return;
 
     const sample = this.stylusManager.extractSamples(ev)[0];
+    if (sample.pointerType === "pen") {
+      ev.preventDefault(); // Prevent Android WebView / browser from hijacking S Pen side button for context menus
+    }
+    if (this.showInsertMenu) {
+      this.showInsertMenu = false;
+      this.buildWorkspaceDom();
+      this.resizeCanvas();
+    }
     this.pointerDownClientPos = { x: sample.clientX, y: sample.clientY };
     this.pointerMovedDistance = 0;
 
@@ -1345,16 +2736,32 @@ export class CanvasView extends ItemView {
     this.lastWorldPoint = world;
 
     // Hardware S Pen / Wacom overrides (tail eraser or barrel button)
-    this.tempOverrideTool =
-      decision.kind === "erase-override"
+    this.tempOverrideTool = this.readOnlyMode
+      ? null
+      : decision.kind === "erase-override"
         ? "eraser"
         : decision.kind === "lasso-override"
           ? "lasso"
           : null;
 
-    const effectiveTool: ActiveTool = this.tempOverrideTool ?? this.activeTool;
+    const effectiveTool: ActiveTool = this.readOnlyMode
+      ? "pan"
+      : (this.tempOverrideTool ?? this.activeTool);
 
-    // Check ruler drag first
+    // If an interactive Text/Sticky/LaTeX editor is open and user clicks on canvas, commit & close it
+    if (this.editingElementId) {
+      this.editingElementId = null;
+      this.renderInteractiveEditorOverlay();
+      this.tileRenderer.markDirty();
+      this.queueAutosave();
+      this.scheduleRender();
+    }
+
+    // Check ruler rotation handles & body drag first
+    if (this.rulerTool.hitTestRotateHandle(world)) {
+      this.rotatingRuler = true;
+      return;
+    }
     if (this.rulerTool.hitTestBody(world)) {
       this.draggingRuler = true;
       return;
@@ -1413,15 +2820,45 @@ export class CanvasView extends ItemView {
     }
 
     if (effectiveTool === "text") {
-      this.placeTextBox(page, world);
+      this.openOrPlaceInteractiveText(page, world, false);
+      return;
+    }
+    if (effectiveTool === "latex") {
+      this.openOrPlaceInteractiveText(page, world, true);
       return;
     }
     if (effectiveTool === "sticky") {
-      this.placeStickyNote(page, world);
+      this.openOrPlaceInteractiveSticky(page, world);
       return;
     }
     if (effectiveTool === "tape") {
-      this.placeStudyTape(page, world);
+      // If tapping an existing tape, toggle reveal/hide; otherwise start drawing a new tape!
+      const hitTape = this.hitTestTape(page, world);
+      if (hitTape) {
+        hitTape.revealed = !hitTape.revealed;
+        this.tileRenderer.markDirty();
+        this.queueAutosave();
+        this.scheduleRender();
+        return;
+      }
+      this.tapeDragStart = world;
+      this.draftTape = {
+        id: generateId("tap"),
+        type: "tape",
+        color: this.tapeColor,
+        pattern: this.tapePattern,
+        revealed: false,
+        label: "",
+        x: world.x,
+        y: world.y - this.tapeThickness * 0.5,
+        width: 12,
+        height: this.tapeThickness,
+        rotation: 0,
+        zIndex: page.elements.length,
+        createdAt: Date.now(),
+        updatedAt: Date.now(),
+      };
+      this.scheduleRender();
       return;
     }
     if (effectiveTool === "sticker") {
@@ -1477,14 +2914,24 @@ export class CanvasView extends ItemView {
     const samples = this.stylusManager.extractSamples(ev);
     const latest = samples[samples.length - 1];
 
-    // Hover tracking: S Pen / Wacom hover ring + PDF link/tab hotspot cursor & preview badge
-    if (this.activePointerId === null && latest.buttons === 0) {
+    // Track spotlight cursor position in Instructor Mode (works for mouse, S Pen hover, and touch!)
+    if (this.instructorSpotlight && this.canvasEl) {
+      const rect = this.canvasEl.getBoundingClientRect();
+      this.spotlightScreenPos = { x: latest.clientX - rect.left, y: latest.clientY - rect.top };
+      this.scheduleRender();
+    }
+
+    // Hover tracking: S Pen / Wacom hover ring + S Pen hover barrel button + PDF link cursor
+    // Note: On Samsung Galaxy Tab Android, holding the S Pen side button while hovering sends
+    // `pressure === 0` with `buttons === 2` or `buttons === 32` — so check `activePointerId === null`!
+    if (this.activePointerId === null && (latest.buttons === 0 || (latest.pointerType === "pen" && latest.pressure === 0))) {
       const hoverWorld = this.clientToWorld(latest.clientX, latest.clientY);
       if (latest.pointerType === "pen") {
         this.stylusManager.onPointerHover(latest);
         this.hoverWorldPos = hoverWorld;
       }
       const inspectLinks =
+        this.readOnlyMode ||
         this.activeTool === "pan" ||
         this.showPdfLinkOverlays ||
         ev.ctrlKey ||
@@ -1524,11 +2971,58 @@ export class CanvasView extends ItemView {
 
     const world = this.clientToWorld(latest.clientX, latest.clientY);
 
+    if (this.rotatingRuler) {
+      this.rulerTool.rotateToward(world, true);
+      this.scheduleRender();
+      return;
+    }
+
     if (this.draggingRuler && this.lastWorldPoint) {
       this.rulerTool.moveBy(world.x - this.lastWorldPoint.x, world.y - this.lastWorldPoint.y);
       this.lastWorldPoint = world;
       this.scheduleRender();
       return;
+    }
+
+    if (this.tapeDragStart && this.draftTape) {
+      const dx = world.x - this.tapeDragStart.x;
+      const dy = world.y - this.tapeDragStart.y;
+      const len = Math.max(12, Math.hypot(dx, dy));
+      let angle = Math.atan2(dy, dx);
+      // Gentle snap to horizontal / vertical so straight revision bars are effortless
+      const deg = ((angle * 180) / Math.PI + 360) % 360;
+      const snapTargets = [0, 90, 180, 270, 360];
+      for (const s of snapTargets) {
+        if (Math.abs(deg - s) < 6) {
+          angle = ((s % 360) * Math.PI) / 180;
+          break;
+        }
+      }
+      const midX = this.tapeDragStart.x + Math.cos(angle) * len * 0.5;
+      const midY = this.tapeDragStart.y + Math.sin(angle) * len * 0.5;
+      this.draftTape.width = len;
+      this.draftTape.height = this.tapeThickness;
+      this.draftTape.x = midX - len * 0.5;
+      this.draftTape.y = midY - this.tapeThickness * 0.5;
+      this.draftTape.rotation = angle;
+      this.scheduleRender();
+      return;
+    }
+
+    // Mid-stroke S Pen / Wacom barrel button detection (Samsung Galaxy Tab Android WebView!)
+    if (!this.readOnlyMode && latest.pointerType === "pen" && this.tempOverrideTool === null) {
+      const midOverride = this.stylusManager.evaluateMidStrokeOverride(latest);
+      if (midOverride) {
+        this.strokeEngine.cancelStroke();
+        this.tempOverrideTool = midOverride;
+        if (midOverride === "eraser") {
+          this.pendingEraseRemoved = [];
+          this.pendingEraseAdded = [];
+        } else if (midOverride === "lasso") {
+          this.lassoTool.clearSelection();
+          this.lassoTool.beginLasso(world);
+        }
+      }
     }
 
     const effectiveTool: ActiveTool = this.tempOverrideTool ?? this.activeTool;
@@ -1629,8 +3123,34 @@ export class CanvasView extends ItemView {
       return;
     }
 
+    if (this.rotatingRuler) {
+      this.rotatingRuler = false;
+      this.scheduleRender();
+      return;
+    }
+
     if (this.draggingRuler) {
       this.draggingRuler = false;
+      return;
+    }
+
+    if (this.tapeDragStart && this.draftTape && page) {
+      const committed = this.draftTape;
+      this.tapeDragStart = null;
+      this.draftTape = null;
+      if (committed.width >= 16) {
+        this.undoManager.execute({
+          label: "Draw study tape",
+          timestamp: Date.now(),
+          execute: () => page.elements.push(committed),
+          undo: () => {
+            page.elements = page.elements.filter((e) => e.id !== committed.id);
+          },
+        });
+        this.tileRenderer.markDirty();
+        this.queueAutosave();
+      }
+      this.scheduleRender();
       return;
     }
 
@@ -1853,77 +3373,529 @@ export class CanvasView extends ItemView {
     new Notice(`Converted to ${target}: ${res.output}`);
   }
 
-  private placeTextBox(page: PageData, world: Point2D): void {
-    const content = window.prompt("Enter text (supports Markdown & LaTeX):", "");
-    if (!content || !content.trim()) return;
-    page.elements.push({
+  private hitTestTape(page: PageData, world: Point2D): TapeElement | null {
+    for (let i = page.elements.length - 1; i >= 0; i--) {
+      const e = page.elements[i];
+      if (e.type !== "tape") continue;
+      const cx = e.x + e.width * 0.5;
+      const cy = e.y + e.height * 0.5;
+      const cos = Math.cos(-(e.rotation || 0));
+      const sin = Math.sin(-(e.rotation || 0));
+      const dx = world.x - cx;
+      const dy = world.y - cy;
+      const lx = dx * cos - dy * sin;
+      const ly = dx * sin + dy * cos;
+      if (Math.abs(lx) <= e.width * 0.5 + 4 && Math.abs(ly) <= e.height * 0.5 + 4) {
+        return e;
+      }
+    }
+    return null;
+  }
+
+  private openOrPlaceInteractiveText(page: PageData, world: Point2D, asLatex: boolean): void {
+    const existing = page.elements.find(
+      (e): e is TextElement =>
+        e.type === "text" &&
+        world.x >= e.x - 6 &&
+        world.x <= e.x + e.width + 6 &&
+        world.y >= e.y - 6 &&
+        world.y <= e.y + e.height + 6,
+    );
+    if (existing) {
+      this.editingElementId = existing.id;
+      this.renderInteractiveEditorOverlay();
+      return;
+    }
+
+    const el: TextElement = {
       id: generateId("txt"),
       type: "text",
-      content: content.trim(),
+      content: "",
+      latex: asLatex ? "" : undefined,
       fontFamily: "sans-serif",
-      fontSize: 14,
+      fontSize: asLatex ? 18 : 15,
       color: this.activeStyle.color,
       backgroundColor: "transparent",
       align: "left",
       isMarkdown: true,
       x: world.x,
       y: world.y,
-      width: 240,
-      height: 60,
+      width: asLatex ? 280 : 240,
+      height: asLatex ? 64 : 56,
       rotation: 0,
       zIndex: page.elements.length,
       createdAt: Date.now(),
       updatedAt: Date.now(),
-    });
+    };
+    page.elements.push(el);
+    this.editingElementId = el.id;
     this.tileRenderer.markDirty();
     this.queueAutosave();
+    this.renderInteractiveEditorOverlay();
     this.scheduleRender();
   }
 
-  private placeStickyNote(page: PageData, world: Point2D): void {
-    const content = window.prompt("Sticky Note content:", "");
-    if (content === null) return;
-    page.elements.push({
+  private openOrPlaceInteractiveSticky(page: PageData, world: Point2D): void {
+    const existing = page.elements.find(
+      (e): e is StickyNoteElement =>
+        e.type === "sticky-note" &&
+        world.x >= e.x &&
+        world.x <= e.x + e.width &&
+        world.y >= e.y &&
+        world.y <= e.y + (e.collapsed ? 30 : e.height),
+    );
+    if (existing) {
+      this.editingElementId = existing.id;
+      this.renderInteractiveEditorOverlay();
+      return;
+    }
+
+    const el: StickyNoteElement = {
       id: generateId("stk"),
       type: "sticky-note",
-      title: "Note",
-      content: content || "Tap to edit note",
+      title: "Sticky Note",
+      content: "",
       color: "#fef08a",
       collapsed: false,
       x: world.x,
       y: world.y,
-      width: 170,
-      height: 130,
+      width: 190,
+      height: 145,
       rotation: 0,
       zIndex: page.elements.length,
       createdAt: Date.now(),
       updatedAt: Date.now(),
-    });
+    };
+    page.elements.push(el);
+    this.editingElementId = el.id;
     this.tileRenderer.markDirty();
     this.queueAutosave();
+    this.renderInteractiveEditorOverlay();
     this.scheduleRender();
   }
 
-  private placeStudyTape(page: PageData, world: Point2D): void {
-    page.elements.push({
-      id: generateId("tap"),
-      type: "tape",
-      color: "#8b5cf6",
-      pattern: "striped",
-      revealed: false,
-      label: "Tap to reveal",
-      x: world.x,
-      y: world.y,
-      width: 140,
-      height: 28,
+  private insertMathElementAtViewportCenter(latexExpr: string): void {
+    const page = this.getCurrentPage();
+    if (!page) return;
+    const center = this.getViewportCenterWorld(page);
+    const el: TextElement = {
+      id: generateId("txt"),
+      type: "text",
+      content: `$$${latexExpr}$$`,
+      latex: latexExpr,
+      fontFamily: "Georgia, serif",
+      fontSize: 18,
+      color: this.activeStyle.color,
+      backgroundColor: "transparent",
+      align: "left",
+      isMarkdown: true,
+      x: center.x - 120,
+      y: center.y - 28,
+      width: Math.max(180, latexExpr.length * 11 + 36),
+      height: 46,
       rotation: 0,
       zIndex: page.elements.length,
       createdAt: Date.now(),
       updatedAt: Date.now(),
+    };
+    this.undoManager.execute({
+      label: "Insert math equation",
+      timestamp: Date.now(),
+      execute: () => page.elements.push(el),
+      undo: () => {
+        page.elements = page.elements.filter((e) => e.id !== el.id);
+      },
     });
     this.tileRenderer.markDirty();
     this.queueAutosave();
     this.scheduleRender();
+    new Notice("Inserted equation onto page.");
+  }
+
+  private renderInteractiveEditorOverlay(): void {
+    const layer = this.overlayLayerEl;
+    if (!layer) return;
+    layer.empty();
+    this.activeEditorEl = null;
+
+    const page = this.getCurrentPage();
+    if (!page || !this.editingElementId) return;
+    const el = page.elements.find((e) => e.id === this.editingElementId);
+    if (!el || (el.type !== "text" && el.type !== "sticky-note")) {
+      this.editingElementId = null;
+      return;
+    }
+
+    const card = layer.createDiv({
+      cls: `ln-inline-editor ${el.type === "sticky-note" ? "is-sticky" : el.latex !== undefined ? "is-latex" : "is-text"}`,
+    });
+    this.activeEditorEl = card;
+    card.addEventListener("pointerdown", (e) => e.stopPropagation());
+    card.addEventListener("keydown", (e) => e.stopPropagation());
+
+    const toolbar = card.createDiv({ cls: "ln-inline-editor-bar" });
+    const dragHandle = toolbar.createSpan({ cls: "ln-inline-drag-handle", text: "⋮⋮" });
+    dragHandle.setAttr("title", "Drag to move");
+
+    // Direct canvas dragging via header
+    let dragging = false;
+    let startClientX = 0;
+    let startClientY = 0;
+    let origX = el.x;
+    let origY = el.y;
+    const onMove = (ev: PointerEvent) => {
+      if (!dragging) return;
+      el.x = origX + (ev.clientX - startClientX) / this.viewport.zoom;
+      el.y = origY + (ev.clientY - startClientY) / this.viewport.zoom;
+      this.syncInteractiveEditorPosition();
+      this.tileRenderer.markDirty();
+      this.scheduleRender();
+    };
+    const onUp = () => {
+      if (!dragging) return;
+      dragging = false;
+      window.removeEventListener("pointermove", onMove);
+      window.removeEventListener("pointerup", onUp);
+      this.queueAutosave();
+    };
+    dragHandle.addEventListener("pointerdown", (ev) => {
+      ev.preventDefault();
+      dragging = true;
+      startClientX = ev.clientX;
+      startClientY = ev.clientY;
+      origX = el.x;
+      origY = el.y;
+      window.addEventListener("pointermove", onMove);
+      window.addEventListener("pointerup", onUp);
+    });
+
+    if (el.type === "sticky-note") {
+      card.style.backgroundColor = el.color || "#fef08a";
+      const stickyPalette = ["#fef08a", "#fecdd3", "#bae6fd", "#bbf7d0", "#e9d5ff"];
+      for (const hex of stickyPalette) {
+        const dot = toolbar.createEl("button", {
+          cls: `ln-inline-swatch ${el.color === hex ? "is-selected" : ""}`,
+          attr: { type: "button", title: "Sticky color" },
+        });
+        dot.style.backgroundColor = hex;
+        dot.addEventListener("click", () => {
+          el.color = hex;
+          card.style.backgroundColor = hex;
+          this.tileRenderer.markDirty();
+          this.queueAutosave();
+          this.scheduleRender();
+        });
+      }
+
+      const foldBtn = toolbar.createEl("button", {
+        cls: "ln-inline-mini-btn",
+        text: el.collapsed ? "Expand" : "Fold",
+        attr: { type: "button" },
+      });
+      foldBtn.addEventListener("click", () => {
+        el.collapsed = !el.collapsed;
+        this.tileRenderer.markDirty();
+        this.queueAutosave();
+        this.renderInteractiveEditorOverlay();
+        this.scheduleRender();
+      });
+    } else {
+      const minusBtn = toolbar.createEl("button", {
+        cls: "ln-inline-mini-btn",
+        text: "A−",
+        attr: { type: "button", title: "Decrease font size" },
+      });
+      minusBtn.addEventListener("click", () => {
+        el.fontSize = Math.max(10, el.fontSize - 2);
+        this.tileRenderer.markDirty();
+        this.queueAutosave();
+        this.renderInteractiveEditorOverlay();
+        this.scheduleRender();
+      });
+
+      const plusBtn = toolbar.createEl("button", {
+        cls: "ln-inline-mini-btn",
+        text: "A+",
+        attr: { type: "button", title: "Increase font size" },
+      });
+      plusBtn.addEventListener("click", () => {
+        el.fontSize = Math.min(48, el.fontSize + 2);
+        this.tileRenderer.markDirty();
+        this.queueAutosave();
+        this.renderInteractiveEditorOverlay();
+        this.scheduleRender();
+      });
+
+      const boldBtn = toolbar.createEl("button", {
+        cls: `ln-inline-mini-btn ${el.bold ? "is-active" : ""}`,
+        text: "B",
+        attr: { type: "button", title: "Bold" },
+      });
+      boldBtn.addEventListener("click", () => {
+        el.bold = !el.bold;
+        this.tileRenderer.markDirty();
+        this.queueAutosave();
+        this.renderInteractiveEditorOverlay();
+        this.scheduleRender();
+      });
+
+      const colorIn = toolbar.createEl("input", {
+        cls: "ln-inline-color-input",
+        attr: { type: "color", value: el.color || "#1a1d24", title: "Text color" },
+      });
+      colorIn.addEventListener("input", () => {
+        el.color = colorIn.value;
+        this.tileRenderer.markDirty();
+        this.queueAutosave();
+        this.scheduleRender();
+      });
+    }
+
+    const delBtn = toolbar.createEl("button", {
+      cls: "ln-inline-mini-btn ln-inline-del-btn",
+      attr: { type: "button", title: "Delete element" },
+    });
+    appendIcon(delBtn, "trash", 12);
+    delBtn.addEventListener("click", () => {
+      page.elements = page.elements.filter((item) => item.id !== el.id);
+      this.editingElementId = null;
+      this.renderInteractiveEditorOverlay();
+      this.tileRenderer.markDirty();
+      this.queueAutosave();
+      this.scheduleRender();
+    });
+
+    const doneBtn = toolbar.createEl("button", {
+      cls: "ln-inline-mini-btn is-done",
+      text: "Done",
+      attr: { type: "button" },
+    });
+    doneBtn.addEventListener("click", () => {
+      if (el.type === "text" && !el.content.trim() && !(el.latex && el.latex.trim())) {
+        page.elements = page.elements.filter((item) => item.id !== el.id);
+      }
+      this.editingElementId = null;
+      this.renderInteractiveEditorOverlay();
+      this.tileRenderer.markDirty();
+      this.queueAutosave();
+      this.scheduleRender();
+    });
+
+    // Live LaTeX Preview + Quick Chips when editing LaTeX
+    let latexPreview: HTMLElement | null = null;
+    if (el.type === "text" && el.latex !== undefined) {
+      latexPreview = card.createDiv({
+        cls: "ln-latex-live-preview",
+        text: el.latex.trim() ? formatLatexForCanvas(el.latex) : "Preview: E = mc²",
+      });
+
+      const chips = card.createDiv({ cls: "ln-latex-chips" });
+      const snips = [
+        ["a/b", "\\frac{a}{b}"],
+        ["√", "\\sqrt{x}"],
+        ["xⁿ", "^{2}"],
+        ["xₙ", "_{0}"],
+        ["∫", "\\int_{a}^{b}"],
+        ["∑", "\\sum_{i=1}^{n}"],
+        ["α", "\\alpha"],
+        ["θ", "\\theta"],
+        ["π", "\\pi"],
+        ["∞", "\\infty"],
+        ["±", "\\pm"],
+      ];
+      for (const [label, code] of snips) {
+        const chip = chips.createEl("button", {
+          cls: "ln-latex-chip",
+          text: label,
+          attr: { type: "button", title: code },
+        });
+        chip.addEventListener("click", () => {
+          el.latex = (el.latex ?? "") + code;
+          el.content = `$$${el.latex}$$`;
+          area.value = el.latex;
+          if (latexPreview) latexPreview.setText(formatLatexForCanvas(el.latex));
+          this.tileRenderer.markDirty();
+          this.queueAutosave();
+          this.scheduleRender();
+          area.focus();
+        });
+      }
+    }
+
+    const area = card.createEl("textarea", {
+      cls: "ln-inline-textarea",
+      attr: {
+        placeholder:
+          el.type === "sticky-note"
+            ? "Write sticky note…"
+            : el.latex !== undefined
+              ? "LaTeX: e.g. \\frac{-b \\pm \\sqrt{b^2 - 4ac}}{2a}"
+              : "Type directly on page…",
+      },
+    });
+    area.value = el.type === "text" && el.latex !== undefined ? el.latex : el.content;
+    if (el.type === "text") {
+      area.style.fontSize = `${Math.max(12, el.fontSize)}px`;
+      area.style.fontWeight = el.bold ? "700" : "400";
+    }
+    area.addEventListener("input", () => {
+      if (el.type === "text" && el.latex !== undefined) {
+        el.latex = area.value;
+        el.content = `$$${area.value}$$`;
+        if (latexPreview) {
+          latexPreview.setText(area.value.trim() ? formatLatexForCanvas(area.value) : "Preview");
+        }
+      } else {
+        el.content = area.value;
+      }
+      el.updatedAt = Date.now();
+      this.tileRenderer.markDirty();
+      this.queueAutosave();
+      this.scheduleRender();
+    });
+    area.addEventListener("keydown", (ev) => {
+      if (ev.key === "Escape") {
+        ev.preventDefault();
+        doneBtn.click();
+      }
+    });
+
+    // Bottom-right interactive resize handle
+    const resizer = card.createDiv({ cls: "ln-inline-resize-handle", attr: { title: "Drag to resize" } });
+    let resizing = false;
+    let rsX = 0;
+    let rsY = 0;
+    let origW = el.width;
+    let origH = el.height;
+    const onResizeMove = (ev: PointerEvent) => {
+      if (!resizing) return;
+      el.width = Math.max(120, origW + (ev.clientX - rsX) / this.viewport.zoom);
+      el.height = Math.max(48, origH + (ev.clientY - rsY) / this.viewport.zoom);
+      this.syncInteractiveEditorPosition();
+      this.tileRenderer.markDirty();
+      this.scheduleRender();
+    };
+    const onResizeUp = () => {
+      if (!resizing) return;
+      resizing = false;
+      window.removeEventListener("pointermove", onResizeMove);
+      window.removeEventListener("pointerup", onResizeUp);
+      this.queueAutosave();
+    };
+    resizer.addEventListener("pointerdown", (ev) => {
+      ev.preventDefault();
+      ev.stopPropagation();
+      resizing = true;
+      rsX = ev.clientX;
+      rsY = ev.clientY;
+      origW = el.width;
+      origH = el.height;
+      window.addEventListener("pointermove", onResizeMove);
+      window.addEventListener("pointerup", onResizeUp);
+    });
+
+    this.syncInteractiveEditorPosition();
+    area.focus();
+  }
+
+  private syncInteractiveEditorPosition(): void {
+    const card = this.activeEditorEl;
+    const page = this.getCurrentPage();
+    if (!card || !page || !this.editingElementId) return;
+    const el = page.elements.find((e) => e.id === this.editingElementId);
+    if (!el) return;
+    const pos = this.viewport.worldToScreen(el.x, el.y);
+    card.style.left = `${Math.round(pos.x)}px`;
+    card.style.top = `${Math.round(pos.y)}px`;
+    card.style.width = `${Math.max(200, Math.round(el.width * this.viewport.zoom))}px`;
+    card.style.minHeight = `${Math.max(88, Math.round(el.height * this.viewport.zoom))}px`;
+  }
+
+  private pickAndInsertImageOntoPage(page: PageData): void {
+    const nb = this.notebook;
+    if (!nb) return;
+    const input = document.createElement("input");
+    input.type = "file";
+    input.accept = "image/png,image/jpeg,image/webp,image/svg+xml,image/gif";
+    input.addEventListener("change", async () => {
+      const file = input.files?.[0];
+      if (!file) return;
+      try {
+        const bytes = new Uint8Array(await file.arrayBuffer());
+        const relPath = await this.plugin.store.saveAttachment(nb.handle.dirPath, file.name, bytes);
+        const blobUrl = URL.createObjectURL(new Blob([bytes.slice().buffer], { type: file.type || "image/png" }));
+        const img = new Image();
+        img.onload = () => {
+          const maxW = Math.min(page.width * 0.65, 360);
+          const ratio = img.naturalWidth > 0 ? img.naturalHeight / img.naturalWidth : 0.75;
+          const w = Math.min(maxW, Math.max(120, img.naturalWidth || 260));
+          const h = Math.max(80, Math.round(w * ratio));
+          const center = this.getViewportCenterWorld(page);
+          const el = {
+            id: generateId("img"),
+            type: "image" as const,
+            src: relPath,
+            alt: file.name,
+            opacity: 1,
+            x: center.x - w * 0.5,
+            y: center.y - h * 0.5,
+            width: w,
+            height: h,
+            rotation: 0,
+            zIndex: page.elements.length,
+            createdAt: Date.now(),
+            updatedAt: Date.now(),
+          };
+          this.imageCache.set(relPath, img);
+          this.undoManager.execute({
+            label: "Insert image",
+            timestamp: Date.now(),
+            execute: () => page.elements.push(el),
+            undo: () => {
+              page.elements = page.elements.filter((e) => e.id !== el.id);
+            },
+          });
+          this.tileRenderer.markDirty();
+          this.queueAutosave();
+          this.scheduleRender();
+          new Notice(`Added image "${file.name}" to page.`);
+        };
+        img.src = blobUrl;
+      } catch (err) {
+        new Notice(`Could not add image: ${err instanceof Error ? err.message : String(err)}`);
+      }
+    });
+    input.click();
+  }
+
+  private pickAndAppendPdfIntoNotebook(): void {
+    const nb = this.notebook;
+    if (!nb) return;
+    const input = document.createElement("input");
+    input.type = "file";
+    input.accept = ".pdf,application/pdf";
+    input.addEventListener("change", async () => {
+      const file = input.files?.[0];
+      if (!file) return;
+      try {
+        new Notice(`Importing PDF pages from "${file.name}"…`);
+        const bytes = new Uint8Array(await file.arrayBuffer());
+        const insertAt = this.currentPageIndex + 1;
+        const added = await this.pdfImporter.appendPdfToNotebook(
+          this.plugin.store,
+          nb.handle,
+          nb.pages,
+          bytes,
+          file.name,
+          insertAt,
+        );
+        new Notice(`Appended ${added.length} PDF page(s) from "${file.name}".`);
+        await this.goToPage(insertAt);
+      } catch (err) {
+        new Notice(`PDF import failed: ${err instanceof Error ? err.message : String(err)}`);
+      }
+    });
+    input.click();
   }
 
   private placeSticker(page: PageData, world: Point2D): void {
@@ -1949,7 +3921,142 @@ export class CanvasView extends ItemView {
     this.scheduleRender();
   }
 
-  // ─── Audio Recording & Sync ────────────────────────────────────────────────
+  // ─── Audio & Lecture Video Recording ───────────────────────────────────────
+
+  private formatDurationMs(ms: number): string {
+    const totalSec = Math.max(0, Math.floor(ms / 1000));
+    const mins = Math.floor(totalSec / 60);
+    const secs = totalSec % 60;
+    return `${String(mins).padStart(2, "0")}:${String(secs).padStart(2, "0")}`;
+  }
+
+  private openRecordingStudio(initialMode: RecordingMode): void {
+    if (!this.notebook) return;
+    new RecordingStudioModal(
+      this.app,
+      () => this.canvasEl,
+      {
+        mode: initialMode,
+        micDeviceId: this.preferredMicDeviceId,
+        outputDeviceId: this.preferredOutputDeviceId,
+        monitorDuringRecording: this.monitorMicDuringRec,
+      },
+      (cfg: RecordingStudioConfig) => {
+        this.preferredMicDeviceId = cfg.micDeviceId;
+        this.preferredOutputDeviceId = cfg.outputDeviceId;
+        this.monitorMicDuringRec = cfg.monitorDuringRecording;
+        void this.audioEngine.setOutputDevice(cfg.outputDeviceId);
+        if (cfg.mode === "video") {
+          void this.startVideoRecordingWithConfig(cfg);
+        } else {
+          void this.startAudioRecordingWithConfig(cfg);
+        }
+      },
+    ).open();
+  }
+
+  private async toggleVideoRecording(): Promise<void> {
+    if (!this.notebook) return;
+
+    if (this.videoRecorder.isRecording()) {
+      await this.stopVideoRecordingAndSave(true);
+      this.buildWorkspaceDom();
+      this.resizeCanvas();
+      this.scheduleRender();
+      return;
+    }
+
+    this.openRecordingStudio("video");
+  }
+
+  private async startVideoRecordingWithConfig(cfg: RecordingStudioConfig): Promise<void> {
+    if (!this.notebook) return;
+    try {
+      const started = await this.videoRecorder.start(() => this.canvasEl, {
+        fps: 30,
+        includeAudio: cfg.includeAudio,
+        audioDeviceId: cfg.micDeviceId,
+        monitorOutputDeviceId: cfg.outputDeviceId,
+        monitorToHeadphones: cfg.monitorDuringRecording,
+        backgroundColor: this.instructorMode ? "#0b0d12" : "#111318",
+      });
+
+      if (this.videoRecTimerHandle !== null) {
+        window.clearInterval(this.videoRecTimerHandle);
+      }
+      this.videoRecTimerHandle = window.setInterval(() => {
+        if (!this.videoRecorder.isRecording()) return;
+        if (this.videoRecTimeEl) {
+          this.videoRecTimeEl.setText(this.formatDurationMs(this.videoRecorder.getElapsedMs()));
+        }
+        if (this.videoRecLevelBars.length === 3) {
+          const lvl = this.videoRecorder.getMicLevel();
+          const h0 = Math.max(22, Math.min(100, Math.round(lvl * 95 + 14)));
+          const h1 = Math.max(28, Math.min(100, Math.round(lvl * 120 + 18)));
+          const h2 = Math.max(20, Math.min(100, Math.round(lvl * 85 + 12)));
+          this.videoRecLevelBars[0].style.height = `${h0}%`;
+          this.videoRecLevelBars[1].style.height = `${h1}%`;
+          this.videoRecLevelBars[2].style.height = `${h2}%`;
+        }
+      }, 120);
+
+      new Notice(
+        started.hasAudio
+          ? "Recording lecture video (canvas + selected microphone)..."
+          : cfg.includeAudio
+            ? "Recording lecture video (canvas only — microphone unavailable)."
+            : "Recording lecture video (canvas only).",
+      );
+    } catch (err) {
+      new Notice(`Video recording error: ${err instanceof Error ? err.message : String(err)}`);
+    }
+
+    this.buildWorkspaceDom();
+    this.resizeCanvas();
+    this.scheduleRender();
+  }
+
+  private async stopVideoRecordingAndSave(showPreview = false): Promise<void> {
+    if (this.videoRecTimerHandle !== null) {
+      window.clearInterval(this.videoRecTimerHandle);
+      this.videoRecTimerHandle = null;
+    }
+    this.videoRecTimeEl = null;
+    this.videoRecLevelBars = [];
+
+    try {
+      const done = await this.videoRecorder.stop();
+      if (done && this.notebook) {
+        const nbDir = this.notebook.handle.dirPath;
+        const now = new Date();
+        const pad = (n: number) => String(n).padStart(2, "0");
+        const stamp =
+          `${now.getFullYear()}${pad(now.getMonth() + 1)}${pad(now.getDate())}-` +
+          `${pad(now.getHours())}${pad(now.getMinutes())}${pad(now.getSeconds())}`;
+        const filename = `lecture-video-${stamp}.${done.extension}`;
+        const relPath = await this.plugin.store.saveAttachment(nbDir, filename, done.bytes);
+        const fullPath = joinVaultPath(nbDir, relPath);
+        const durLabel = this.formatDurationMs(done.durationMs);
+        new Notice(`Saved lecture video (${durLabel}) to ${fullPath}`, 6000);
+
+        if (showPreview) {
+          new RecordingPreviewModal(this.app, {
+            kind: "video",
+            bytes: done.bytes,
+            mimeType: done.mimeType,
+            vaultPath: fullPath,
+            durationLabel: durLabel,
+            initialOutputDeviceId: this.preferredOutputDeviceId,
+            onDiscard: async () => {
+              await this.plugin.fsAdapter.remove(fullPath);
+            },
+          }).open();
+        }
+      }
+    } catch (err) {
+      new Notice(`Failed to save video: ${err instanceof Error ? err.message : String(err)}`);
+    }
+  }
 
   private async toggleAudioRecording(): Promise<void> {
     if (!this.notebook) return;
@@ -1959,27 +4066,57 @@ export class CanvasView extends ItemView {
     if (this.audioEngine.isRecording()) {
       const done = await this.audioEngine.stopRecording();
       if (done) {
-        await this.plugin.store.saveAudioRecording(
-          this.notebook.handle,
+        const nb = this.notebook;
+        const savedMeta = await this.plugin.store.saveAudioRecording(
+          nb.handle,
           done.meta,
           done.bytes,
           done.extension,
         );
-        await this.plugin.store.syncMarkdownBridge(
-          this.notebook.handle,
-          this.notebook.pages,
-          this.notebook.index,
-        );
+        await this.plugin.store.syncMarkdownBridge(nb.handle, nb.pages, nb.index);
+        const fullPath = joinVaultPath(nb.handle.dirPath, savedMeta.filePath);
+        const durLabel = this.formatDurationMs(done.meta.durationMs);
         new Notice(`Saved synchronized audio "${done.meta.title}".`);
+
+        new RecordingPreviewModal(this.app, {
+          kind: "audio",
+          bytes: done.bytes,
+          mimeType: done.meta.mimeType,
+          vaultPath: fullPath,
+          durationLabel: durLabel,
+          initialOutputDeviceId: this.preferredOutputDeviceId,
+          onDiscard: async () => {
+            await this.plugin.fsAdapter.remove(fullPath);
+            nb.handle.metadata.audioRecordings = nb.handle.metadata.audioRecordings.filter(
+              (r) => r.id !== savedMeta.id,
+            );
+            await this.plugin.store.saveMetadata(nb.handle.dirPath, nb.handle.metadata);
+            this.buildWorkspaceDom();
+            this.resizeCanvas();
+          },
+        }).open();
       }
+      this.buildWorkspaceDom();
+      this.resizeCanvas();
+      this.scheduleRender();
     } else {
-      try {
-        const count = this.notebook.handle.metadata.audioRecordings.length + 1;
-        await this.audioEngine.startRecording(`Lecture ${String(count).padStart(2, "0")}`, page.id);
-        new Notice("Recording synchronized audio — ink strokes are now linked to timestamps!");
-      } catch (err) {
-        new Notice(`Audio recording error: ${err instanceof Error ? err.message : String(err)}`);
-      }
+      this.openRecordingStudio("audio");
+    }
+  }
+
+  private async startAudioRecordingWithConfig(cfg: RecordingStudioConfig): Promise<void> {
+    if (!this.notebook) return;
+    const page = this.getCurrentPage();
+    if (!page) return;
+
+    try {
+      const count = this.notebook.handle.metadata.audioRecordings.length + 1;
+      await this.audioEngine.startRecording(`Lecture ${String(count).padStart(2, "0")}`, page.id, {
+        audioDeviceId: cfg.micDeviceId,
+      });
+      new Notice("Recording synchronized audio — ink strokes are now linked to timestamps!");
+    } catch (err) {
+      new Notice(`Audio recording error: ${err instanceof Error ? err.message : String(err)}`);
     }
     this.buildWorkspaceDom();
     this.resizeCanvas();
@@ -2027,21 +4164,31 @@ export class CanvasView extends ItemView {
     if (!page || !this.notebook) return false;
     const world = this.clientToWorld(clientX, clientY);
 
-    // 1. Study Tape reveal/hide
-    const hitTape = page.elements.find(
-      (e) =>
-        e.type === "tape" &&
-        world.x >= e.x &&
-        world.x <= e.x + e.width &&
-        world.y >= e.y &&
-        world.y <= e.y + e.height,
-    );
-    if (hitTape && hitTape.type === "tape") {
+    // 1. Study Tape reveal/hide (supports rotated drawn tapes!)
+    const hitTape = this.hitTestTape(page, world);
+    if (hitTape) {
       hitTape.revealed = !hitTape.revealed;
       this.tileRenderer.markDirty();
       this.queueAutosave();
       this.scheduleRender();
       return true;
+    }
+
+    // 1b. Interactive Sticky Note / Text Box / LaTeX editor on click
+    if (!this.readOnlyMode) {
+      const hitEditable = page.elements.find(
+        (e) =>
+          (e.type === "sticky-note" || e.type === "text") &&
+          world.x >= e.x &&
+          world.x <= e.x + e.width &&
+          world.y >= e.y &&
+          world.y <= e.y + (e.type === "sticky-note" && e.collapsed ? 30 : e.height),
+      );
+      if (hitEditable) {
+        this.editingElementId = hitEditable.id;
+        this.renderInteractiveEditorOverlay();
+        return true;
+      }
     }
 
     // 2. Obsidian [[Wikilink]] chip
@@ -2229,10 +4376,45 @@ export class CanvasView extends ItemView {
     }
   }
 
+  private async reorderPreset(sourceId: string, targetId: string): Promise<void> {
+    const list = this.plugin.settings.penPresets;
+    const fromIdx = list.findIndex((p) => p.id === sourceId);
+    const toIdx = list.findIndex((p) => p.id === targetId);
+    if (fromIdx === -1 || toIdx === -1 || fromIdx === toIdx) return;
+    const [moved] = list.splice(fromIdx, 1);
+    list.splice(toIdx, 0, moved);
+    await this.plugin.saveSettings();
+    this.buildWorkspaceDom();
+    this.resizeCanvas();
+  }
+
+  private async deletePreset(presetId: string): Promise<void> {
+    const list = this.plugin.settings.penPresets;
+    if (list.length <= 1) {
+      new Notice("Keep at least one pen preset in the dock.");
+      return;
+    }
+    const idx = list.findIndex((p) => p.id === presetId);
+    if (idx === -1) return;
+    const [removed] = list.splice(idx, 1);
+    if (this.plugin.settings.activePresetId === presetId) {
+      const fallback = list[Math.max(0, idx - 1)] ?? list[0];
+      if (fallback) this.selectPreset(fallback);
+    }
+    await this.plugin.saveSettings();
+    new Notice(`Removed "${removed.name}" from dock.`);
+    this.buildWorkspaceDom();
+    this.resizeCanvas();
+    this.scheduleRender();
+  }
+
   private selectPreset(preset: PenPreset): void {
     this.plugin.settings.activePresetId = preset.id;
     this.activeStyle = { ...preset.style };
-    this.activeTool = preset.style.brush.startsWith("highlighter") ? "highlighter" : "pen";
+    const isHl = preset.style.brush.startsWith("highlighter");
+    this.activeTool = isHl ? "highlighter" : "pen";
+    if (isHl) this.lastHighlighterStyle = { ...preset.style };
+    else this.lastPenStyle = { ...preset.style };
     void this.plugin.saveSettings();
   }
 
@@ -2287,6 +4469,27 @@ export class CanvasView extends ItemView {
     const page = this.getCurrentPage();
     if (!nb || !page) return;
 
+    // Cache front cover image for Cover Page 1
+    if (page.template.kind === "cover" && typeof Image !== "undefined") {
+      const cover = nb.handle.metadata.cover;
+      const cacheKey = `${nb.handle.dirPath}:${cover.style}:${cover.accentColor}:${cover.customImageDataUrl ? "img" : "svg"}`;
+      if (this.coverBgKey !== cacheKey || !this.coverBgImage) {
+        this.coverBgKey = cacheKey;
+        const img = new Image();
+        img.onload = () => {
+          this.coverBgImage = img;
+          this.tileRenderer.markDirty();
+          this.scheduleRender();
+        };
+        if (cover.style === "custom" && cover.customImageDataUrl) {
+          img.src = cover.customImageDataUrl;
+        } else {
+          const svg = generateCoverSvg(cover);
+          img.src = `data:image/svg+xml;charset=utf-8,${encodeURIComponent(svg)}`;
+        }
+      }
+    }
+
     // Cache sticker SVGs
     for (const el of page.elements) {
       if (el.type === "sticker" && el.svgData) {
@@ -2330,6 +4533,18 @@ export class CanvasView extends ItemView {
               if (oldestKey) this.pdfCanvasCache.delete(oldestKey);
             }
             this.pdfCanvasCache.set(key, canvas);
+            // If this is Page 1 of a PDF notebook without a saved thumbnail cover yet, persist its real Page 1 cover!
+            if (page.pageNumber === 1 && !nb.handle.metadata.cover.customImageDataUrl) {
+              const thumb = this.pdfImporter.canvasToCoverThumbnail(canvas, 440);
+              if (thumb) {
+                nb.handle.metadata.cover = {
+                  ...nb.handle.metadata.cover,
+                  style: "custom",
+                  customImageDataUrl: thumb,
+                };
+                void this.plugin.store.saveMetadata(nb.handle.dirPath, nb.handle.metadata);
+              }
+            }
             this.tileRenderer.markDirty();
             this.scheduleRender();
           }
@@ -2444,6 +4659,7 @@ export class CanvasView extends ItemView {
       this.viewport,
       {
         activeStroke: this.strokeEngine.getActiveStroke(),
+        draftTape: this.draftTape,
         lassoPath: this.lassoTool.getLassoPath(),
         selection: this.lassoTool.hasSelection() ? this.lassoTool.getSelectionState(page) : null,
         ruler: this.rulerTool,
@@ -2454,11 +4670,13 @@ export class CanvasView extends ItemView {
         activeToolBrushRadius:
           this.activeTool === "eraser" ? this.eraserRadius : this.activeStyle.width * 0.5,
         pdfBackgroundImage: pdfKey ? this.pdfCanvasCache.get(pdfKey) ?? null : null,
+        coverBackgroundImage: page.template.kind === "cover" ? this.coverBgImage : null,
         imageCache: this.imageCache,
         showPdfLinkOverlays: this.showPdfLinkOverlays,
         hoveredPdfLinkId: this.hoveredPdfLinkId,
       },
     );
+    this.syncInteractiveEditorPosition();
 
     // Paint fading glowing Laser Pointer trail if active
     const now = Date.now();
@@ -2494,6 +4712,29 @@ export class CanvasView extends ItemView {
       ctx.fill();
       ctx.restore();
       this.scheduleRender();
+    }
+
+    // Instructor Mode Equation Spotlight overlay (dims surroundings, illuminates pointer!)
+    if (this.instructorMode && this.instructorSpotlight && this.spotlightScreenPos) {
+      const cssW = this.stageEl.clientWidth;
+      const cssH = this.stageEl.clientHeight;
+      const sx = this.spotlightScreenPos.x * dpr;
+      const sy = this.spotlightScreenPos.y * dpr;
+      const radius = 135 * dpr;
+      ctx.save();
+      ctx.setTransform(1, 0, 0, 1, 0, 0);
+      const grad = ctx.createRadialGradient(sx, sy, radius * 0.45, sx, sy, radius * 1.15);
+      grad.addColorStop(0, "rgba(8, 11, 20, 0)");
+      grad.addColorStop(0.7, "rgba(8, 11, 20, 0.25)");
+      grad.addColorStop(1, "rgba(8, 11, 20, 0.62)");
+      ctx.fillStyle = grad;
+      ctx.fillRect(0, 0, cssW * dpr, cssH * dpr);
+      ctx.strokeStyle = "rgba(255, 255, 255, 0.35)";
+      ctx.lineWidth = 1.5 * dpr;
+      ctx.beginPath();
+      ctx.arc(sx, sy, radius * 0.85, 0, Math.PI * 2);
+      ctx.stroke();
+      ctx.restore();
     }
   }
 
@@ -2551,12 +4792,21 @@ export class CanvasView extends ItemView {
         case "l":
           this.activeTool = "lasso";
           break;
-        case "r":
-          this.rulerTool.toggle(page.width * 0.5, page.height * 0.45);
+        case "r": {
+          const center = this.getViewportCenterWorld(page);
+          this.rulerTool.toggle(center.x, center.y);
+          this.tileRenderer.markDirty();
           break;
+        }
         case "t":
           this.activeTool = "text";
           break;
+        case "escape":
+          if (this.instructorMode) {
+            this.exitInstructorMode();
+            return;
+          }
+          return;
         case "arrowleft":
           if (ev.altKey) void this.navigateHistoryBack();
           else void this.goToPage(this.currentPageIndex - 1);

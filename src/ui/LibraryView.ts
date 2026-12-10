@@ -9,22 +9,33 @@ import type LibreNotesPlugin from "../main";
 import type { NotebookHandle } from "../notebook/NotebookStore";
 import type { SearchHit } from "../search/SearchEngine";
 import {
+  CreateFolderModal,
   CreateNotebookModal,
+  CustomizeFolderModal,
+  DeleteFolderModal,
   ImportFileModal,
+  MoveToFolderModal,
+  RenameModal,
   TrashRecoveryModal,
 } from "./Modals";
 import { generateCoverSvg } from "./CoverArt";
+import { appendFolderIcon, appendIcon, type IconName } from "./Icons";
+import { PdfImporter } from "../pdf/PdfImporter";
+import { SettingsModal } from "../obsidian/SettingsTab";
+import { joinVaultPath } from "../utils/sanitize";
 
 export const VIEW_TYPE_LIBRENOTES_LIBRARY = "librenotes-library";
 
 type FilterMode = "all" | "favorites" | "recents" | "folder" | "tag";
+type SortMode = "recent" | "title";
 
 /**
  * Noteshelf-inspired Notebook Library View:
- * - Visual bookshelf grid & list view with realistic tactile covers
- * - Nested folders/subfolders, Favorites, Recents, Tags filter
+ * - Branded LibreNotes header with official crystal-book-nib emblem
+ * - Visual bookshelf grid & list view with tactile covers
+ * - Full folder & nested subfolder creation, filtering, and notebook organization
+ * - Clean monochrome icon header with pill search bar and accent "+ New" CTA
  * - Instant vault-wide offline search across titles, tags, text, math, audio transcripts, and handwriting
- * - Quick Create, Multi-Format Import, and Recoverable Trash
  */
 export class LibraryView extends ItemView {
   private notebooks: NotebookHandle[] = [];
@@ -34,6 +45,18 @@ export class LibraryView extends ItemView {
   private activeTag = "";
   private searchQuery = "";
   private layoutMode: "grid" | "list" = "grid";
+  private sortMode: SortMode = "recent";
+  private showNewMenu = false;
+  private readonly pdfImporter = new PdfImporter();
+  private readonly completedCoverBackfills = new Set<string>();
+  private readonly inFlightCoverBackfills = new Set<string>();
+  private readonly onDocumentClick = (ev: MouseEvent) => {
+    const target = ev.target as HTMLElement | null;
+    if (this.showNewMenu && !target?.closest(".ln-new-menu-wrap")) {
+      this.showNewMenu = false;
+      this.render();
+    }
+  };
 
   constructor(leaf: WorkspaceLeaf, private readonly plugin: LibreNotesPlugin) {
     super(leaf);
@@ -48,17 +71,40 @@ export class LibraryView extends ItemView {
   }
 
   getIcon(): string {
-    return "book-open";
+    return "librenotes-logo";
   }
 
   async onOpen(): Promise<void> {
+    document.addEventListener("click", this.onDocumentClick);
     await this.refresh();
+  }
+
+  async onClose(): Promise<void> {
+    document.removeEventListener("click", this.onDocumentClick);
+    this.pdfImporter.clearCache();
   }
 
   async refresh(): Promise<void> {
     this.notebooks = await this.plugin.store.listNotebooks();
     this.folders = await this.plugin.store.listFolders();
     this.render();
+    this.plugin.refreshSidebarViews();
+  }
+
+  openFolder(folderPath: string): void {
+    this.filterMode = folderPath ? "folder" : "all";
+    this.activeFolder = folderPath;
+    this.render();
+  }
+
+  private getHeaderTitle(): string {
+    if (this.filterMode === "favorites") return "Favorites";
+    if (this.filterMode === "recents") return "Recents";
+    if (this.filterMode === "folder" && this.activeFolder) {
+      return this.activeFolder.split("/").pop() || this.activeFolder;
+    }
+    if (this.filterMode === "tag" && this.activeTag) return `#${this.activeTag}`;
+    return "Notebooks";
   }
 
   private render(): void {
@@ -69,58 +115,136 @@ export class LibraryView extends ItemView {
     // ─── Left Sidebar ──────────────────────────────────────────────────────
     const sidebar = root.createDiv({ cls: "ln-lib-sidebar" });
     const brand = sidebar.createDiv({ cls: "ln-lib-brand" });
-    brand.createEl("span", { cls: "ln-lib-logo", text: "🖋️" });
-    const brandText = brand.createDiv();
+    const logoWrap = brand.createDiv({ cls: "ln-lib-logo-mark" });
+    appendIcon(logoWrap, "logo", 34);
+    const brandText = brand.createDiv({ cls: "ln-lib-brand-text" });
     brandText.createEl("div", { cls: "ln-lib-title", text: "LibreNotes" });
     brandText.createEl("div", { cls: "ln-lib-sub", text: "Local-first notebooks" });
 
     const nav = sidebar.createDiv({ cls: "ln-lib-nav" });
-    const addNavItem = (label: string, icon: string, active: boolean, onClick: () => void) => {
+    const addNavItem = (
+      label: string,
+      icon: IconName,
+      active: boolean,
+      onClick: () => void,
+      count?: number,
+    ) => {
       const btn = nav.createEl("button", {
         cls: `ln-nav-item ${active ? "is-active" : ""}`,
         attr: { type: "button" },
       });
-      btn.createSpan({ text: `${icon} ${label}` });
+      const left = btn.createSpan({ cls: "ln-nav-item-left" });
+      appendIcon(left, icon, 15);
+      left.createSpan({ text: label });
+      if (count !== undefined) {
+        btn.createSpan({ cls: "ln-nav-count", text: String(count) });
+      }
       btn.addEventListener("click", onClick);
     };
 
-    addNavItem(`All Notebooks (${this.notebooks.length})`, "📚", this.filterMode === "all", () => {
-      this.filterMode = "all";
-      this.render();
-    });
     addNavItem(
-      `Favorites (${this.notebooks.filter((n) => n.metadata.isFavorite).length})`,
-      "⭐",
+      "All Notebooks",
+      "library",
+      this.filterMode === "all",
+      () => {
+        this.filterMode = "all";
+        this.render();
+      },
+      this.notebooks.length,
+    );
+    addNavItem(
+      "Favorites",
+      "star",
       this.filterMode === "favorites",
       () => {
         this.filterMode = "favorites";
         this.render();
       },
+      this.notebooks.filter((n) => n.metadata.isFavorite).length,
     );
-    addNavItem("Recents", "🕒", this.filterMode === "recents", () => {
+    addNavItem("Recents", "clock", this.filterMode === "recents", () => {
       this.filterMode = "recents";
       this.render();
     });
 
-    // Folders section
-    sidebar.createDiv({ cls: "ln-lib-section-label", text: "Folders" });
+    // Folders section with explicit "+ New Folder" button
+    const folderHead = sidebar.createDiv({ cls: "ln-lib-section-head" });
+    folderHead.createSpan({ cls: "ln-lib-section-label", text: "Folders" });
+    const addFolderBtn = folderHead.createEl("button", {
+      cls: "ln-ghost-icon-btn",
+      attr: { type: "button", title: "Create New Folder", "aria-label": "Create New Folder" },
+    });
+    appendIcon(addFolderBtn, "folder-plus", 15);
+    addFolderBtn.addEventListener("click", () => {
+      new CreateFolderModal(
+        this.app,
+        this.plugin,
+        (folderPath) => {
+          this.filterMode = "folder";
+          this.activeFolder = folderPath;
+          void this.refresh();
+        },
+        this.filterMode === "folder" ? this.activeFolder : "",
+      ).open();
+    });
+
     const folderList = sidebar.createDiv({ cls: "ln-lib-nav" });
     if (this.folders.length === 0) {
-      folderList.createDiv({ cls: "ln-lib-empty-hint", text: "No subfolders yet" });
+      const hintBtn = folderList.createEl("button", {
+        cls: "ln-nav-item ln-nav-hint",
+        attr: { type: "button" },
+      });
+      const left = hintBtn.createSpan({ cls: "ln-nav-item-left" });
+      appendIcon(left, "plus", 14);
+      left.createSpan({ text: "New folder…" });
+      hintBtn.addEventListener("click", () => {
+        new CreateFolderModal(this.app, this.plugin, (folderPath) => {
+          this.filterMode = "folder";
+          this.activeFolder = folderPath;
+          void this.refresh();
+        }).open();
+      });
     } else {
       for (const folder of this.folders) {
         const depth = folder.split("/").length - 1;
         const name = folder.split("/").pop() ?? folder;
-        const btn = folderList.createEl("button", {
+        const count = this.notebooks.filter(
+          (n) => n.metadata.folder === folder || n.metadata.folder.startsWith(`${folder}/`),
+        ).length;
+        const row = folderList.createDiv({ cls: "ln-nav-folder-row" });
+        const btn = row.createEl("button", {
           cls: `ln-nav-item ${this.filterMode === "folder" && this.activeFolder === folder ? "is-active" : ""}`,
-          attr: { type: "button" },
+          attr: { type: "button", title: folder },
         });
-        btn.style.paddingLeft = `${12 + depth * 14}px`;
-        btn.setText(`📁 ${name}`);
+        btn.style.paddingLeft = `${10 + depth * 14}px`;
+        const left = btn.createSpan({ cls: "ln-nav-item-left" });
+        const style = this.plugin.settings.folderStyles?.[folder];
+        const fColor = style?.color ?? this.plugin.settings.folderColors?.[folder];
+        const iconWrap =
+          style?.icon && style.icon !== "none"
+            ? appendFolderIcon(left, style.icon, 15)
+            : appendIcon(left, "folder", 15);
+        if (iconWrap && fColor && !(this.filterMode === "folder" && this.activeFolder === folder)) {
+          iconWrap.style.color = fColor;
+        }
+        left.createSpan({ text: name });
+        if (count > 0) {
+          btn.createSpan({ cls: "ln-nav-count", text: String(count) });
+        }
         btn.addEventListener("click", () => {
           this.filterMode = "folder";
           this.activeFolder = folder;
           this.render();
+        });
+
+        const delSideBtn = row.createEl("button", {
+          cls: "ln-nav-folder-del",
+          attr: { type: "button", title: `Delete folder "${name}"`, "aria-label": `Delete folder ${name}` },
+        });
+        appendIcon(delSideBtn, "trash", 13);
+        delSideBtn.addEventListener("click", (e) => {
+          e.stopPropagation();
+          this.promptDeleteFolder(folder);
         });
       }
     }
@@ -129,40 +253,97 @@ export class LibraryView extends ItemView {
     const allTags = Array.from(
       new Set(this.notebooks.flatMap((n) => n.metadata.tags)),
     ).sort();
-    sidebar.createDiv({ cls: "ln-lib-section-label", text: "Tags" });
-    const tagWrap = sidebar.createDiv({ cls: "ln-tag-chips" });
-    for (const tag of allTags) {
-      const chip = tagWrap.createEl("button", {
-        cls: `ln-chip-btn ${this.filterMode === "tag" && this.activeTag === tag ? "is-active" : ""}`,
-        text: `#${tag}`,
+    if (allTags.length > 0) {
+      sidebar.createDiv({ cls: "ln-lib-section-head" }).createSpan({
+        cls: "ln-lib-section-label",
+        text: "Tags",
       });
-      chip.addEventListener("click", () => {
-        this.filterMode = "tag";
-        this.activeTag = tag;
-        this.render();
-      });
+      const tagWrap = sidebar.createDiv({ cls: "ln-tag-chips" });
+      for (const tag of allTags) {
+        const chip = tagWrap.createEl("button", {
+          cls: `ln-chip-btn ${this.filterMode === "tag" && this.activeTag === tag ? "is-active" : ""}`,
+          text: `#${tag}`,
+          attr: { type: "button" },
+        });
+        chip.addEventListener("click", () => {
+          this.filterMode = "tag";
+          this.activeTag = tag;
+          this.render();
+        });
+      }
     }
 
-    // Trash button pinned at sidebar footer
+    // Trash pinned at sidebar footer
     const sidebarFooter = sidebar.createDiv({ cls: "ln-lib-sidebar-footer" });
     const trashBtn = sidebarFooter.createEl("button", {
       cls: "ln-nav-item",
-      text: "🗑️ Recoverable Trash",
+      attr: { type: "button" },
     });
+    const trashLeft = trashBtn.createSpan({ cls: "ln-nav-item-left" });
+    appendIcon(trashLeft, "trash", 15);
+    trashLeft.createSpan({ text: "Recoverable Trash" });
     trashBtn.addEventListener("click", () => {
       new TrashRecoveryModal(this.app, this.plugin, () => void this.refresh()).open();
     });
 
-    // ─── Main Shelf Area ───────────────────────────────────────────────────
+    // ─── Main Shelf Area (Clean Modern Header matching user's sleek design!) ──
     const main = root.createDiv({ cls: "ln-lib-main" });
 
     const topBar = main.createDiv({ cls: "ln-lib-topbar" });
-    const searchInput = topBar.createEl("input", {
-      cls: "ln-search-input",
+    const titleBlock = topBar.createDiv({ cls: "ln-lib-heading-wrap" });
+    const titleRow = titleBlock.createDiv({ cls: "ln-inline-flex" });
+    titleRow.createEl("h1", { cls: "ln-lib-heading", text: this.getHeaderTitle() });
+    if (this.filterMode === "folder" && this.activeFolder) {
+      const renameActiveFolderBtn = titleRow.createEl("button", {
+        cls: "ln-ghost-icon-btn ln-ghost-icon-sm",
+        attr: { type: "button", title: "Rename Folder", "aria-label": "Rename Folder" },
+      });
+      appendIcon(renameActiveFolderBtn, "edit", 14);
+      renameActiveFolderBtn.addEventListener("click", () => {
+        void this.promptRenameFolder(this.activeFolder);
+      });
+
+      const customActiveFolderBtn = titleRow.createEl("button", {
+        cls: "ln-ghost-icon-btn ln-ghost-icon-sm",
+        attr: { type: "button", title: "Customize Folder (Icon, Color, Pattern)", "aria-label": "Customize Folder" },
+      });
+      appendIcon(customActiveFolderBtn, "palette", 14);
+      customActiveFolderBtn.addEventListener("click", () => {
+        new CustomizeFolderModal(this.app, this.plugin, this.activeFolder, () => this.render()).open();
+      });
+
+      const deleteActiveFolderBtn = titleRow.createEl("button", {
+        cls: "ln-ghost-icon-btn ln-ghost-icon-sm",
+        attr: { type: "button", title: "Delete Folder", "aria-label": "Delete Folder" },
+      });
+      appendIcon(deleteActiveFolderBtn, "trash", 14);
+      deleteActiveFolderBtn.addEventListener("click", () => {
+        this.promptDeleteFolder(this.activeFolder);
+      });
+    }
+    if (this.filterMode === "folder" && this.activeFolder.includes("/")) {
+      titleBlock.createSpan({ cls: "ln-lib-breadcrumb", text: this.activeFolder });
+    }
+
+    const controls = topBar.createDiv({ cls: "ln-lib-controls" });
+
+    const refreshBtn = controls.createEl("button", {
+      cls: "ln-ghost-icon-btn",
+      attr: { type: "button", title: "Refresh Library", "aria-label": "Refresh Library" },
+    });
+    appendIcon(refreshBtn, "refresh", 17);
+    refreshBtn.addEventListener("click", () => void this.refresh());
+
+    // Rounded dark pill search field
+    const searchPill = controls.createDiv({ cls: "ln-search-pill" });
+    appendIcon(searchPill, "search", 15);
+    const searchInput = searchPill.createEl("input", {
+      cls: "ln-search-pill-input",
       attr: {
         type: "search",
-        placeholder: "Search notebooks, handwriting, LaTeX, tags, audio transcripts…",
+        placeholder: "Search",
         value: this.searchQuery,
+        "aria-label": "Search notebooks, handwriting, LaTeX, tags, audio",
       },
     });
     searchInput.addEventListener("input", () => {
@@ -170,20 +351,57 @@ export class LibraryView extends ItemView {
       this.renderShelfContent(shelfContainer);
     });
 
-    const actions = topBar.createDiv({ cls: "ln-lib-actions" });
-    const layoutBtn = actions.createEl("button", {
-      cls: "ln-btn",
-      text: this.layoutMode === "grid" ? "☰ List" : "⊞ Shelf",
+    const sortBtn = controls.createEl("button", {
+      cls: "ln-ghost-icon-btn",
+      attr: {
+        type: "button",
+        title: this.sortMode === "recent" ? "Sorted by Recent (click for A–Z)" : "Sorted A–Z (click for Recent)",
+        "aria-label": "Toggle sort order",
+      },
     });
+    appendIcon(sortBtn, "sort", 17);
+    sortBtn.addEventListener("click", () => {
+      this.sortMode = this.sortMode === "recent" ? "title" : "recent";
+      this.render();
+    });
+
+    const layoutBtn = controls.createEl("button", {
+      cls: "ln-ghost-icon-btn",
+      attr: {
+        type: "button",
+        title: this.layoutMode === "grid" ? "Switch to List view" : "Switch to Shelf view",
+        "aria-label": "Toggle layout view",
+      },
+    });
+    appendIcon(layoutBtn, this.layoutMode === "grid" ? "list" : "grid", 17);
     layoutBtn.addEventListener("click", () => {
       this.layoutMode = this.layoutMode === "grid" ? "list" : "grid";
       this.render();
     });
 
-    const importBtn = actions.createEl("button", {
-      cls: "ln-btn",
-      text: "📥 Import",
+    const newFolderTopBtn = controls.createEl("button", {
+      cls: "ln-ghost-icon-btn",
+      attr: { type: "button", title: "New Folder", "aria-label": "New Folder" },
     });
+    appendIcon(newFolderTopBtn, "folder-plus", 17);
+    newFolderTopBtn.addEventListener("click", () => {
+      new CreateFolderModal(
+        this.app,
+        this.plugin,
+        (folderPath) => {
+          this.filterMode = "folder";
+          this.activeFolder = folderPath;
+          void this.refresh();
+        },
+        this.filterMode === "folder" ? this.activeFolder : "",
+      ).open();
+    });
+
+    const importBtn = controls.createEl("button", {
+      cls: "ln-ghost-icon-btn",
+      attr: { type: "button", title: "Import PDF / Noteshelf / Goodnotes / Notability / Archive", "aria-label": "Import" },
+    });
+    appendIcon(importBtn, "import", 17);
     importBtn.addEventListener("click", () => {
       new ImportFileModal(
         this.app,
@@ -196,20 +414,129 @@ export class LibraryView extends ItemView {
       ).open();
     });
 
-    const newBtn = actions.createEl("button", {
-      cls: "ln-btn ln-btn-primary",
-      text: "+ New Notebook",
+    // Sleek accent "+ New" pill CTA with FineNotes-style dropdown menu
+    const newMenuWrap = controls.createDiv({ cls: "ln-new-menu-wrap" });
+    const newBtn = newMenuWrap.createEl("button", {
+      cls: "ln-cta-pill",
+      attr: {
+        type: "button",
+        "aria-haspopup": "menu",
+        "aria-expanded": String(this.showNewMenu),
+      },
     });
-    newBtn.addEventListener("click", () => {
-      new CreateNotebookModal(
-        this.app,
-        this.plugin,
-        (loaded) => {
-          void this.refresh();
-          void this.plugin.openNotebook(loaded.handle.dirPath);
-        },
-        this.filterMode === "folder" ? this.activeFolder : "",
-      ).open();
+    appendIcon(newBtn, "plus", 16);
+    newBtn.createSpan({ text: "New" });
+    newBtn.addEventListener("click", (e) => {
+      e.stopPropagation();
+      this.showNewMenu = !this.showNewMenu;
+      this.render();
+    });
+
+    if (this.showNewMenu) {
+      const dropdown = newMenuWrap.createDiv({ cls: "ln-new-dropdown", attr: { role: "menu" } });
+      const activeFolderTarget = this.filterMode === "folder" ? this.activeFolder : "";
+      const addMenuItem = (label: string, onSelect: () => void) => {
+        const item = dropdown.createEl("button", {
+          cls: "ln-new-dropdown-item",
+          text: label,
+          attr: { type: "button", role: "menuitem" },
+        });
+        item.addEventListener("click", (ev) => {
+          ev.stopPropagation();
+          this.showNewMenu = false;
+          this.render();
+          onSelect();
+        });
+      };
+
+      addMenuItem("New notebook", () => {
+        new CreateNotebookModal(
+          this.app,
+          this.plugin,
+          (loaded) => {
+            void this.refresh();
+            void this.plugin.openNotebook(loaded.handle.dirPath);
+          },
+          activeFolderTarget,
+        ).open();
+      });
+
+      addMenuItem("New note", () => {
+        void this.createQuickItem("note", activeFolderTarget);
+      });
+
+      addMenuItem("New board", () => {
+        void this.createQuickItem("board", activeFolderTarget);
+      });
+
+      addMenuItem("Import PDF…", () => {
+        new ImportFileModal(
+          this.app,
+          this.plugin,
+          (loaded) => {
+            void this.refresh();
+            void this.plugin.openNotebook(loaded.handle.dirPath);
+          },
+          activeFolderTarget,
+          {
+            title: "Import PDF",
+            accept: ".pdf",
+            subtitle: "Choose one or more PDF files",
+          },
+        ).open();
+      });
+
+      addMenuItem("Add image…", () => {
+        new ImportFileModal(
+          this.app,
+          this.plugin,
+          (loaded) => {
+            void this.refresh();
+            void this.plugin.openNotebook(loaded.handle.dirPath);
+          },
+          activeFolderTarget,
+          {
+            title: "Add image",
+            accept: ".png,.jpg,.jpeg,.webp,.svg",
+            subtitle: "Turn photos or diagrams into annotatable pages",
+          },
+        ).open();
+      });
+
+      addMenuItem("Import from another app…", () => {
+        new ImportFileModal(
+          this.app,
+          this.plugin,
+          (loaded) => {
+            void this.refresh();
+            void this.plugin.openNotebook(loaded.handle.dirPath);
+          },
+          activeFolderTarget,
+        ).open();
+      });
+
+      addMenuItem("New folder", () => {
+        new CreateFolderModal(
+          this.app,
+          this.plugin,
+          (folderPath) => {
+            this.filterMode = "folder";
+            this.activeFolder = folderPath;
+            void this.refresh();
+          },
+          activeFolderTarget,
+        ).open();
+      });
+    }
+
+    // Settings gear button right next to "+ New"
+    const settingsBtn = controls.createEl("button", {
+      cls: "ln-ghost-icon-btn",
+      attr: { type: "button", title: "LibreNotes Settings", "aria-label": "LibreNotes Settings" },
+    });
+    appendIcon(settingsBtn, "settings", 18);
+    settingsBtn.addEventListener("click", () => {
+      new SettingsModal(this.app, this.plugin, () => void this.refresh()).open();
     });
 
     const shelfContainer = main.createDiv({ cls: "ln-lib-content" });
@@ -219,13 +546,11 @@ export class LibraryView extends ItemView {
   private renderShelfContent(container: HTMLElement): void {
     container.empty();
 
-    // If user typed a search query, show offline full-text + handwriting search hits first!
+    // Offline full-text + handwriting search hits when query is active
     if (this.searchQuery.trim().length > 0) {
       const hits: SearchHit[] = this.plugin.searchEngine.search(this.searchQuery);
       const hitSection = container.createDiv({ cls: "ln-search-results" });
-      hitSection.createEl("h4", {
-        text: `Search Results (${hits.length})`,
-      });
+      hitSection.createEl("h4", { text: `Search Results (${hits.length})` });
       if (hits.length === 0) {
         hitSection.createDiv({
           cls: "ln-lib-empty-hint",
@@ -246,13 +571,48 @@ export class LibraryView extends ItemView {
       }
     }
 
+    const visibleChildFolders = this.getVisibleChildFolders();
     const filtered = this.getFilteredNotebooks();
-    if (filtered.length === 0) {
+
+    if (visibleChildFolders.length === 0 && filtered.length === 0) {
       const empty = container.createDiv({ cls: "ln-empty-state" });
-      empty.createEl("div", { cls: "ln-empty-icon", text: "📓" });
-      empty.createEl("h3", { text: "No notebooks here yet" });
+      const logoBox = empty.createDiv({ cls: "ln-empty-logo" });
+      appendIcon(logoBox, "logo", 64);
+      empty.createEl("h3", {
+        text: this.filterMode === "folder" ? `Folder "${this.activeFolder}" is empty` : "No notebooks here yet",
+      });
       empty.createEl("p", {
         text: "Create a handwritten notebook or import a PDF, Noteshelf, Goodnotes, Notability, or FineNotes file.",
+      });
+      const emptyBtns = empty.createDiv({ cls: "ln-empty-actions" });
+      const createBtn = emptyBtns.createEl("button", { cls: "ln-cta-pill", attr: { type: "button" } });
+      appendIcon(createBtn, "plus", 15);
+      createBtn.createSpan({ text: "New Notebook" });
+      createBtn.addEventListener("click", () => {
+        new CreateNotebookModal(
+          this.app,
+          this.plugin,
+          (loaded) => {
+            void this.refresh();
+            void this.plugin.openNotebook(loaded.handle.dirPath);
+          },
+          this.filterMode === "folder" ? this.activeFolder : "",
+        ).open();
+      });
+
+      const impBtn = emptyBtns.createEl("button", { cls: "ln-secondary-pill", attr: { type: "button" } });
+      appendIcon(impBtn, "import", 15);
+      impBtn.createSpan({ text: "Import PDF / Archive" });
+      impBtn.addEventListener("click", () => {
+        new ImportFileModal(
+          this.app,
+          this.plugin,
+          (loaded) => {
+            void this.refresh();
+            void this.plugin.openNotebook(loaded.handle.dirPath);
+          },
+          this.filterMode === "folder" ? this.activeFolder : "",
+        ).open();
       });
       return;
     }
@@ -261,24 +621,147 @@ export class LibraryView extends ItemView {
       cls: this.layoutMode === "grid" ? "ln-shelf-grid" : "ln-shelf-list",
     });
 
+    for (const folder of visibleChildFolders) {
+      this.renderFolderCard(grid, folder);
+    }
+
     for (const nb of filtered) {
       this.renderNotebookCard(grid, nb);
     }
   }
 
+  private async createQuickItem(kind: "note" | "board", folder: string): Promise<void> {
+    const stamp = new Date().toLocaleDateString(undefined, { month: "short", day: "numeric" });
+    const loaded = await this.plugin.store.createNotebook({
+      title: kind === "board" ? `Board ${stamp}` : `Quick Note ${stamp}`,
+      folder,
+      pageMode: kind === "board" ? "infinite" : "paginated",
+      pageSize: kind === "board" ? "infinite" : this.plugin.settings.defaultPageSize,
+      orientation: this.plugin.settings.defaultOrientation,
+      template:
+        kind === "board"
+          ? { kind: "dot-grid", paperTint: this.plugin.settings.defaultTemplate.paperTint }
+          : { ...this.plugin.settings.defaultTemplate },
+      cover:
+        kind === "board"
+          ? { style: "blueprint-grid", accentColor: "#38bdf8" }
+          : { style: "astro-nebula", accentColor: "#a855f7" },
+    });
+    this.plugin.searchEngine.indexNotebook(
+      loaded.handle.dirPath,
+      loaded.handle.metadata,
+      loaded.pages,
+      loaded.index,
+    );
+    await this.refresh();
+    await this.plugin.openNotebook(loaded.handle.dirPath);
+  }
+
+  private getVisibleChildFolders(): string[] {
+    if (this.searchQuery.trim()) return [];
+    if (this.filterMode === "all") {
+      return this.folders.filter((f) => !f.includes("/"));
+    }
+    if (this.filterMode === "folder" && this.activeFolder) {
+      const prefix = `${this.activeFolder}/`;
+      return this.folders.filter((f) => f.startsWith(prefix) && !f.slice(prefix.length).includes("/"));
+    }
+    return [];
+  }
+
+  private renderFolderCard(parent: HTMLElement, folderPath: string): void {
+    const name = folderPath.split("/").pop() ?? folderPath;
+    const itemCount = this.notebooks.filter(
+      (n) => n.metadata.folder === folderPath || n.metadata.folder.startsWith(`${folderPath}/`),
+    ).length;
+    const style = this.plugin.settings.folderStyles?.[folderPath];
+    const baseColor = style?.color ?? this.plugin.settings.folderColors?.[folderPath] ?? "#0ea5e9";
+    const iconId = style?.icon ?? "none";
+    const pattern = style?.pattern ?? "solid";
+
+    const card = parent.createDiv({ cls: "ln-nb-card ln-folder-card" });
+    const stage = card.createDiv({ cls: "ln-folder-stage" });
+    const visual = stage.createDiv({ cls: `ln-folder-visual ln-folder-pat-${pattern}` });
+    visual.style.setProperty("--ln-folder-color", baseColor);
+    visual.createDiv({ cls: "ln-folder-tab" });
+    visual.createDiv({ cls: "ln-folder-paper-peek" });
+    const body = visual.createDiv({ cls: "ln-folder-body" });
+    if (iconId !== "none") {
+      const emblem = body.createDiv({ cls: "ln-folder-emblem-center" });
+      appendFolderIcon(emblem, iconId, 34);
+    }
+    body.createSpan({ cls: "ln-folder-count-badge", text: String(itemCount) });
+
+    visual.addEventListener("click", () => {
+      this.filterMode = "folder";
+      this.activeFolder = folderPath;
+      this.render();
+    });
+
+    const footer = card.createDiv({ cls: "ln-nb-footer" });
+    const meta = footer.createDiv({ cls: "ln-nb-meta" });
+    meta.createDiv({ cls: "ln-nb-name", text: name });
+    meta.createDiv({
+      cls: "ln-nb-date",
+      text: `${itemCount} ${itemCount === 1 ? "item" : "items"}`,
+    });
+
+    const folderActions = footer.createDiv({ cls: "ln-nb-card-actions" });
+
+    const renameFolderBtn = folderActions.createEl("button", {
+      cls: "ln-ghost-icon-btn ln-ghost-icon-sm",
+      attr: { type: "button", title: "Rename Folder", "aria-label": "Rename Folder" },
+    });
+    appendIcon(renameFolderBtn, "edit", 14);
+    renameFolderBtn.addEventListener("click", (e) => {
+      e.stopPropagation();
+      void this.promptRenameFolder(folderPath);
+    });
+
+    const customBtn = folderActions.createEl("button", {
+      cls: "ln-ghost-icon-btn ln-ghost-icon-sm",
+      attr: {
+        type: "button",
+        title: "Customize Folder (Icon, Color & Pattern)",
+        "aria-label": "Customize Folder",
+      },
+    });
+    appendIcon(customBtn, "palette", 14);
+    customBtn.addEventListener("click", (e) => {
+      e.stopPropagation();
+      new CustomizeFolderModal(this.app, this.plugin, folderPath, () => this.render()).open();
+    });
+
+    const delFolderBtn = folderActions.createEl("button", {
+      cls: "ln-ghost-icon-btn ln-ghost-icon-sm",
+      attr: { type: "button", title: "Delete Folder", "aria-label": "Delete Folder" },
+    });
+    appendIcon(delFolderBtn, "trash", 14);
+    delFolderBtn.addEventListener("click", (e) => {
+      e.stopPropagation();
+      this.promptDeleteFolder(folderPath);
+    });
+  }
+
   private renderNotebookCard(parent: HTMLElement, nb: NotebookHandle): void {
     const card = parent.createDiv({ cls: "ln-nb-card" });
 
-    const coverEl = card.createDiv({ cls: "ln-nb-cover" });
+    const hasCustomImg =
+      nb.metadata.cover.style === "custom" && Boolean(nb.metadata.cover.customImageDataUrl);
+    const coverEl = card.createDiv({
+      cls: `ln-nb-cover ${hasCustomImg ? "has-custom-cover" : ""}`,
+    });
     const artLayer = coverEl.createDiv({ cls: "ln-nb-cover-art" });
 
-    if (nb.metadata.cover.style === "custom" && nb.metadata.cover.customImageDataUrl) {
+    if (hasCustomImg && nb.metadata.cover.customImageDataUrl) {
       const img = artLayer.createEl("img", {
+        cls: "ln-nb-cover-img",
         attr: { src: nb.metadata.cover.customImageDataUrl, alt: nb.metadata.title },
       });
       img.style.width = "100%";
       img.style.height = "100%";
       img.style.objectFit = "cover";
+      img.style.objectPosition = "center";
     } else {
       const svgMarkup = generateCoverSvg(nb.metadata.cover);
       const parser = new DOMParser();
@@ -289,21 +772,33 @@ export class LibraryView extends ItemView {
     }
 
     const coverBody = coverEl.createDiv({ cls: "ln-nb-cover-body" });
-    coverBody.createDiv({ cls: "ln-nb-cover-title", text: nb.metadata.title });
-    if (nb.metadata.folder) {
-      coverBody.createDiv({ cls: "ln-nb-cover-folder", text: nb.metadata.folder });
+    if (!hasCustomImg) {
+      coverBody.createDiv({ cls: "ln-nb-cover-title", text: nb.metadata.title });
+      if (nb.metadata.folder) {
+        coverBody.createDiv({ cls: "ln-nb-cover-folder", text: nb.metadata.folder });
+      }
     }
 
     const badges = coverEl.createDiv({ cls: "ln-nb-badges" });
-    badges.createSpan({
-      cls: "ln-badge",
-      text: `${nb.metadata.pageOrder.length}p`,
-    });
+    badges.createSpan({ cls: "ln-badge", text: `${nb.metadata.pageOrder.length}p` });
     if (nb.metadata.audioRecordings.length > 0) {
-      badges.createSpan({
-        cls: "ln-badge",
-        text: `🎙️ ${nb.metadata.audioRecordings.length}`,
-      });
+      const audioBadge = badges.createSpan({ cls: "ln-badge" });
+      appendIcon(audioBadge, "mic", 11);
+      audioBadge.createSpan({ text: String(nb.metadata.audioRecordings.length) });
+    }
+
+    // For PDF notebooks that don't yet have their rendered Page 1 cover thumbnail saved,
+    // lazily generate and persist Page 1 right onto the shelf!
+    const isPdfNotebook =
+      nb.metadata.defaultTemplate.kind === "pdf" || nb.metadata.tags.includes("pdf");
+    if (
+      !hasCustomImg &&
+      isPdfNotebook &&
+      !this.completedCoverBackfills.has(nb.dirPath) &&
+      !this.inFlightCoverBackfills.has(nb.dirPath)
+    ) {
+      this.inFlightCoverBackfills.add(nb.dirPath);
+      void this.backfillPdfCover(nb, coverEl, artLayer, coverBody);
     }
 
     coverEl.addEventListener("click", () => {
@@ -319,11 +814,63 @@ export class LibraryView extends ItemView {
     });
 
     const cardActions = footer.createDiv({ cls: "ln-nb-card-actions" });
-    const favBtn = cardActions.createEl("button", {
-      cls: "ln-icon-btn",
-      text: nb.metadata.isFavorite ? "★" : "☆",
-      attr: { title: "Toggle Favorite", "aria-label": "Toggle Favorite" },
+
+    const renameBtn = cardActions.createEl("button", {
+      cls: "ln-ghost-icon-btn ln-ghost-icon-sm",
+      attr: { type: "button", title: "Rename Notebook", "aria-label": "Rename Notebook" },
     });
+    appendIcon(renameBtn, "edit", 14);
+    renameBtn.addEventListener("click", (e) => {
+      e.stopPropagation();
+      new RenameModal(
+        this.app,
+        `Rename "${nb.metadata.title}"`,
+        nb.metadata.title,
+        async (newTitle) => {
+          try {
+            const updated = await this.plugin.store.renameNotebook(nb, newTitle);
+            new Notice(`Renamed to "${updated.metadata.title}".`);
+            await this.refresh();
+          } catch (err) {
+            new Notice(`Rename failed: ${err instanceof Error ? err.message : String(err)}`);
+          }
+        },
+      ).open();
+    });
+
+    const moveBtn = cardActions.createEl("button", {
+      cls: "ln-ghost-icon-btn ln-ghost-icon-sm",
+      attr: { type: "button", title: "Move to Folder", "aria-label": "Move to Folder" },
+    });
+    appendIcon(moveBtn, "folder-move", 14);
+    moveBtn.addEventListener("click", (e) => {
+      e.stopPropagation();
+      new MoveToFolderModal(
+        this.app,
+        this.folders,
+        nb.metadata.folder,
+        nb.metadata.title,
+        async (targetFolder) => {
+          try {
+            await this.plugin.store.moveNotebookToFolder(nb, targetFolder);
+            new Notice(
+              targetFolder
+                ? `Moved "${nb.metadata.title}" to "${targetFolder}".`
+                : `Moved "${nb.metadata.title}" to root.`,
+            );
+            await this.refresh();
+          } catch (err) {
+            new Notice(`Move failed: ${err instanceof Error ? err.message : String(err)}`);
+          }
+        },
+      ).open();
+    });
+
+    const favBtn = cardActions.createEl("button", {
+      cls: `ln-ghost-icon-btn ln-ghost-icon-sm ${nb.metadata.isFavorite ? "is-favorited" : ""}`,
+      attr: { type: "button", title: "Toggle Favorite", "aria-label": "Toggle Favorite" },
+    });
+    appendIcon(favBtn, nb.metadata.isFavorite ? "star-filled" : "star", 14);
     favBtn.addEventListener("click", async (e) => {
       e.stopPropagation();
       nb.metadata.isFavorite = !nb.metadata.isFavorite;
@@ -332,10 +879,10 @@ export class LibraryView extends ItemView {
     });
 
     const delBtn = cardActions.createEl("button", {
-      cls: "ln-icon-btn",
-      text: "🗑️",
-      attr: { title: "Move to Trash", "aria-label": "Move to Trash" },
+      cls: "ln-ghost-icon-btn ln-ghost-icon-sm",
+      attr: { type: "button", title: "Move to Trash", "aria-label": "Move to Trash" },
     });
+    appendIcon(delBtn, "trash", 14);
     delBtn.addEventListener("click", async (e) => {
       e.stopPropagation();
       await this.plugin.store.trashNotebook(nb);
@@ -343,6 +890,156 @@ export class LibraryView extends ItemView {
       new Notice(`Moved "${nb.metadata.title}" to Recoverable Trash.`);
       await this.refresh();
     });
+  }
+
+  private async backfillPdfCover(
+    nb: NotebookHandle,
+    coverEl: HTMLElement,
+    artLayer: HTMLElement,
+    coverBody: HTMLElement,
+  ): Promise<void> {
+    try {
+      const firstPage = await this.plugin.store.readFirstPage(nb);
+      const relPdf = firstPage?.pdfBackground?.pdfPath;
+      if (!relPdf) return;
+      const fullPdfPath = joinVaultPath(nb.dirPath, relPdf);
+      if (!(await this.plugin.fsAdapter.exists(fullPdfPath))) return;
+
+      const bytes = await this.plugin.fsAdapter.readBinary(fullPdfPath);
+      const thumb = await this.pdfImporter.renderPdfCoverThumbnail(bytes, 440);
+      if (!thumb) return;
+
+      nb.metadata.cover = {
+        ...nb.metadata.cover,
+        style: "custom",
+        customImageDataUrl: thumb,
+      };
+      await this.plugin.store.saveMetadata(nb.dirPath, nb.metadata);
+      this.completedCoverBackfills.add(nb.dirPath);
+
+      // Update live card DOM immediately if still mounted, or re-render if library refreshed
+      if (artLayer.isConnected) {
+        artLayer.empty();
+        const img = artLayer.createEl("img", {
+          cls: "ln-nb-cover-img",
+          attr: { src: thumb, alt: nb.metadata.title },
+        });
+        img.style.width = "100%";
+        img.style.height = "100%";
+        img.style.objectFit = "cover";
+        img.style.objectPosition = "center";
+        coverEl.addClass("has-custom-cover");
+        coverBody.empty();
+      } else {
+        this.render();
+      }
+    } catch {
+      // Non-fatal: keep fallback cover if PDF.js fails
+    } finally {
+      this.inFlightCoverBackfills.delete(nb.dirPath);
+    }
+  }
+
+  private promptRenameFolder(folderPath: string): void {
+    const leaf = folderPath.split("/").pop() ?? folderPath;
+    new RenameModal(
+      this.app,
+      `Rename Folder "${leaf}"`,
+      leaf,
+      async (newName) => {
+        try {
+          const newPath = await this.plugin.store.renameFolder(folderPath, newName);
+          // Migrate custom folder colors & styles for this folder and nested subfolders
+          const oldPrefix = `${folderPath}/`;
+          const colors = this.plugin.settings.folderColors;
+          if (colors) {
+            const updatedColors: Record<string, string> = {};
+            for (const [k, v] of Object.entries(colors)) {
+              if (k === folderPath) updatedColors[newPath] = v;
+              else if (k.startsWith(oldPrefix)) updatedColors[`${newPath}/${k.slice(oldPrefix.length)}`] = v;
+              else updatedColors[k] = v;
+            }
+            this.plugin.settings.folderColors = updatedColors;
+          }
+          const styles = this.plugin.settings.folderStyles;
+          if (styles) {
+            const updatedStyles: typeof styles = {};
+            for (const [k, v] of Object.entries(styles)) {
+              if (k === folderPath) updatedStyles[newPath] = v;
+              else if (k.startsWith(oldPrefix)) updatedStyles[`${newPath}/${k.slice(oldPrefix.length)}`] = v;
+              else updatedStyles[k] = v;
+            }
+            this.plugin.settings.folderStyles = updatedStyles;
+          }
+          if (colors || styles) {
+            await this.plugin.saveSettings();
+          }
+          if (this.filterMode === "folder") {
+            if (this.activeFolder === folderPath) this.activeFolder = newPath;
+            else if (this.activeFolder.startsWith(`${folderPath}/`)) {
+              this.activeFolder = `${newPath}/${this.activeFolder.slice(folderPath.length + 1)}`;
+            }
+          }
+          new Notice(`Renamed folder to "${newPath}".`);
+          await this.refresh();
+        } catch (err) {
+          new Notice(`Rename failed: ${err instanceof Error ? err.message : String(err)}`);
+        }
+      },
+    ).open();
+  }
+
+  private promptDeleteFolder(folderPath: string): void {
+    const prefix = `${folderPath}/`;
+    const count = this.notebooks.filter(
+      (n) => n.metadata.folder === folderPath || n.metadata.folder.startsWith(prefix),
+    ).length;
+
+    new DeleteFolderModal(this.app, folderPath, count, async (mode) => {
+      try {
+        const res = await this.plugin.store.deleteFolder(folderPath, mode);
+
+        // Clean up saved folder styles & colors for deleted folder and subfolders
+        if (this.plugin.settings.folderColors) {
+          for (const k of Object.keys(this.plugin.settings.folderColors)) {
+            if (k === folderPath || k.startsWith(prefix)) {
+              delete this.plugin.settings.folderColors[k];
+            }
+          }
+        }
+        if (this.plugin.settings.folderStyles) {
+          for (const k of Object.keys(this.plugin.settings.folderStyles)) {
+            if (k === folderPath || k.startsWith(prefix)) {
+              delete this.plugin.settings.folderStyles[k];
+            }
+          }
+        }
+        await this.plugin.saveSettings();
+
+        if (
+          this.filterMode === "folder" &&
+          (this.activeFolder === folderPath || this.activeFolder.startsWith(prefix))
+        ) {
+          if (res.parentFolder) {
+            this.activeFolder = res.parentFolder;
+          } else {
+            this.filterMode = "all";
+            this.activeFolder = "";
+          }
+        }
+
+        const msg =
+          res.trashedCount > 0
+            ? `Deleted folder "${folderPath}" (${res.trashedCount} notebook(s) moved to Trash).`
+            : res.movedCount > 0
+              ? `Deleted folder "${folderPath}" (${res.movedCount} notebook(s) kept in ${res.parentFolder || "Library"}).`
+              : `Deleted folder "${folderPath}".`;
+        new Notice(msg);
+        await this.refresh();
+      } catch (err) {
+        new Notice(`Delete folder failed: ${err instanceof Error ? err.message : String(err)}`);
+      }
+    }).open();
   }
 
   private getFilteredNotebooks(): NotebookHandle[] {
@@ -370,6 +1067,12 @@ export class LibraryView extends ItemView {
           n.metadata.folder.toLowerCase().includes(q) ||
           n.metadata.tags.some((t) => t.toLowerCase().includes(q)),
       );
+    }
+
+    if (this.sortMode === "title") {
+      list.sort((a, b) => a.metadata.title.localeCompare(b.metadata.title));
+    } else {
+      list.sort((a, b) => b.metadata.lastOpenedAt - a.metadata.lastOpenedAt);
     }
     return list;
   }

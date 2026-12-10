@@ -48,6 +48,7 @@ export type InkEffect =
   | "solid"
   | "rainbow"
   | "galaxy"
+  | "maroon-black"
   | "lava"
   | "ocean"
   | "gold"

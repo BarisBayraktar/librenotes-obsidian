@@ -5,6 +5,7 @@
  */
 
 import {
+  LineCapStyle,
   PDFArray,
   PDFDict,
   PDFDocument,
@@ -13,13 +14,19 @@ import {
   StandardFonts,
   degrees,
   rgb,
+  type PDFImage,
   type PDFPage,
   type PDFRef,
 } from "pdf-lib";
 import type { FileSystemAdapter } from "../notebook/FileSystemAdapter";
-import type { HandwritingIndex, NotebookMetadata, PageData } from "../types/notebook";
+import type { HandwritingIndex, NotebookCover, NotebookMetadata, PageData } from "../types/notebook";
 import type { Stroke } from "../types/ink";
+import { getInkEffectDef } from "../ink/BrushEngine";
 import { resolvePaperPalette } from "../templates/TemplateRenderer";
+import { formatLatexForCanvas } from "../tools/ScientificCalculator";
+import { generateCoverSvg, getCoverCatalogItem } from "../ui/CoverArt";
+import { computeChecksum } from "../utils/checksum";
+import { mulberry32 } from "../utils/math";
 import { joinVaultPath, sanitizeLinkUri } from "../utils/sanitize";
 
 export interface PdfExportOptions {
@@ -92,7 +99,9 @@ export class PdfExporter {
         }
       } else {
         pdfPage = outDoc.addPage([page.width, page.height]);
-        if (options?.includeTemplates !== false) {
+        if (page.template.kind === "cover") {
+          await this.drawCoverBackground(outDoc, pdfPage, fs, notebookDir, meta.cover);
+        } else if (options?.includeTemplates !== false) {
           this.drawTemplateBackground(pdfPage, page);
         }
       }
@@ -156,7 +165,8 @@ export class PdfExporter {
           }
         } else if (el.type === "text") {
           const col = hexToPdfRgb(el.color);
-          const lines = (el.latex ? el.latex : el.content).split("\n");
+          const display = el.latex ? formatLatexForCanvas(el.latex) : el.content;
+          const lines = display.split("\n");
           const usedFont = el.bold ? boldFont : font;
           for (let i = 0; i < lines.length; i++) {
             const safeLine = toWinAnsiSafe(lines[i]);
@@ -168,6 +178,41 @@ export class PdfExporter {
               font: usedFont,
               color: col,
             });
+          }
+        } else if (el.type === "tape" && !el.revealed) {
+          const col = hexToPdfRgb(el.color || "#8b5cf6");
+          pdfPage.drawRectangle({
+            x: el.x,
+            y: flipY(el.y + el.height),
+            width: el.width,
+            height: el.height,
+            color: col,
+            opacity: 0.9,
+            rotate: el.rotation ? degrees((-el.rotation * 180) / Math.PI) : undefined,
+          });
+        } else if (el.type === "image" && el.src) {
+          try {
+            const fullImg = joinVaultPath(notebookDir, el.src);
+            if (await fs.exists(fullImg)) {
+              const imgBytes = await fs.readBinary(fullImg);
+              const lower = el.src.toLowerCase();
+              let embedded: PDFImage | null = null;
+              if (lower.endsWith(".png")) embedded = await outDoc.embedPng(imgBytes);
+              else if (lower.endsWith(".jpg") || lower.endsWith(".jpeg")) {
+                embedded = await outDoc.embedJpg(imgBytes);
+              }
+              if (embedded) {
+                pdfPage.drawImage(embedded, {
+                  x: el.x,
+                  y: flipY(el.y + el.height),
+                  width: el.width,
+                  height: el.height,
+                  opacity: el.opacity ?? 1,
+                });
+              }
+            }
+          } catch {
+            // Skip unsupported image encoding gracefully
           }
         } else if (el.type === "sticky-note") {
           pdfPage.drawRectangle({
@@ -337,6 +382,104 @@ export class PdfExporter {
     }
   }
 
+  private async drawCoverBackground(
+    outDoc: PDFDocument,
+    pdfPage: PDFPage,
+    fs: FileSystemAdapter,
+    notebookDir: string,
+    cover: NotebookCover,
+  ): Promise<void> {
+    const w = pdfPage.getWidth();
+    const h = pdfPage.getHeight();
+
+    // 1. Try custom uploaded cover image bytes from data URL or attachment path
+    let embedded: PDFImage | null = null;
+    if (cover.style === "custom" && cover.customImageDataUrl) {
+      embedded = await this.embedDataUrlImage(outDoc, cover.customImageDataUrl);
+    }
+    if (!embedded && cover.style === "custom" && cover.customImagePath) {
+      try {
+        const full = joinVaultPath(notebookDir, cover.customImagePath);
+        if (await fs.exists(full)) {
+          const bytes = await fs.readBinary(full);
+          const lower = cover.customImagePath.toLowerCase();
+          if (lower.endsWith(".png")) embedded = await outDoc.embedPng(bytes);
+          else if (lower.endsWith(".jpg") || lower.endsWith(".jpeg")) {
+            embedded = await outDoc.embedJpg(bytes);
+          }
+        }
+      } catch {
+        // Fallback below
+      }
+    }
+
+    // 2. Rasterize procedural SVG cover (Astro, Composition, Grid, Band, etc.) at crisp 2x resolution in browser/Electron/Android
+    if (!embedded) {
+      const rasterDataUrl = await this.rasterizeSvgToJpegDataUrl(
+        generateCoverSvg(cover),
+        Math.min(1400, Math.max(600, Math.round(w * 2))),
+        Math.min(1980, Math.max(800, Math.round(h * 2))),
+      );
+      if (rasterDataUrl) {
+        embedded = await this.embedDataUrlImage(outDoc, rasterDataUrl);
+      }
+    }
+
+    if (embedded) {
+      pdfPage.drawImage(embedded, { x: 0, y: 0, width: w, height: h });
+      return;
+    }
+
+    // 3. Headless vector fallback (used in Node/Vitest without DOM canvas)
+    const item = getCoverCatalogItem(cover.style);
+    const bgHex = cover.customColor ?? item.bg;
+    const spineHex = cover.customSpineColor ?? item.spine;
+    pdfPage.drawRectangle({ x: 0, y: 0, width: w, height: h, color: hexToPdfRgb(bgHex) });
+    pdfPage.drawRectangle({ x: 0, y: 0, width: Math.max(24, w * 0.08), height: h, color: hexToPdfRgb(spineHex) });
+  }
+
+  private async embedDataUrlImage(outDoc: PDFDocument, dataUrl: string): Promise<PDFImage | null> {
+    const match = /^data:image\/(png|jpeg|jpg);base64,(.+)$/i.exec(dataUrl);
+    if (!match) return null;
+    try {
+      const mime = match[1].toLowerCase();
+      const bytes = decodeBase64ToBytes(match[2]);
+      return mime === "png" ? await outDoc.embedPng(bytes) : await outDoc.embedJpg(bytes);
+    } catch {
+      return null;
+    }
+  }
+
+  private async rasterizeSvgToJpegDataUrl(
+    svgMarkup: string,
+    widthPx: number,
+    heightPx: number,
+  ): Promise<string | null> {
+    if (typeof document === "undefined" || typeof Image === "undefined") return null;
+    return new Promise((resolve) => {
+      const img = new Image();
+      img.onload = () => {
+        try {
+          const canvas = document.createElement("canvas");
+          canvas.width = widthPx;
+          canvas.height = heightPx;
+          const ctx = canvas.getContext("2d");
+          if (!ctx) {
+            resolve(null);
+            return;
+          }
+          ctx.drawImage(img, 0, 0, widthPx, heightPx);
+          const url = canvas.toDataURL("image/jpeg", 0.92);
+          resolve(url.startsWith("data:image/") ? url : null);
+        } catch {
+          resolve(null);
+        }
+      };
+      img.onerror = () => resolve(null);
+      img.src = `data:image/svg+xml;charset=utf-8,${encodeURIComponent(svgMarkup)}`;
+    });
+  }
+
   private drawTemplateBackground(pdfPage: PDFPage, page: PageData): void {
     const palette = resolvePaperPalette(page.template);
     const w = pdfPage.getWidth();
@@ -350,6 +493,7 @@ export class PdfExporter {
     });
 
     const lineCol = hexToPdfRgb(palette.line);
+    const accentCol = hexToPdfRgb(palette.accentLine);
     const kind = page.template.kind;
     if (kind === "ruled-narrow" || kind === "ruled-college" || kind === "ruled-wide") {
       const step = page.template.lineSpacingPt ?? (kind === "ruled-narrow" ? 18 : kind === "ruled-wide" ? 32 : 24);
@@ -361,6 +505,16 @@ export class PdfExporter {
           color: lineCol,
         });
       }
+      const marginX = page.template.marginLeftPt ?? 64;
+      if (marginX > 0) {
+        pdfPage.drawLine({
+          start: { x: marginX, y: 0 },
+          end: { x: marginX, y: h },
+          thickness: 0.8,
+          color: accentCol,
+          opacity: 0.65,
+        });
+      }
     } else if (kind === "grid-5mm" || kind === "grid-10mm" || kind === "grid-engineering") {
       const step = kind === "grid-10mm" ? 28.35 : 14.17;
       for (let x = step; x < w; x += step) {
@@ -368,6 +522,21 @@ export class PdfExporter {
       }
       for (let y = step; y < h; y += step) {
         pdfPage.drawLine({ start: { x: 0, y }, end: { x: w, y }, thickness: 0.5, color: lineCol });
+      }
+    } else if (kind === "checkered") {
+      const step = page.template.lineSpacingPt ?? 24;
+      for (let x = step; x < w; x += step) {
+        pdfPage.drawLine({ start: { x, y: 0 }, end: { x, y: h }, thickness: 0.55, color: lineCol, opacity: 0.85 });
+      }
+      for (let y = step; y < h; y += step) {
+        pdfPage.drawLine({ start: { x: 0, y }, end: { x: w, y }, thickness: 0.55, color: lineCol, opacity: 0.85 });
+      }
+    } else if (kind === "dot-grid") {
+      const step = 18;
+      for (let x = step; x < w; x += step) {
+        for (let y = step; y < h; y += step) {
+          pdfPage.drawCircle({ x, y: h - y, size: 0.7, color: lineCol });
+        }
       }
     }
   }
@@ -379,18 +548,33 @@ export class PdfExporter {
   ): void {
     const pts = stroke.points;
     if (pts.length === 0) return;
-    const col = hexToPdfRgb(stroke.style.color);
+
+    const effect = getInkEffectDef(stroke.style.effect);
+    const baseCol = hexToPdfRgb(stroke.style.color);
+    const minX = stroke.bbox.minX;
+    const minY = stroke.bbox.minY;
+    const spanX = Math.max(40, stroke.bbox.maxX - minX);
+    const spanY = Math.max(40, stroke.bbox.maxY - minY);
+
+    const resolveColorAt = (x: number, y: number) => {
+      if (!effect) return baseCol;
+      const t = Math.max(0, Math.min(1, ((x - minX) / spanX + (y - minY) / spanY) * 0.5));
+      return sampleGradientPdfRgb(effect.stops, t);
+    };
 
     if (pts.length === 1) {
       pdfPage.drawCircle({
         x: pts[0].x,
         y: flipY(pts[0].y),
         size: Math.max(0.5, stroke.style.width * 0.5),
-        color: col,
+        color: resolveColorAt(pts[0].x, pts[0].y),
         opacity: stroke.style.opacity,
       });
       return;
     }
+
+    const isHighlighter = stroke.style.brush.startsWith("highlighter");
+    const cap = isHighlighter ? LineCapStyle.Butt : LineCapStyle.Round;
 
     for (let i = 1; i < pts.length; i++) {
       const a = pts[i - 1];
@@ -401,34 +585,130 @@ export class PdfExporter {
         0.35,
         stroke.style.width * (1 - sens + sens * (0.45 + avgP * 0.9)),
       );
-      pdfPage.drawLine({
-        start: { x: a.x, y: flipY(a.y) },
-        end: { x: b.x, y: flipY(b.y) },
-        thickness: width,
-        color: col,
-        opacity: stroke.style.opacity,
-      });
+
+      // Subdivide long segments for smooth gradient transitions on special effect inks (Galaxy, Rainbow, Maroon-Black, etc.)
+      const segLen = Math.hypot(b.x - a.x, b.y - a.y);
+      const subSteps = effect && segLen > 12 ? Math.min(24, Math.ceil(segLen / 12)) : 1;
+
+      for (let s = 0; s < subSteps; s++) {
+        const f0 = s / subSteps;
+        const f1 = (s + 1) / subSteps;
+        const sx = a.x + (b.x - a.x) * f0;
+        const sy = a.y + (b.y - a.y) * f0;
+        const ex = a.x + (b.x - a.x) * f1;
+        const ey = a.y + (b.y - a.y) * f1;
+        const col = resolveColorAt((sx + ex) * 0.5, (sy + ey) * 0.5);
+
+        pdfPage.drawLine({
+          start: { x: sx, y: flipY(sy) },
+          end: { x: ex, y: flipY(ey) },
+          thickness: width,
+          color: col,
+          opacity: stroke.style.opacity,
+          lineCap: cap,
+        });
+      }
+    }
+
+    // Emit crisp deterministic starfield sparkles for Galaxy, Maroon-Black, and Metallic inks
+    if (effect && effect.sparkleColor) {
+      const seedHex = computeChecksum(`${stroke.id}:sparkle`).slice(-8);
+      const rand = mulberry32(parseInt(seedHex, 16) || 4242);
+      const isGalaxy = effect.id === "galaxy";
+      const isMaroonBlack = effect.id === "maroon-black";
+      const step = Math.max(1, Math.floor(pts.length / (isGalaxy ? 60 : 40)));
+      const defaultSparkleRgb = hexToPdfRgb(effect.sparkleColor);
+
+      for (let i = 0; i < pts.length; i += step) {
+        const pt = pts[i];
+        const threshold = isGalaxy ? 0.65 : isMaroonBlack ? 0.42 : 0.44;
+        if (rand() > threshold) continue;
+        const spread = stroke.style.width * 0.42;
+        const sx = pt.x + (rand() - 0.5) * spread * 2;
+        const sy = pt.y + (rand() - 0.5) * spread * 2;
+        const r = isGalaxy ? 0.35 + rand() * 0.8 : 0.35 + rand() * 0.6;
+        const starCol = isGalaxy
+          ? rand() > 0.72
+            ? hexToPdfRgb("#bae6fd")
+            : rand() > 0.85
+              ? hexToPdfRgb("#f5d0fe")
+              : rgb(1, 1, 1)
+          : defaultSparkleRgb;
+
+        pdfPage.drawCircle({
+          x: sx,
+          y: flipY(sy),
+          size: r,
+          color: starCol,
+          opacity: stroke.style.opacity * (0.55 + rand() * 0.45),
+        });
+
+        if (isGalaxy && rand() > 0.8 && stroke.style.width >= 2.2) {
+          const arm = Math.min(stroke.style.width * 0.5, 2.0 + rand() * 1.2);
+          pdfPage.drawLine({
+            start: { x: sx - arm, y: flipY(sy) },
+            end: { x: sx + arm, y: flipY(sy) },
+            thickness: 0.45,
+            color: rgb(1, 1, 1),
+            opacity: stroke.style.opacity * 0.85,
+          });
+          pdfPage.drawLine({
+            start: { x: sx, y: flipY(sy - arm) },
+            end: { x: sx, y: flipY(sy + arm) },
+            thickness: 0.45,
+            color: rgb(1, 1, 1),
+            opacity: stroke.style.opacity * 0.85,
+          });
+        }
+      }
     }
   }
 }
 
-function hexToPdfRgb(hex: string) {
+function parseHexTuple(hex: string): [number, number, number] {
   const clean = hex.replace(/^#/, "");
   if (clean.length === 3) {
-    const r = parseInt(clean[0] + clean[0], 16) / 255;
-    const g = parseInt(clean[1] + clean[1], 16) / 255;
-    const b = parseInt(clean[2] + clean[2], 16) / 255;
-    return rgb(r, g, b);
+    return [
+      parseInt(clean[0] + clean[0], 16) / 255,
+      parseInt(clean[1] + clean[1], 16) / 255,
+      parseInt(clean[2] + clean[2], 16) / 255,
+    ];
   }
   if (clean.length >= 6) {
     const r = parseInt(clean.slice(0, 2), 16) / 255;
     const g = parseInt(clean.slice(2, 4), 16) / 255;
     const b = parseInt(clean.slice(4, 6), 16) / 255;
     if (Number.isFinite(r) && Number.isFinite(g) && Number.isFinite(b)) {
-      return rgb(r, g, b);
+      return [r, g, b];
     }
   }
-  return rgb(0.1, 0.11, 0.14);
+  return [0.1, 0.11, 0.14];
+}
+
+function hexToPdfRgb(hex: string) {
+  const [r, g, b] = parseHexTuple(hex);
+  return rgb(r, g, b);
+}
+
+function sampleGradientPdfRgb(stops: readonly string[], t: number) {
+  if (stops.length === 0) return rgb(0.1, 0.11, 0.14);
+  if (stops.length === 1) return hexToPdfRgb(stops[0]);
+  const scaled = Math.max(0, Math.min(1, t)) * (stops.length - 1);
+  const idx = Math.min(stops.length - 2, Math.floor(scaled));
+  const frac = scaled - idx;
+  const [r0, g0, b0] = parseHexTuple(stops[idx]);
+  const [r1, g1, b1] = parseHexTuple(stops[idx + 1]);
+  return rgb(r0 + (r1 - r0) * frac, g0 + (g1 - g0) * frac, b0 + (b1 - b0) * frac);
+}
+
+function decodeBase64ToBytes(b64: string): Uint8Array {
+  if (typeof atob === "function") {
+    const bin = atob(b64);
+    const out = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+    return out;
+  }
+  return Uint8Array.from(Buffer.from(b64, "base64"));
 }
 
 /**

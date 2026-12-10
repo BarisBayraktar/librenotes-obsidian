@@ -76,6 +76,8 @@ export class StylusInputManager {
   private activePenPointerId: number | null = null;
   private penHovering = false;
   private lastPenActivityMs = -Infinity;
+  private hoverPrimaryBarrelHeld = false;
+  private lastHoverBarrelMs = -Infinity;
   private hoverState: HoverState = {
     active: false,
     clientX: 0,
@@ -154,14 +156,17 @@ export class StylusInputManager {
 
   /**
    * Detects S Pen barrel button or Wacom primary barrel button.
-   * - S Pen on Android Chromium/WebView: sets `buttons & 2` or (`buttons & 32` while tip `buttons & 1` is down)
+   * - S Pen on Android Chromium/WebView: sets `buttons & 2`, `button === 2`, or `buttons & 32`
+   *   (both while hovering with pressure===0 and while touching the screen!)
    * - Wacom primary barrel button: sets `buttons & 2` (secondary/right click bit)
    */
   isPrimaryBarrelButton(input: NormalizedPointerInput): boolean {
     if (input.pointerType !== "pen") return false;
     if ((input.buttons & 2) !== 0 || input.button === 2) return true;
-    // S Pen pressed side-button while nib touches screen
-    if ((input.buttons & 32) !== 0 && (input.buttons & 1) !== 0) return true;
+    // S Pen pressed side-button while nib touches screen (bit 32 + bit 1) OR hovering (bit 32 + pressure 0)
+    if ((input.buttons & 32) !== 0 && ((input.buttons & 1) !== 0 || input.pressure === 0)) {
+      return true;
+    }
     return false;
   }
 
@@ -182,6 +187,11 @@ export class StylusInputManager {
     if (input.pointerType === "pen") {
       this.penHovering = true;
       this.lastPenActivityMs = nowMs;
+      const primaryHeld = this.isPrimaryBarrelButton(input);
+      this.hoverPrimaryBarrelHeld = primaryHeld;
+      if (primaryHeld) {
+        this.lastHoverBarrelMs = nowMs;
+      }
       this.hoverState = {
         active: this.settings.showHoverCursor,
         clientX: input.clientX,
@@ -190,11 +200,31 @@ export class StylusInputManager {
         tiltY: input.tiltY,
         twist: input.twist,
         isEraserEnd: this.isWacomTailEraser(input),
-        primaryButtonHeld: this.isPrimaryBarrelButton(input),
+        primaryButtonHeld: primaryHeld,
         secondaryButtonHeld: this.isSecondaryBarrelButton(input),
       };
     }
     return this.getHoverState();
+  }
+
+  /**
+   * Evaluates mid-stroke hardware overrides on `pointermove` (crucial for Samsung S Pen on Android,
+   * where holding the side button right as the nib lands or mid-stroke sets `buttons & 2` / `buttons & 32`).
+   */
+  evaluateMidStrokeOverride(input: NormalizedPointerInput): "eraser" | "lasso" | null {
+    if (input.pointerType !== "pen") return null;
+    if (this.isWacomTailEraser(input)) return "eraser";
+    if (this.isPrimaryBarrelButton(input)) {
+      const act = this.settings.stylusPrimaryButtonAction;
+      if (act === "eraser-hold" || act === "eraser-toggle") return "eraser";
+      if (act === "lasso-hold" || act === "lasso-toggle") return "lasso";
+    }
+    if (this.isSecondaryBarrelButton(input)) {
+      const act = this.settings.stylusSecondaryButtonAction;
+      if (act === "eraser-hold" || act === "eraser-toggle") return "eraser";
+      if (act === "lasso-hold" || act === "lasso-toggle") return "lasso";
+    }
+    return null;
   }
 
   onPointerLeave(input: NormalizedPointerInput, nowMs = Date.now()): void {
@@ -229,8 +259,10 @@ export class StylusInputManager {
         return { kind: "erase-override", inputKind: "pen", reason: "wacom-tail-eraser" };
       }
 
-      // 2. S Pen / Wacom primary barrel button
-      if (this.isPrimaryBarrelButton(input)) {
+      // 2. S Pen / Wacom primary barrel button (including recent hover-barrel latch for Android WebView)
+      const recentlyHoveredBarrel =
+        this.hoverPrimaryBarrelHeld && nowMs - this.lastHoverBarrelMs <= 220;
+      if (this.isPrimaryBarrelButton(input) || recentlyHoveredBarrel) {
         return this.resolveBarrelAction(this.settings.stylusPrimaryButtonAction, "primary-barrel");
       }
 
@@ -289,6 +321,7 @@ export class StylusInputManager {
   onPointerUp(input: NormalizedPointerInput, nowMs = Date.now()): void {
     if (input.pointerType === "pen") {
       this.lastPenActivityMs = nowMs;
+      this.hoverPrimaryBarrelHeld = false;
       if (this.activePenPointerId === input.pointerId) {
         this.activePenPointerId = null;
       }

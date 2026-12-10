@@ -65,3 +65,9 @@ export class TFile {
   path = "";
   basename = "";
 }
+
+export function addIcon(_iconId: string, _svgContent: string): void {}
+
+export async function loadPdfJs(): Promise<unknown> {
+  return null;
+}

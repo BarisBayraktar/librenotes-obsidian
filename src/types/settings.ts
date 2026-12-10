@@ -74,6 +74,33 @@ export interface StylusSettings {
   defaultSmoothing: number;
 }
 
+export type FolderIconId =
+  | "none"
+  | "grad-cap"
+  | "book"
+  | "atom"
+  | "planet"
+  | "telescope"
+  | "math"
+  | "code"
+  | "flask"
+  | "brain"
+  | "music"
+  | "briefcase"
+  | "calendar"
+  | "star"
+  | "heart"
+  | "globe"
+  | "camera";
+
+export type FolderPattern = "solid" | "dots" | "grid" | "diagonal" | "stars";
+
+export interface FolderStyle {
+  color?: string;
+  icon?: FolderIconId;
+  pattern?: FolderPattern;
+}
+
 export interface LibreNotesSettings {
   /** Root folder in Obsidian vault where notebooks are stored */
   notebooksRoot: string;
@@ -110,6 +137,10 @@ export interface LibreNotesSettings {
   toolbarPosition: "top" | "bottom" | "left";
   showPageThumbnailsSidebar: boolean;
   leftHandedMode: boolean;
+  /** Custom folder colors keyed by relative folder path (legacy / quick access) */
+  folderColors?: Record<string, string>;
+  /** Full folder customization (color, icon, pattern) keyed by relative folder path */
+  folderStyles?: Record<string, FolderStyle>;
 }
 
 export const DEFAULT_PEN_PRESETS: PenPreset[] = [
@@ -191,18 +222,35 @@ export const DEFAULT_PEN_PRESETS: PenPreset[] = [
   },
   {
     id: "preset-galaxy-ink",
-    name: "Galaxy Sparkle Ink",
+    name: "Galaxy Ink",
     isFavorite: true,
     style: {
       brush: "fountain",
-      width: 3.4,
-      color: "#6366f1",
+      width: 3.8,
+      color: "#7c3aed",
       effect: "galaxy",
       opacity: 1,
       smoothing: 0.45,
       pressureSensitivity: 0.7,
       tiltSensitivity: 0.45,
       nibAngle: 35,
+      taperEnds: true,
+    },
+  },
+  {
+    id: "preset-maroon-black-ink",
+    name: "Maroon Black (Astro)",
+    isFavorite: true,
+    style: {
+      brush: "fountain",
+      width: 3.0,
+      color: "#7f1d1d",
+      effect: "maroon-black",
+      opacity: 1,
+      smoothing: 0.45,
+      pressureSensitivity: 0.72,
+      tiltSensitivity: 0.5,
+      nibAngle: 40,
       taperEnds: true,
     },
   },
@@ -274,6 +322,7 @@ export const DEFAULT_SETTINGS: LibreNotesSettings = {
   favoriteColors: [
     "#1a1d24",
     "#1e3a8a",
+    "#6b0f26",
     "#b91c1c",
     "#0f766e",
     "#6d28d9",
@@ -322,4 +371,6 @@ export const DEFAULT_SETTINGS: LibreNotesSettings = {
   toolbarPosition: "top",
   showPageThumbnailsSidebar: false,
   leftHandedMode: false,
+  folderColors: {},
+  folderStyles: {},
 };

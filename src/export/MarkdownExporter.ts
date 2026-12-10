@@ -42,7 +42,10 @@ export class MarkdownExporter {
       for (const page of pages) {
         const svgName = `page-${String(page.pageNumber).padStart(3, "0")}.svg`;
         const svgPath = joinVaultPath(assetsDir, svgName);
-        await fs.writeText(svgPath, this.svgExporter.exportPageToSvg(page));
+        await fs.writeText(
+          svgPath,
+          this.svgExporter.exportPageToSvg(page, { includeTemplate: true, cover: meta.cover }),
+        );
         svgPaths.push(svgPath);
         embedLines.push(`### Page ${page.pageNumber}`, `![[${safeTitle}-pages/${svgName}]]`, "");
       }

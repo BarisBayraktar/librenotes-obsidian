@@ -79,6 +79,32 @@ export class RulerTool {
   }
 
   /**
+   * Tests whether a world point hits one of the ruler's circular end rotation handles.
+   */
+  hitTestRotateHandle(p: Point2D): boolean {
+    if (!this.state.visible) return false;
+    const local = this.worldToLocal(p);
+    const handleX = this.state.length * 0.5 - 24;
+    return (
+      Math.hypot(local.x - handleX, local.y) <= 18 ||
+      Math.hypot(local.x + handleX, local.y) <= 18
+    );
+  }
+
+  /**
+   * Rotates the ruler so its axis points toward the given world point.
+   */
+  rotateToward(worldPoint: Point2D, snap = true): void {
+    const dx = worldPoint.x - this.state.centerX;
+    const dy = worldPoint.y - this.state.centerY;
+    if (Math.hypot(dx, dy) < 12) return;
+    let deg = (Math.atan2(dy, dx) * 180) / Math.PI;
+    // Normalize into [0, 180) so dragging either end stays smooth
+    deg = ((deg % 180) + 180) % 180;
+    this.setAngleDegrees(deg, snap);
+  }
+
+  /**
    * Tests whether a world point falls inside the ruler body (for dragging/rotating the ruler).
    */
   hitTestBody(p: Point2D): boolean {
@@ -146,22 +172,35 @@ export class RulerTool {
     ctx.translate(centerX, centerY);
     ctx.rotate(angleRad);
 
-    // Translucent frosted ruler body
-    ctx.fillStyle = "rgba(241, 245, 249, 0.86)";
+    // Translucent frosted acrylic/metal ruler body with crisp drop shadow
+    ctx.save();
+    ctx.shadowColor = "rgba(15, 23, 42, 0.28)";
+    ctx.shadowBlur = 14;
+    ctx.shadowOffsetY = 4;
+    const grad = ctx.createLinearGradient(0, -halfT, 0, halfT);
+    grad.addColorStop(0, "rgba(248, 250, 252, 0.94)");
+    grad.addColorStop(0.5, "rgba(226, 232, 240, 0.90)");
+    grad.addColorStop(1, "rgba(241, 245, 249, 0.94)");
+    ctx.fillStyle = grad;
     ctx.strokeStyle = "#334155";
-    ctx.lineWidth = 1.2;
+    ctx.lineWidth = 1.4;
     ctx.beginPath();
-    ctx.rect(-halfL, -halfT, length, thickness);
+    ctx.roundRect(-halfL, -halfT, length, thickness, 5);
     ctx.fill();
     ctx.stroke();
+    ctx.restore();
 
-    // Millimeter / point graduation ticks along both edges
-    ctx.strokeStyle = "#475569";
-    ctx.lineWidth = 0.7;
+    // Millimeter / centimeter graduation ticks along both edges
+    ctx.strokeStyle = "#334155";
+    ctx.fillStyle = "#475569";
+    ctx.font = "500 8px sans-serif";
+    ctx.textAlign = "center";
+    ctx.textBaseline = "top";
+    ctx.lineWidth = 0.75;
     ctx.beginPath();
     for (let x = -halfL + 10; x <= halfL - 10; x += 5) {
-      const idx = Math.round((x + halfL) / 5);
-      const tickH = idx % 10 === 0 ? 11 : idx % 5 === 0 ? 7.5 : 4.5;
+      const idx = Math.round((x + halfL - 10) / 5);
+      const tickH = idx % 10 === 0 ? 11 : idx % 5 === 0 ? 7.5 : 4.2;
       ctx.moveTo(x, -halfT);
       ctx.lineTo(x, -halfT + tickH);
       ctx.moveTo(x, halfT);
@@ -169,12 +208,40 @@ export class RulerTool {
     }
     ctx.stroke();
 
+    // Centimeter labels
+    for (let x = -halfL + 10; x <= halfL - 10; x += 50) {
+      const cm = Math.round((x + halfL - 10) / 50);
+      if (cm > 0 && Math.abs(x) > 26 && Math.abs(x) < halfL - 36) {
+        ctx.fillText(String(cm), x, -halfT + 12);
+      }
+    }
+
     // Center degree pill
-    ctx.fillStyle = "#1e293b";
-    ctx.font = "600 11px sans-serif";
+    ctx.fillStyle = "rgba(15, 23, 42, 0.85)";
+    ctx.beginPath();
+    ctx.roundRect(-24, -10, 48, 20, 10);
+    ctx.fill();
+    ctx.fillStyle = "#f8fafc";
+    ctx.font = "700 11px sans-serif";
     ctx.textAlign = "center";
     ctx.textBaseline = "middle";
     ctx.fillText(`${this.getAngleDegrees()}°`, 0, 0);
+
+    // Interactive end rotation grab handles
+    for (const sign of [-1, 1]) {
+      const hx = sign * (halfL - 24);
+      ctx.fillStyle = "rgba(99, 102, 241, 0.16)";
+      ctx.strokeStyle = "#4f46e5";
+      ctx.lineWidth = 1.25;
+      ctx.beginPath();
+      ctx.arc(hx, 0, 9, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.stroke();
+      ctx.fillStyle = "#4f46e5";
+      ctx.beginPath();
+      ctx.arc(hx, 0, 2.4, 0, Math.PI * 2);
+      ctx.fill();
+    }
 
     ctx.restore();
   }

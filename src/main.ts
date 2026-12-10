@@ -4,7 +4,7 @@
  * SPDX-License-Identifier: GPL-3.0-or-later
  */
 
-import { Notice, Plugin, TFile, WorkspaceLeaf } from "obsidian";
+import { addIcon, Notice, Plugin, TFile, WorkspaceLeaf } from "obsidian";
 import { DEFAULT_SETTINGS, type LibreNotesSettings } from "./types/settings";
 import { ObsidianFileSystemAdapter } from "./notebook/FileSystemAdapter";
 import { NotebookStore } from "./notebook/NotebookStore";
@@ -15,7 +15,9 @@ import { ObsidianIntegration } from "./obsidian/ObsidianIntegration";
 import { LibreNotesSettingTab } from "./obsidian/SettingsTab";
 import { LibraryView, VIEW_TYPE_LIBRENOTES_LIBRARY } from "./ui/LibraryView";
 import { CanvasView, VIEW_TYPE_LIBRENOTES_CANVAS } from "./ui/CanvasView";
+import { SidebarView, VIEW_TYPE_LIBRENOTES_SIDEBAR } from "./ui/SidebarView";
 import { CreateNotebookModal, ImportFileModal } from "./ui/Modals";
+import { LIBRENOTES_RIBBON_ICON_INNER } from "./ui/Icons";
 import { joinVaultPath } from "./utils/sanitize";
 
 export default class LibreNotesPlugin extends Plugin {
@@ -43,17 +45,19 @@ export default class LibreNotesPlugin extends Plugin {
       (dir, page) => this.openNotebook(dir, page),
     );
 
-    // Register LibreNotes Library & Canvas Views
+    // Register LibreNotes Library, Canvas & Left Sidebar Shortcut Views
     this.registerView(VIEW_TYPE_LIBRENOTES_LIBRARY, (leaf) => new LibraryView(leaf, this));
     this.registerView(VIEW_TYPE_LIBRENOTES_CANVAS, (leaf) => new CanvasView(leaf, this));
+    this.registerView(VIEW_TYPE_LIBRENOTES_SIDEBAR, (leaf) => new SidebarView(leaf, this));
 
     // Register ```librenotes``` Markdown code block embed renderer
     this.registerMarkdownCodeBlockProcessor("librenotes", (source, el, ctx) =>
       this.obsidianIntegration.renderEmbedBlock(source, el, ctx),
     );
 
-    // Ribbon icon
-    this.addRibbonIcon("book-open", "Open LibreNotes Library", () => {
+    // Register custom LibreNotes crystal + open book + fountain nib ribbon icon
+    addIcon("librenotes-logo", LIBRENOTES_RIBBON_ICON_INNER);
+    this.addRibbonIcon("librenotes-logo", "Open LibreNotes Library", () => {
       void this.openLibraryView();
     });
 
@@ -62,6 +66,12 @@ export default class LibreNotesPlugin extends Plugin {
       id: "open-librenotes-library",
       name: "Open Notebook Library",
       callback: () => void this.openLibraryView(),
+    });
+
+    this.addCommand({
+      id: "open-librenotes-sidebar",
+      name: "Open LibreNotes Sidebar Shortcut",
+      callback: () => void this.activateSidebarView(true),
     });
 
     this.addCommand({
@@ -123,8 +133,9 @@ export default class LibreNotesPlugin extends Plugin {
 
     this.addSettingTab(new LibreNotesSettingTab(this.app, this));
 
-    // Index existing notebooks in background once vault layout is ready (100% offline)
+    // Index existing notebooks & pin LibreNotes shortcut in Left Sidebar once layout is ready
     this.app.workspace.onLayoutReady(() => {
+      void this.activateSidebarView(false);
       void this.rebuildVaultSearchIndex();
     });
   }
@@ -132,9 +143,36 @@ export default class LibreNotesPlugin extends Plugin {
   async onunload(): Promise<void> {
     this.app.workspace.detachLeavesOfType(VIEW_TYPE_LIBRENOTES_CANVAS);
     this.app.workspace.detachLeavesOfType(VIEW_TYPE_LIBRENOTES_LIBRARY);
+    this.app.workspace.detachLeavesOfType(VIEW_TYPE_LIBRENOTES_SIDEBAR);
   }
 
-  async openLibraryView(): Promise<void> {
+  async activateSidebarView(reveal = true): Promise<void> {
+    let leaf: WorkspaceLeaf | undefined = this.app.workspace.getLeavesOfType(
+      VIEW_TYPE_LIBRENOTES_SIDEBAR,
+    )[0];
+    if (!leaf) {
+      const leftLeaf = this.app.workspace.getLeftLeaf(false);
+      if (!leftLeaf) return;
+      leaf = leftLeaf;
+      await leaf.setViewState({ type: VIEW_TYPE_LIBRENOTES_SIDEBAR, active: reveal });
+    }
+    if (reveal) {
+      this.app.workspace.revealLeaf(leaf);
+    }
+    if (leaf.view instanceof SidebarView) {
+      await leaf.view.refresh();
+    }
+  }
+
+  refreshSidebarViews(): void {
+    for (const leaf of this.app.workspace.getLeavesOfType(VIEW_TYPE_LIBRENOTES_SIDEBAR)) {
+      if (leaf.view instanceof SidebarView) {
+        void leaf.view.refresh();
+      }
+    }
+  }
+
+  async openLibraryView(folderPath?: string): Promise<void> {
     let leaf: WorkspaceLeaf | undefined = this.app.workspace.getLeavesOfType(
       VIEW_TYPE_LIBRENOTES_LIBRARY,
     )[0];
@@ -145,6 +183,9 @@ export default class LibreNotesPlugin extends Plugin {
     this.app.workspace.revealLeaf(leaf);
     if (leaf.view instanceof LibraryView) {
       await leaf.view.refresh();
+      if (folderPath !== undefined) {
+        leaf.view.openFolder(folderPath);
+      }
     }
   }
 

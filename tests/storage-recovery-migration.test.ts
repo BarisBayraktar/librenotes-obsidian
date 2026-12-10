@@ -122,4 +122,73 @@ describe("NotebookStore, Open Format & Trash/History", () => {
     expect(salvaged.data.strokes.length).toBeGreaterThanOrEqual(1);
     expect(salvaged.warnings.length).toBeGreaterThan(0);
   });
+
+  it("creates empty and nested folders, lists them, and moves notebooks cleanly between folders and root", async () => {
+    const fs = new InMemoryFileSystemAdapter();
+    const store = new NotebookStore(fs, "Notebooks");
+
+    // Create empty top-level & nested folders
+    const createdRootFolder = await store.createFolder("University");
+    const createdNested = await store.createFolder("University/Astrophysics");
+    expect(createdRootFolder).toBe("University");
+    expect(createdNested).toBe("University/Astrophysics");
+
+    // Empty folders must appear in listFolders()
+    const folders = await store.listFolders();
+    expect(folders).toContain("University");
+    expect(folders).toContain("University/Astrophysics");
+
+    // Create a notebook at root and move it into the nested folder
+    const nb = await store.createNotebook({ title: "Cosmology" });
+    expect(nb.handle.dirPath).toBe("Notebooks/Cosmology");
+
+    const moved = await store.moveNotebookToFolder(nb.handle, "University/Astrophysics");
+    expect(moved.dirPath).toBe("Notebooks/University/Astrophysics/Cosmology");
+    expect(moved.metadata.folder).toBe("University/Astrophysics");
+    expect(await fs.exists("Notebooks/Cosmology")).toBe(false);
+    expect(await fs.exists(moved.dirPath)).toBe(true);
+
+    // Move back to root ("")
+    const backToRoot = await store.moveNotebookToFolder(moved, "");
+    expect(backToRoot.dirPath).toBe("Notebooks/Cosmology");
+    expect(backToRoot.metadata.folder).toBe("");
+    expect(await fs.exists("Notebooks/Cosmology")).toBe(true);
+
+    // Internal underscore folders like _meta must be hidden from listFolders()
+    await fs.mkdir("Notebooks/_meta");
+    const afterInternal = await store.listFolders();
+    expect(afterInternal).not.toContain("_meta");
+
+    // Custom cover image data URL persists across reload AND includeCoverPage creates Cover Page 1
+    const withCover = await store.createNotebook({
+      title: "Astro Notes",
+      cover: {
+        style: "custom",
+        accentColor: "#9f1239",
+        customImageDataUrl: "data:image/jpeg;base64,AAAA",
+      },
+      includeCoverPage: true,
+    });
+    expect(withCover.pages).toHaveLength(2);
+    expect(withCover.pages[0].template.kind).toBe("cover");
+    expect(withCover.pages[1].template.kind).not.toBe("cover");
+    const reloadedCover = await store.loadNotebook(withCover.handle.dirPath);
+    expect(reloadedCover.handle.metadata.cover.customImageDataUrl).toBe("data:image/jpeg;base64,AAAA");
+
+    // Rename notebook updates directory, metadata title, and companion .note.md
+    const renamedNb = await store.renameNotebook(reloadedCover.handle, "Relativity Notes");
+    expect(renamedNb.dirPath).toBe("Notebooks/Relativity Notes");
+    expect(renamedNb.metadata.title).toBe("Relativity Notes");
+    expect(await fs.exists("Notebooks/Relativity Notes/Relativity Notes.note.md")).toBe(true);
+    expect(await fs.exists("Notebooks/Astro Notes")).toBe(false);
+
+    // Move into folder, then rename folder and verify notebook metadata.folder updates
+    const inFolder = await store.moveNotebookToFolder(renamedNb, "University/Astrophysics");
+    const renamedFolder = await store.renameFolder("University/Astrophysics", "Cosmology");
+    expect(renamedFolder).toBe("University/Cosmology");
+    expect(await fs.exists("Notebooks/University/Cosmology/Relativity Notes")).toBe(true);
+    const reloadedInRenamedFolder = await store.loadNotebook("Notebooks/University/Cosmology/Relativity Notes");
+    expect(reloadedInRenamedFolder.handle.metadata.folder).toBe("University/Cosmology");
+    expect(inFolder.metadata.title).toBe("Relativity Notes");
+  });
 });
