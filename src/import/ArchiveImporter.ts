@@ -13,7 +13,8 @@ import { generateId } from "../utils/id";
 import { computeBBox } from "../utils/math";
 import { joinVaultPath, sanitizeFilename } from "../utils/sanitize";
 import type { Stroke, StrokePoint } from "../types/ink";
-import type { PageData, PageTemplateConfig } from "../types/notebook";
+import type { PageData, PageOrientation, PageTemplateConfig } from "../types/notebook";
+import { parsePlist, type PlistValue } from "./PlistParser";
 
 /** Upper bounds on uncompressed archive contents (guards against zip bombs exhausting memory). */
 export const MAX_ARCHIVE_ENTRY_BYTES = 512 * 1024 * 1024;
@@ -44,6 +45,30 @@ function decodeXournalXml(bytes: Uint8Array): string {
   }
   if (bytes.length > MAX_XOPP_XML_BYTES) throw new Error("Xournal++ file is too large to import safely.");
   return strFromU8(bytes);
+}
+
+function isPlistDict(v: PlistValue | undefined): v is { [key: string]: PlistValue } {
+  return typeof v === "object" && v !== null && !Array.isArray(v) && !(v instanceof Date) && !(v instanceof Uint8Array);
+}
+
+/** Environment-independent base64 encoder (works in Obsidian and in Node tests). */
+function bytesToBase64(bytes: Uint8Array): string {
+  const alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+  let out = "";
+  let i = 0;
+  for (; i + 2 < bytes.length; i += 3) {
+    const n = (bytes[i] << 16) | (bytes[i + 1] << 8) | bytes[i + 2];
+    out += alphabet[(n >> 18) & 63] + alphabet[(n >> 12) & 63] + alphabet[(n >> 6) & 63] + alphabet[n & 63];
+  }
+  const rem = bytes.length - i;
+  if (rem === 1) {
+    const n = bytes[i] << 16;
+    out += alphabet[(n >> 18) & 63] + alphabet[(n >> 12) & 63] + "==";
+  } else if (rem === 2) {
+    const n = (bytes[i] << 16) | (bytes[i + 1] << 8);
+    out += alphabet[(n >> 18) & 63] + alphabet[(n >> 12) & 63] + alphabet[(n >> 6) & 63] + "=";
+  }
+  return out;
 }
 
 /** True when the first 8 KB contain NUL bytes, i.e. the file is binary rather than text. */
@@ -432,8 +457,17 @@ export class ArchiveImporter {
               ? "onenote-archive"
               : "generic-archive";
 
+    // Noteshelf 3: Document.plist lists every page in order, each pointing at a page of an
+    // embedded PDF (stored as Templates/<uuid>.ns_pdf). Import that exact order so PDF tabs/links work.
+    const noteshelfManifest = keys.find((k) => /(^|\/)Document\.plist$/.test(k));
+    if (noteshelfManifest) {
+      const report = await this.importNoteshelf3(store, baseName, files, keys, noteshelfManifest, folder);
+      if (report) return report;
+    }
+
     const notes: string[] = [];
-    const pdfKeys = keys.filter((k) => k.toLowerCase().endsWith(".pdf")).sort();
+    // Detect PDFs by content as well as extension (apps store them as .ns_pdf, extension-less, …)
+    const pdfKeys = keys.filter((k) => k.toLowerCase().endsWith(".pdf") || this.hasPdfHeader(files[k])).sort();
     const imgKeys = keys.filter((k) => /\.(png|jpe?g|webp)$/i.test(k) && !k.toLowerCase().includes("thumb")).sort();
     const audioKeys = keys.filter((k) => /\.(m4a|mp3|wav|ogg|webm|opus)$/i.test(k)).sort();
 
@@ -536,6 +570,175 @@ export class ArchiveImporter {
         ...notes,
         "Proprietary ink is preserved as editable strokes only when LibreNotes has a documented decoder for that format; PDF/image content is flattened by design.",
       ],
+    };
+  }
+
+  /**
+   * Imports a Noteshelf 3 archive from its Document.plist manifest. Returns null when the
+   * manifest has no usable pages (the generic archive importer then takes over).
+   */
+  private async importNoteshelf3(
+    store: NotebookStore,
+    baseName: string,
+    files: Record<string, Uint8Array>,
+    keys: string[],
+    manifestKey: string,
+    folder: string,
+  ): Promise<ImportReport | null> {
+    let manifest: PlistValue;
+    try {
+      manifest = parsePlist(files[manifestKey]);
+    } catch {
+      return null;
+    }
+    const rawPages = isPlistDict(manifest) && Array.isArray(manifest.pages) ? manifest.pages : [];
+    const entries = rawPages
+      .filter(isPlistDict)
+      .map((p) => ({
+        pdfName: typeof p.associatedPDFFileName === "string" ? p.associatedPDFFileName : "",
+        pageIndex: typeof p.associatedPageIndex === "number" ? Math.floor(p.associatedPageIndex) : 1,
+        rotation: typeof p.rotationAngle === "number" ? p.rotationAngle : 0,
+        bookmarked: p.isBookmarked === true,
+        bookmarkTitle: typeof p.bookmarkTitle === "string" ? p.bookmarkTitle : "",
+        bookmarkColor: typeof p.bookmarkColor === "string" ? p.bookmarkColor : "",
+      }))
+      .filter((e) => e.pdfName);
+    if (entries.length === 0) return null;
+
+    const root = manifestKey.slice(0, manifestKey.length - "Document.plist".length);
+    const findFile = (name: string): string | undefined =>
+      [`${root}Templates/${name}`, `${root}${name}`].find((k) => files[k]) ?? keys.find((k) => k.endsWith(`/${name}`));
+
+    // Inspect each referenced PDF once (page sizes + navigation links)
+    const pdfInfo = new Map<string, { key: string; info: Awaited<ReturnType<PdfImporter["inspectPdf"]>> }>();
+    const missing = new Set<string>();
+    for (const e of entries) {
+      if (pdfInfo.has(e.pdfName) || missing.has(e.pdfName)) continue;
+      const key = findFile(e.pdfName);
+      if (!key || !this.hasPdfHeader(files[key])) {
+        missing.add(e.pdfName);
+        continue;
+      }
+      try {
+        pdfInfo.set(e.pdfName, { key, info: await this.pdfImporter.inspectPdf(files[key], e.pdfName) });
+      } catch {
+        missing.add(e.pdfName);
+      }
+    }
+
+    const usable = entries.filter((e) => {
+      const rec = pdfInfo.get(e.pdfName);
+      return rec !== undefined && e.pageIndex >= 1 && e.pageIndex <= rec.info.pageCount;
+    });
+    if (usable.length === 0) return null;
+
+    const firstInfo = pdfInfo.get(usable[0].pdfName)!.info.pages[usable[0].pageIndex - 1];
+    const loaded = await store.createNotebook({
+      title: baseName,
+      folder,
+      orientation: firstInfo.width > firstInfo.height ? "landscape" : "portrait",
+      pageSize: "custom",
+      template: { kind: "pdf", paperTint: "white" },
+      tags: ["noteshelf", "imported"],
+      initialPageCount: 1,
+    });
+
+    // Save each used PDF once as an attachment
+    const relPaths = new Map<string, string>();
+    for (const [name, rec] of pdfInfo) {
+      const stem = name.replace(/\.ns_pdf$/i, "").replace(/\.pdf$/i, "");
+      relPaths.set(name, await store.saveAttachment(loaded.handle.dirPath, `${stem}.pdf`, files[rec.key]));
+    }
+
+    const now = Date.now();
+    const specs = usable.map((e) => {
+      const pi = pdfInfo.get(e.pdfName)!.info.pages[e.pageIndex - 1];
+      const orientation: PageOrientation = pi.width > pi.height ? "landscape" : "portrait";
+      return {
+        sizePreset: "custom" as const,
+        orientation,
+        customDimensions: { width: pi.width, height: pi.height },
+        template: { kind: "pdf" as const, paperTint: "white" as const },
+        pdfBackground: { pdfPath: relPaths.get(e.pdfName)!, pdfPageNumber: e.pageIndex, rotation: pi.rotation },
+        pdfLinks: pi.links.length > 0 ? pi.links : undefined,
+        rotation: ((Math.round(e.rotation / 90) * 90) % 360 + 360) % 360,
+        bookmark: e.bookmarked
+          ? {
+              id: generateId("bm"),
+              title: e.bookmarkTitle || "Bookmark",
+              color: /^[0-9a-f]{6}$/i.test(e.bookmarkColor) ? `#${e.bookmarkColor}` : "#f59e0b",
+              createdAt: now,
+            }
+          : undefined,
+      };
+    });
+
+    const [first, ...rest] = specs;
+    const p1 = loaded.pages[0];
+    p1.width = first.customDimensions.width;
+    p1.height = first.customDimensions.height;
+    p1.orientation = first.orientation;
+    p1.sizePreset = "custom";
+    p1.template = first.template;
+    p1.pdfBackground = first.pdfBackground;
+    if (first.pdfLinks) p1.pdfLinks = first.pdfLinks;
+    p1.rotation = first.rotation;
+    if (first.bookmark) p1.bookmark = first.bookmark;
+    const added = await store.addPagesBatch(loaded.handle, loaded.pages, rest, undefined, { syncMarkdown: false });
+    // addPagesBatch does not take rotation/bookmarks; apply them before the final save
+    let needsResave = false;
+    added.forEach((page, i) => {
+      const spec = rest[i];
+      if (spec.rotation) {
+        page.rotation = spec.rotation;
+        needsResave = true;
+      }
+      if (spec.bookmark) {
+        page.bookmark = spec.bookmark;
+        needsResave = true;
+      }
+    });
+    await store.savePage(loaded.handle, p1, loaded.pages, loaded.index, { syncMarkdown: false });
+    if (needsResave) {
+      for (let i = 0; i < added.length; i++) {
+        if (rest[i].rotation || rest[i].bookmark) {
+          await store.savePage(loaded.handle, added[i], loaded.pages, loaded.index, { syncMarkdown: false });
+        }
+      }
+    }
+
+    // Shelf cover thumbnail becomes the notebook cover
+    const coverKey = keys.find((k) => /cover-shelf-image\.(png|jpe?g)$/i.test(k));
+    if (coverKey) {
+      const mime = coverKey.toLowerCase().endsWith(".png") ? "image/png" : "image/jpeg";
+      loaded.handle.metadata.cover = {
+        ...loaded.handle.metadata.cover,
+        style: "custom",
+        customImageDataUrl: `data:${mime};base64,${bytesToBase64(files[coverKey])}`,
+      };
+      await store.saveMetadata(loaded.handle.dirPath, loaded.handle.metadata);
+    }
+    await store.syncMarkdownBridge(loaded.handle, loaded.pages, loaded.index);
+
+    const annotationFiles = keys.filter((k) => k.startsWith(`${root}Annotations/`) && !k.endsWith("/")).length;
+    const linkCount = loaded.pages.reduce((n, p) => n + (p.pdfLinks?.length ?? 0), 0);
+    const notes = [
+      `Imported ${loaded.pages.length} Noteshelf page(s) in their original order from ${pdfInfo.size} embedded PDF(s), with ${linkCount} tab/link hotspot(s).`,
+    ];
+    const skipped = entries.length - usable.length;
+    if (skipped > 0) notes.push(`${skipped} page(s) referenced missing or unreadable PDF data and were skipped.`);
+    if (annotationFiles > 0) {
+      notes.push(`${annotationFiles} Noteshelf handwriting/annotation file(s) are not converted yet; the PDF pages underneath were imported.`);
+    }
+    return {
+      notebook: loaded,
+      detectedFormat: "noteshelf-archive",
+      importedPages: loaded.pages.length,
+      importedAudioCount: 0,
+      preservation: annotationFiles > 0 || skipped > 0 ? "partial" : "flattened",
+      importedEditableStrokeCount: 0,
+      flattenedItemCount: loaded.pages.length,
+      notes,
     };
   }
 
