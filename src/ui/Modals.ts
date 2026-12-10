@@ -8,400 +8,33 @@ import { App, Modal, Notice, Setting } from "obsidian";
 import { styleDestructive } from "./ObsidianCompat";
 import type LibreNotesPlugin from "../main";
 import type { LoadedNotebook } from "../notebook/NotebookStore";
-import type {
-  CoverStyle,
-  PageData,
-  PageMode,
-  PageOrientation,
-  PageSizePreset,
-  PaperTint,
-  TemplateKind,
-} from "../types/notebook";
+import type { PageData } from "../types/notebook";
 import type { Stroke } from "../types/ink";
-import { renderPageTemplate, TEMPLATE_CATALOG, type TemplateMetadata } from "../templates/TemplateRenderer";
 import { PdfExporter } from "../pdf/PdfExporter";
 import { SvgExporter } from "../export/SvgExporter";
 import { MarkdownExporter } from "../export/MarkdownExporter";
 import { ArchiveImporter } from "../import/ArchiveImporter";
 import { StrokeEngine } from "../ink/StrokeEngine";
 import { joinVaultPath, sanitizeFilename } from "../utils/sanitize";
-import {
-  COVER_CATALOG,
-  generateCoverSvg,
-  getCoverCatalogItem,
-  type CoverCategory,
-} from "./CoverArt";
+import { COVER_CATALOG } from "./CoverArt";
 import { appendFolderIcon, appendIcon, FOLDER_ICON_OPTIONS } from "./Icons";
+import { CreateItemModal } from "./CreateItemModal";
 import type { FolderIconId, FolderPattern, FolderStyle } from "../types/settings";
 
 export const COVER_OPTIONS = COVER_CATALOG;
 
-function mountSvgSafely(container: HTMLElement, svgMarkup: string): void {
-  container.empty();
-  const parser = new DOMParser();
-  const doc = parser.parseFromString(svgMarkup, "image/svg+xml");
-  const node = doc.documentElement;
-  if (node && node.nodeName.toLowerCase() === "svg") {
-    container.appendChild(activeDocument.importNode(node, true));
-  }
-}
-
-export class CreateNotebookModal extends Modal {
-  private title = "";
-  private folder = "";
-  private coverStyle: CoverStyle = "astro-constellations";
-  private coverCategory: CoverCategory = "Astro & Cosmos";
-  private accentColor = "#7dd3fc";
-  private customCoverColor = "#1e293b";
-  private customSpineColor = "#0f172a";
-  private customCoverImageDataUrl?: string;
-  private customCoverImageBytes?: Uint8Array;
-  private customCoverImageName?: string;
-  private pageMode: PageMode;
-  private pageSize: PageSizePreset;
-  private orientation: PageOrientation;
-  private templateKind: TemplateKind;
-  private paperTint: PaperTint;
-  private customPaperColor = "#fff8e7";
-  private tagsInput = "";
-
-  constructor(
-    app: App,
-    private readonly plugin: LibreNotesPlugin,
-    private readonly onCreated: (loaded: LoadedNotebook) => void,
-    initialFolder = "",
-  ) {
-    super(app);
-    this.folder = initialFolder;
-    this.pageMode = plugin.settings.defaultPageMode;
-    this.pageSize = plugin.settings.defaultPageSize;
-    this.orientation = plugin.settings.defaultOrientation;
-    this.templateKind = plugin.settings.defaultTemplate.kind;
-    this.paperTint = plugin.settings.defaultTemplate.paperTint;
-  }
-
-  onOpen(): void {
-    const { contentEl } = this;
-    contentEl.empty();
-    contentEl.addClass("ln-modal");
-    contentEl.createEl("h2", { text: "New LibreNotes Notebook" });
-
-    // Live Noteshelf-style Cover & Paper Preview row
-    const previewRow = contentEl.createDiv({ cls: "ln-create-preview-row" });
-    const coverPreviewBox = previewRow.createDiv({ cls: "ln-create-cover-preview" });
-    const updateCoverPreview = () => {
-      if (this.coverStyle === "custom" && this.customCoverImageDataUrl) {
-        coverPreviewBox.empty();
-        const img = coverPreviewBox.createEl("img", {
-          attr: { src: this.customCoverImageDataUrl, alt: "Custom cover preview" },
-        });
-        img.addClass("ln-cover-fill-img");
-      } else {
-        mountSvgSafely(
-          coverPreviewBox,
-          generateCoverSvg(
-            {
-              style: this.coverStyle,
-              accentColor: this.accentColor,
-              customColor: this.customCoverColor,
-              customSpineColor: this.customSpineColor,
-            },
-            this.title || "My Notebook",
-          ),
-        );
-      }
-    };
-    updateCoverPreview();
-
-    new Setting(contentEl).setName("Notebook title").addText((t) => {
-      t.setPlaceholder("e.g. Astrophysics Lectures").onChange((v) => {
-        this.title = v;
-        updateCoverPreview();
-      });
-      t.inputEl.focus();
+/** Opens the combined create dialog on its Notebook tab (Planner and Folder are one tab away). */
+export class CreateNotebookModal extends CreateItemModal {
+  constructor(app: App, plugin: LibreNotesPlugin, onCreated: (loaded: LoadedNotebook) => void, initialFolder = "") {
+    super(app, plugin, {
+      tab: "notebook",
+      folder: initialFolder,
+      onNotebook: onCreated,
+      onFolder: (folderPath) => {
+        plugin.refreshSidebarViews();
+        void plugin.openLibraryView(folderPath);
+      },
     });
-
-    new Setting(contentEl)
-      .setName("Folder / Subfolder")
-      .setDesc("Optional nested folder path inside Notebooks root (e.g. University/Physics).")
-      .addText((t) => t.setValue(this.folder).setPlaceholder("University/Physics").onChange((v) => (this.folder = v)));
-
-    // Categorized Galaxy of Covers
-    const coverSection = contentEl.createDiv({ cls: "ln-cover-picker" });
-    coverSection.createDiv({ cls: "ln-field-label", text: "Choose Cover" });
-
-    const categories: CoverCategory[] = [
-      "Astro & Cosmos",
-      "Programming",
-      "Math",
-      "Physics",
-      "Chemistry",
-      "Biology",
-      "Marble",
-      "Composition",
-      "Band",
-      "Horizon",
-      "Grids & Gradients",
-      "Classic Leather",
-      "Botanical & Art",
-      "Custom",
-    ];
-    const catTabs = coverSection.createDiv({ cls: "ln-tag-chips" });
-    const coverGrid = coverSection.createDiv({ cls: "ln-cover-grid" });
-    const customPanel = coverSection.createDiv({ cls: "ln-custom-cover-panel" });
-
-    const renderCoverSection = () => {
-      catTabs.empty();
-      for (const cat of categories) {
-        const tab = catTabs.createEl("button", {
-          cls: `ln-chip-btn ${this.coverCategory === cat ? "is-active" : ""}`,
-          text: cat,
-          attr: { type: "button" },
-        });
-        tab.addEventListener("click", () => {
-          this.coverCategory = cat;
-          if (cat === "Custom") {
-            this.coverStyle = "custom";
-            updateCoverPreview();
-          }
-          renderCoverSection();
-        });
-      }
-
-      coverGrid.empty();
-      customPanel.empty();
-
-      if (this.coverCategory === "Custom") {
-        const row = customPanel.createDiv({ cls: "ln-toolbar-group" });
-        row.createSpan({ text: "Cover Color:" });
-        const bgInput = row.createEl("input", {
-          attr: { type: "color", value: this.customCoverColor },
-        });
-        bgInput.addEventListener("input", () => {
-          this.coverStyle = "custom";
-          this.customCoverColor = bgInput.value;
-          this.customCoverImageDataUrl = undefined;
-          updateCoverPreview();
-        });
-
-        row.createSpan({ text: "Spine:" });
-        const spInput = row.createEl("input", {
-          attr: { type: "color", value: this.customSpineColor },
-        });
-        spInput.addEventListener("input", () => {
-          this.coverStyle = "custom";
-          this.customSpineColor = spInput.value;
-          updateCoverPreview();
-        });
-
-        row.createSpan({ text: "Upload Cover Image:" });
-        const imgInput = row.createEl("input", {
-          attr: { type: "file", accept: "image/png,image/jpeg,image/webp,image/svg+xml" },
-        });
-        imgInput.addEventListener("change", () => void (async () => {
-          const f = imgInput.files?.[0];
-          if (!f) return;
-          this.coverStyle = "custom";
-          this.customCoverImageName = f.name;
-          this.customCoverImageBytes = new Uint8Array(await f.arrayBuffer());
-          const reader = new FileReader();
-          reader.onload = () => {
-            this.customCoverImageDataUrl = typeof reader.result === "string" ? reader.result : "";
-            updateCoverPreview();
-          };
-          reader.readAsDataURL(f);
-        })());
-      } else {
-        const items = COVER_CATALOG.filter((c) => c.category === this.coverCategory);
-        for (const opt of items) {
-          const swatch = coverGrid.createEl("button", {
-            cls: `ln-cover-swatch-svg ${this.coverStyle === opt.style ? "is-selected" : ""}`,
-            attr: { type: "button", title: opt.label, "aria-label": opt.label },
-          });
-          mountSvgSafely(swatch, generateCoverSvg({ style: opt.style, accentColor: opt.accent }));
-          swatch.addEventListener("click", () => {
-            this.coverStyle = opt.style;
-            this.accentColor = opt.accent;
-            updateCoverPreview();
-            renderCoverSection();
-          });
-        }
-      }
-    };
-    renderCoverSection();
-
-    new Setting(contentEl).setName("Canvas mode").addDropdown((dd) => {
-      dd.addOption("paginated", "Paginated (Noteshelf / Goodnotes)");
-      dd.addOption("vertical", "Vertical Continuous Scroll");
-      dd.addOption("infinite", "Infinite Canvas (OneNote-style)");
-      dd.setValue(this.pageMode).onChange((v) => (this.pageMode = v as PageMode));
-    });
-
-    new Setting(contentEl).setName("Page size & orientation").addDropdown((dd) => {
-      dd.addOption("a4", "A4");
-      dd.addOption("letter", "US Letter");
-      dd.addOption("legal", "US Legal");
-      dd.addOption("a5", "A5");
-      dd.addOption("b5", "B5");
-      dd.addOption("presentation-16-9", "16:9 Presentation");
-      dd.setValue(this.pageSize === "infinite" ? "a4" : this.pageSize).onChange(
-        (v) => (this.pageSize = v as PageSizePreset),
-      );
-    }).addDropdown((dd) => {
-      dd.addOption("portrait", "Portrait");
-      dd.addOption("landscape", "Landscape");
-      dd.setValue(this.orientation).onChange((v) => (this.orientation = v as PageOrientation));
-    });
-
-    const tintSetting = new Setting(contentEl).setName("Paper color tint").addDropdown((dd) => {
-      dd.addOption("cream", "Warm Cream");
-      dd.addOption("white", "Pure White");
-      dd.addOption("vintage", "Vintage Yellow");
-      dd.addOption("dark", "Obsidian Dark");
-      dd.addOption("blueprint", "Blueprint Blue");
-      dd.addOption("custom", "Custom Color (e.g. Cosmic Latte #FFF8E7)");
-      dd.setValue(this.paperTint).onChange((v) => {
-        this.paperTint = v as PaperTint;
-        renderTemplateThumbnails();
-      });
-    });
-    const customPaperPicker = tintSetting.controlEl.createEl("input", {
-      attr: { type: "color", value: this.customPaperColor, title: "Custom paper hex color" },
-    });
-    customPaperPicker.addEventListener("input", () => {
-      this.paperTint = "custom";
-      this.customPaperColor = customPaperPicker.value;
-      renderTemplateThumbnails();
-    });
-
-    // Visual Paper Template Thumbnail Picker (live-rendered in selected paper tint!)
-    const tplSection = contentEl.createDiv({ cls: "ln-modal-tpl-section" });
-    tplSection.createDiv({ cls: "ln-field-label", text: "Paper template" });
-    const tplCatRow = tplSection.createDiv({ cls: "ln-tag-chips" });
-    const tplGrid = tplSection.createDiv({ cls: "ln-modal-tpl-grid" });
-
-    let activeTplCategory: "All" | TemplateMetadata["category"] = "All";
-    const tplCategories: Array<"All" | TemplateMetadata["category"]> = [
-      "All",
-      "Basic",
-      "Academic / STEM",
-      "Planning",
-      "Creative",
-    ];
-
-    const renderTemplateThumbnails = () => {
-      tplCatRow.empty();
-      for (const cat of tplCategories) {
-        const chip = tplCatRow.createEl("button", {
-          cls: `ln-chip-btn ${activeTplCategory === cat ? "is-active" : ""}`,
-          text: cat,
-          attr: { type: "button" },
-        });
-        chip.addEventListener("click", () => {
-          activeTplCategory = cat;
-          renderTemplateThumbnails();
-        });
-      }
-
-      tplGrid.empty();
-      const templates = TEMPLATE_CATALOG.filter(
-        (t) =>
-          t.kind !== "cover" &&
-          (activeTplCategory === "All" || t.category === activeTplCategory),
-      );
-
-      for (const tpl of templates) {
-        const selected = this.templateKind === tpl.kind;
-        const card = tplGrid.createEl("button", {
-          cls: `ln-modal-tpl-card ${selected ? "is-selected" : ""}`,
-          attr: { type: "button", title: tpl.description, "aria-label": tpl.name },
-        });
-
-        const thumbBox = card.createDiv({ cls: "ln-modal-tpl-thumb" });
-        const canvas = thumbBox.createEl("canvas", { cls: "ln-modal-tpl-canvas" });
-        const cw = 132;
-        const ch = 176;
-        canvas.width = cw;
-        canvas.height = ch;
-        const ctx = canvas.getContext("2d");
-        if (ctx) {
-          ctx.save();
-          const scale = cw / 595;
-          ctx.scale(scale, scale);
-          renderPageTemplate(ctx, 595, Math.round(ch / scale), {
-            kind: tpl.kind,
-            paperTint: this.paperTint,
-            customPaperColor: this.paperTint === "custom" ? this.customPaperColor : undefined,
-          });
-          ctx.restore();
-        }
-
-        card.createDiv({ cls: "ln-modal-tpl-name", text: tpl.name });
-
-        card.addEventListener("click", () => {
-          this.templateKind = tpl.kind;
-          renderTemplateThumbnails();
-        });
-      }
-    };
-    renderTemplateThumbnails();
-
-    new Setting(contentEl)
-      .setName("Tags (comma separated)")
-      .addText((t) => t.setPlaceholder("physics, lecture, semester-1").onChange((v) => (this.tagsInput = v)));
-
-    const footer = contentEl.createDiv({ cls: "ln-modal-footer" });
-    const cancelBtn = footer.createEl("button", { text: "Cancel" });
-    cancelBtn.addEventListener("click", () => this.close());
-
-    const createBtn = footer.createEl("button", { cls: "mod-cta", text: "Create Notebook" });
-    createBtn.addEventListener("click", () => void (async () => {
-      const tags = this.tagsInput
-        .split(",")
-        .map((s) => s.trim())
-        .filter(Boolean);
-      const item = getCoverCatalogItem(this.coverStyle);
-      const loaded = await this.plugin.store.createNotebook({
-        title: this.title.trim() || "Untitled Notebook",
-        folder: this.folder.trim(),
-        cover: {
-          style: this.coverStyle,
-          accentColor: this.accentColor || item.accent,
-          customColor: this.coverStyle === "custom" ? this.customCoverColor : undefined,
-          customSpineColor: this.coverStyle === "custom" ? this.customSpineColor : undefined,
-          customImageDataUrl: this.coverStyle === "custom" ? this.customCoverImageDataUrl : undefined,
-        },
-        pageMode: this.pageMode,
-        pageSize: this.pageMode === "infinite" ? "infinite" : this.pageSize,
-        orientation: this.orientation,
-        template: {
-          kind: this.templateKind,
-          paperTint: this.paperTint,
-          customPaperColor: this.paperTint === "custom" ? this.customPaperColor : undefined,
-        },
-        tags,
-        includeCoverPage: this.pageMode !== "infinite",
-      });
-
-      if (this.coverStyle === "custom" && this.customCoverImageBytes && this.customCoverImageName) {
-        const relPath = await this.plugin.store.saveAttachment(
-          loaded.handle.dirPath,
-          `cover-${this.customCoverImageName}`,
-          this.customCoverImageBytes,
-        );
-        loaded.handle.metadata.cover.customImagePath = relPath;
-        await this.plugin.store.saveMetadata(loaded.handle.dirPath, loaded.handle.metadata);
-      }
-
-      this.plugin.searchEngine.indexNotebook(
-        loaded.handle.dirPath,
-        loaded.handle.metadata,
-        loaded.pages,
-        loaded.index,
-      );
-      this.close();
-      this.onCreated(loaded);
-    })());
   }
 }
 
@@ -508,7 +141,7 @@ export interface ImportModalOptions {
 }
 
 const ALL_IMPORT_ACCEPT =
-  ".pdf,.zip,.librenote,.noteshelf,.goodnotes,.note,.xopp,.sdoc,.sdocx,.one,.onepkg,.json,.finenote,.ink,.png,.jpg,.jpeg,.webp,.svg,.md";
+  ".pdf,.zip,.librenote,.noteshelf,.goodnotes,.note,.xopp,.sdoc,.sdocx,.one,.onepkg,.json,.finenote,.ink,.png,.jpg,.jpeg,.webp,.svg,.md,.markdown,.txt,.tex,.odt,.odp,.odg,.ods,.docx,.epub";
 
 export class ImportFileModal extends Modal {
   private readonly importer = new ArchiveImporter();
@@ -653,21 +286,32 @@ export class ImportFileModal extends Modal {
     const rightCol = grid.createDiv({ cls: "ln-import-info" });
     rightCol.createEl("h3", { cls: "ln-import-info-heading", text: "What comes over" });
 
+    // Keep this list in step with what ArchiveImporter actually converts, format by format
     const checklist = rightCol.createDiv({ cls: "ln-import-checklist" });
-    for (const label of [
-      "Editable ink when the source format is decodable",
-      "PDF pages and pictures as annotatable backgrounds",
-      "Embedded audio when present",
-    ]) {
-      const row = checklist.createDiv({ cls: "ln-import-check-row" });
+    const comesOver: [boolean, string][] = [
+      [true, "Editable ink from OneNote (.one), Noteshelf, Xournal++ and LibreNotes files"],
+      [true, "Editable text from OneNote pages and Noteshelf text boxes"],
+      [true, "PDF pages and pictures as backgrounds you can write on, with Noteshelf tabs and links working"],
+      [true, "Audio recordings inside Notability and other ZIP exports"],
+      [true, "Documents as editable text and equations: LibreOffice (.odt, .ods), Word (.docx), EPUB books, Markdown and LaTeX (.tex)"],
+      [true, "LibreOffice slides and drawings (.odp, .odg) page for page, with text boxes, pictures and shapes in place"],
+      [false, "Goodnotes and Notability handwriting isn't converted yet: only their PDF pages, pictures and audio come in. Export as PDF to keep the ink (flattened)."],
+    ];
+    for (const [ok, label] of comesOver) {
+      const row = checklist.createDiv({ cls: `ln-import-check-row ${ok ? "" : "is-missing"}` });
       const chk = row.createSpan({ cls: "ln-import-check-icon" });
-      appendIcon(chk, "check", 15);
+      appendIcon(chk, ok ? "check" : "minus", 15);
       row.createSpan({ text: label });
     }
 
     rightCol.createDiv({
+      cls: "ln-import-apps-note ln-import-tested-note",
+      text: "Tested on real notebooks: Noteshelf. The other formats are not tested on real notebooks yet, so check the result after importing and report anything that's missing.",
+    });
+
+    rightCol.createDiv({
       cls: "ln-import-apps-note",
-      text: "OneNote, Noteshelf, Goodnotes, Notability, Xournal++, Samsung Notes exports and more. Preservation depends on the source format.",
+      text: "Samsung Notes and OneNote notebook packages (.onepkg) aren't read directly: share Samsung notes as PDF, and import OneNote sections (.one) one at a time.",
     });
 
     const pdfNote = rightCol.createDiv({ cls: "ln-import-pdf-note" });
@@ -1085,74 +729,18 @@ function renderFolderCustomizerControls(
   renderPatterns();
 }
 
-export class CreateFolderModal extends Modal {
-  private folderName = "";
-  private styleState: { color: string; icon: FolderIconId; pattern: FolderPattern } = {
-    color: FOLDER_COLOR_PALETTE[0].hex,
-    icon: "none",
-    pattern: "solid",
-  };
-
-  constructor(
-    app: App,
-    private readonly plugin: LibreNotesPlugin,
-    private readonly onCreated: (folderPath: string) => void,
-    private readonly parentFolder = "",
-  ) {
-    super(app);
-  }
-
-  onOpen(): void {
-    const { contentEl } = this;
-    contentEl.empty();
-    contentEl.addClass("ln-modal");
-    contentEl.createEl("h2", {
-      text: this.parentFolder ? `New Subfolder in "${this.parentFolder}"` : "New Folder",
+/** Opens the combined create dialog on its Folder tab. */
+export class CreateFolderModal extends CreateItemModal {
+  constructor(app: App, plugin: LibreNotesPlugin, onCreated: (folderPath: string) => void, parentFolder = "") {
+    super(app, plugin, {
+      tab: "folder",
+      folder: parentFolder,
+      onFolder: onCreated,
+      onNotebook: (loaded) => {
+        plugin.refreshSidebarViews();
+        void plugin.openNotebook(loaded.handle.dirPath);
+      },
     });
-
-    const submit = async () => {
-      const raw = this.folderName.trim();
-      if (!raw) {
-        new Notice("Please enter a folder name.");
-        return;
-      }
-      const combined = this.parentFolder ? `${this.parentFolder}/${raw}` : raw;
-      try {
-        const created = await this.plugin.store.createFolder(combined);
-        if (!this.plugin.settings.folderColors) this.plugin.settings.folderColors = {};
-        if (!this.plugin.settings.folderStyles) this.plugin.settings.folderStyles = {};
-        this.plugin.settings.folderColors[created] = this.styleState.color;
-        this.plugin.settings.folderStyles[created] = { ...this.styleState };
-        await this.plugin.saveSettings();
-        new Notice(`Created folder "${created}".`);
-        this.close();
-        this.onCreated(created);
-      } catch (err) {
-        new Notice(`Could not create folder: ${err instanceof Error ? err.message : String(err)}`);
-      }
-    };
-
-    new Setting(contentEl)
-      .setName("Folder name")
-      .setDesc("Supports nested paths like University/Astrophysics.")
-      .addText((t) => {
-        t.setPlaceholder("e.g. Philosophy 314").onChange((v) => (this.folderName = v));
-        t.inputEl.focus();
-        t.inputEl.addEventListener("keydown", (ev) => {
-          if (ev.key === "Enter") {
-            ev.preventDefault();
-            void submit();
-          }
-        });
-      });
-
-    renderFolderCustomizerControls(contentEl, this.styleState);
-
-    const footer = contentEl.createDiv({ cls: "ln-modal-footer" });
-    footer.createEl("button", { text: "Cancel" }).addEventListener("click", () => this.close());
-    footer
-      .createEl("button", { cls: "mod-cta", text: "Create Folder" })
-      .addEventListener("click", () => void submit());
   }
 }
 

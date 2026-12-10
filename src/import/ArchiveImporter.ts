@@ -17,6 +17,12 @@ import type { PageData, PageOrientation, PageTemplateConfig } from "../types/not
 import { parsePlist, type PlistValue } from "./PlistParser";
 import { importOneNoteSection } from "./onenote/OneNoteImporter";
 import { convertNoteshelfAnnotations, type NoteshelfPageConversion } from "./NoteshelfAnnotations";
+import { createDocumentNotebook, layoutFlow, type AttachFn, type FlowBlock, type PageSpec } from "./DocumentFlow";
+import { markdownToBlocks } from "./MarkdownImport";
+import { latexToBlocks } from "./LatexImport";
+import { isOpenDocument, readOpenDocument } from "./OdfImport";
+import { isEpub, readEpub } from "./HtmlImport";
+import { isDocx, readDocx } from "./DocxImport";
 
 /** Upper bounds on uncompressed archive contents (guards against zip bombs exhausting memory). */
 export const MAX_ARCHIVE_ENTRY_BYTES = 512 * 1024 * 1024;
@@ -164,7 +170,11 @@ export interface ImportReport {
     | "generic-archive"
     | "xournalpp"
     | "image"
-    | "markdown";
+    | "markdown"
+    | "latex"
+    | "opendocument"
+    | "epub"
+    | "docx";
   importedPages: number;
   importedAudioCount: number;
   /** How much of the source remained structurally editable after migration. */
@@ -322,45 +332,71 @@ export class ArchiveImporter {
       return this.importJsonNotebook(store, baseName, text, folder);
     }
 
-    // 5. Markdown fallback — only for real text, never for unrecognized binary files
+    // 5. LaTeX and Markdown documents — only for real text, never for unrecognized binary files
     if (looksBinary(bytes)) {
       throw new Error(`"${filename}" is not a format LibreNotes can import. Export it as PDF and import that instead.`);
     }
-    const loaded = await store.createNotebook({
-      title: baseName,
-      folder,
-      initialPageCount: 1,
-    });
-    const p1 = loaded.pages[0];
-    p1.elements.push({
-      id: generateId("txt"),
-      type: "text",
-      content: text.slice(0, 12000),
-      fontFamily: "sans-serif",
-      fontSize: 12,
-      color: "#1e293b",
-      backgroundColor: "transparent",
-      align: "left",
-      isMarkdown: true,
-      x: 44,
-      y: 48,
-      width: p1.width - 88,
-      height: p1.height - 96,
-      rotation: 0,
-      zIndex: 0,
-      createdAt: Date.now(),
-      updatedAt: Date.now(),
-    });
-    await store.savePage(loaded.handle, p1, loaded.pages, loaded.index);
+    const isLatex = /\.(tex|latex|ltx)$/i.test(lower) || (!/\.(md|markdown|txt)$/i.test(lower) && /\\(documentclass|begin\{document\})/.test(text));
+    const parsed = isLatex ? latexToBlocks(text) : markdownToBlocks(text);
+    return this.importDocumentBlocks(store, parsed.title || baseName, folder, parsed.blocks, isLatex ? "latex" : "markdown", filename);
+  }
+
+  private async importOpenDocument(store: NotebookStore, baseName: string, files: Record<string, Uint8Array>, folder: string, filename: string): Promise<ImportReport> {
+    let doc: ReturnType<typeof readOpenDocument>;
+    try {
+      doc = readOpenDocument(files);
+    } catch (err) {
+      throw new Error(`Could not read "${filename}": ${err instanceof Error ? err.message : String(err)}`, { cause: err });
+    }
+    const title = doc.title || baseName;
+    if (doc.pages) return this.importDocumentBlocks(store, title, folder, doc.pages, "opendocument", filename, doc.notes);
+    const blocks = await doc.blocks!(async () => "");
+    return this.importDocumentBlocks(store, title, folder, blocks, "opendocument", filename, doc.notes);
+  }
+
+  /** Lays out document blocks (Markdown, LaTeX, OpenDocument text) on pages and reports the result. */
+  private async importDocumentBlocks(
+    store: NotebookStore,
+    title: string,
+    folder: string,
+    blocks: FlowBlock[] | ((attach: AttachFn) => Promise<PageSpec[]>),
+    format: "markdown" | "latex" | "opendocument" | "epub" | "docx",
+    filename: string,
+    extraNotes: string[] = [],
+  ): Promise<ImportReport> {
+    const notebook = await createDocumentNotebook(
+      store,
+      { title, folder, tags: [format === "opendocument" ? "libreoffice" : format === "docx" ? "word" : format, "imported"] },
+      (attach) => (typeof blocks === "function" ? blocks(attach) : layoutFlow(blocks, attach)),
+    );
+    let paragraphs = 0;
+    let equations = 0;
+    let images = 0;
+    let shapes = 0;
+    for (const p of notebook.pages) {
+      for (const el of p.elements) {
+        if (el.type === "image") images++;
+        else if (el.type === "shape") shapes++;
+        else if (el.type === "text" && el.latex !== undefined) equations++;
+        else if (el.type === "text") paragraphs += el.paragraphs?.filter((q) => q.runs.length > 0).length ?? 1;
+      }
+    }
+    const label = { latex: "LaTeX", markdown: "Markdown", opendocument: "LibreOffice", epub: "EPUB", docx: "Word" }[format];
     return {
-      notebook: loaded,
-      detectedFormat: "markdown",
-      importedPages: 1,
+      notebook,
+      detectedFormat: format,
+      importedPages: notebook.pages.length,
       importedAudioCount: 0,
       preservation: "partial",
       importedEditableStrokeCount: 0,
       flattenedItemCount: 0,
-      notes: [`Imported Markdown text from "${filename}".`],
+      notes: [
+        `Imported "${filename}" (${label}) onto ${notebook.pages.length} page(s): ${paragraphs} paragraph(s) as editable text, ${equations} equation(s), ${images} picture(s)${shapes ? `, ${shapes} shape(s)` : ""}.`,
+        ...(typeof blocks === "function"
+          ? ["Slides keep their size and positions; fonts that aren't installed fall back to similar ones."]
+          : ["Page layout is reflowed onto A4; fonts and exact spacing are approximated."]),
+        ...extraNotes,
+      ],
     };
   }
 
@@ -401,6 +437,33 @@ export class ArchiveImporter {
     }
 
     const keys = Object.keys(files).filter((k) => !k.endsWith("/") && !k.includes(".."));
+
+    // OpenDocument (LibreOffice / OpenOffice): .odt, .odp, .odg, .ods
+    if (isOpenDocument(files)) {
+      return this.importOpenDocument(store, baseName, files, folder, filename);
+    }
+
+    // EPUB books and Word documents
+    if (isEpub(files) && !filename.toLowerCase().endsWith(".librenote")) {
+      let book: ReturnType<typeof readEpub>;
+      try {
+        book = readEpub(files);
+      } catch (err) {
+        throw new Error(`Could not read "${filename}": ${err instanceof Error ? err.message : String(err)}`, { cause: err });
+      }
+      return this.importDocumentBlocks(store, book.title || baseName, folder, book.blocks, "epub", filename, [
+        `${book.chapters} chapter(s)${book.author ? ` by ${book.author}` : ""}; each chapter starts on a new page.`,
+      ]);
+    }
+    if (isDocx(files)) {
+      let docx: ReturnType<typeof readDocx>;
+      try {
+        docx = readDocx(files);
+      } catch (err) {
+        throw new Error(`Could not read "${filename}": ${err instanceof Error ? err.message : String(err)}`, { cause: err });
+      }
+      return this.importDocumentBlocks(store, docx.title || baseName, folder, docx.blocks, "docx", filename);
+    }
 
     // Case A: Native .librenote open archive
     if (keys.includes("notebook.json")) {

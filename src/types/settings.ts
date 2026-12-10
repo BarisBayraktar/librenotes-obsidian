@@ -4,6 +4,7 @@
  * SPDX-License-Identifier: GPL-3.0-or-later
  */
 
+import type { MyStamp } from "../tools/Stamps";
 import type { EraserMode, PenPreset } from "./ink";
 import type {
   PageMode,
@@ -129,6 +130,8 @@ export interface LibreNotesSettings {
   folderColors?: Record<string, string>;
   /** Full folder customization (color, icon, pattern) keyed by relative folder path */
   folderStyles?: Record<string, FolderStyle>;
+  /** Personal stamps ("My stamps" in the Stamps panel) */
+  myStamps?: MyStamp[];
 }
 
 export const DEFAULT_PEN_PRESETS: PenPreset[] = [

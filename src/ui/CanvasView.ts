@@ -55,6 +55,7 @@ import {
   HandwritingTrainerModal,
   InsertWikilinkModal,
   RenameModal,
+  TextInputModal,
   VersionHistoryModal,
 } from "./Modals";
 import {
@@ -69,6 +70,15 @@ import { CalculatorPanel } from "./CalculatorPanel";
 import { formatLatexForCanvas } from "../tools/ScientificCalculator";
 import { generateId } from "../utils/id";
 import { joinVaultPath, sanitizeLinkUri } from "../utils/sanitize";
+import {
+  BUILTIN_STAMPS,
+  builtinStampStrokes,
+  myStampStrokes,
+  stampFromStrokes,
+  stampThumbnailSvg,
+  type MyStamp,
+} from "../tools/Stamps";
+import { StampDrawModal } from "./StampDrawModal";
 
 export const VIEW_TYPE_LIBRENOTES_CANVAS = "librenotes-canvas";
 
@@ -110,6 +120,8 @@ function legacyKeyCode(ev: KeyboardEvent): number {
 function isSpenButtonKeyCode(code: number): boolean {
   return code === 211 || code === 212;
 }
+
+const STAMP_DRAG_TYPE = "application/x-librenotes-stamp";
 
 export class CanvasView extends ItemView {
   private notebook: LoadedNotebook | null = null;
@@ -157,6 +169,7 @@ export class CanvasView extends ItemView {
   private insertCustomPaperColor = "#fff8e7";
   private insertTemplateCategory: "All" | TemplateMetadata["category"] = "All";
   private showStickerDrawer = false;
+  private showStampPanel = false;
   private showPdfLinkOverlays = false;
   private showSpenDebugHud = false;
   private spenDebugEl: HTMLElement | null = null;
@@ -671,6 +684,19 @@ export class CanvasView extends ItemView {
       });
 
       addToolBtn("sticker", "sticker", "Stickers & Realistic Torn Paper");
+
+      const stampBtn = centerPill.createEl("button", {
+        cls: `ln-tool-btn ${this.showStampPanel ? "is-active" : ""}`,
+        attr: { type: "button", title: "Stamps: checkmark, star, arrow and your own", "aria-label": "Stamps" },
+      });
+      appendIcon(stampBtn, "stamp", 16);
+      stampBtn.addEventListener("click", () => {
+        this.showStampPanel = !this.showStampPanel;
+        if (this.showStampPanel) this.showStickerDrawer = false;
+        this.buildWorkspaceDom();
+        this.resizeCanvas();
+        this.scheduleRender();
+      });
       addToolBtn("wikilink", "wikilink", "Obsidian [[Wikilink]]");
       addToolBtn("pan", "hand", "Pan / Hand");
     }
@@ -1080,6 +1106,10 @@ export class CanvasView extends ItemView {
     // Floating Noteshelf-style sticker & heading picker with live thumbnails
     if (!this.readOnlyMode && this.showStickerDrawer) {
       this.renderStickerPanel(this.stageEl);
+    }
+
+    if (!this.readOnlyMode && this.showStampPanel) {
+      this.renderStampPanel(this.stageEl);
     }
 
     // Floating sleek Pen / Highlighter Studio Popover Card
@@ -2200,6 +2230,7 @@ export class CanvasView extends ItemView {
     act("Smaller", () => transformAroundCenter(0.87, 0), "minus");
     act("Duplicate", () => this.lassoTool.duplicateSelection(page), "duplicate");
     act("Group", () => this.lassoTool.groupSelection(page));
+    act("Save as stamp", () => this.saveSelectionAsStamp(page), "stamp");
 
     const recolor = bar.createEl("input", {
       attr: { type: "color", value: this.activeStyle.color, title: "Recolor selection" },
@@ -3122,6 +3153,20 @@ export class CanvasView extends ItemView {
       }
     });
     canvas.addEventListener("pointerdown", (ev) => this.onPointerDown(ev));
+    // Stamps dragged from the Stamps panel land where they are dropped
+    canvas.addEventListener("dragover", (ev) => {
+      if (ev.dataTransfer?.types.includes(STAMP_DRAG_TYPE)) {
+        ev.preventDefault();
+        ev.dataTransfer.dropEffect = "copy";
+      }
+    });
+    canvas.addEventListener("drop", (ev) => {
+      const id = ev.dataTransfer?.getData(STAMP_DRAG_TYPE);
+      const page = this.getCurrentPage();
+      if (!id || !page || this.readOnlyMode) return;
+      ev.preventDefault();
+      this.placeStampById(page, id, this.clientToWorld(ev.clientX, ev.clientY));
+    });
     canvas.addEventListener("pointermove", (ev) => this.onPointerMove(ev));
     canvas.addEventListener("pointerrawupdate" as keyof HTMLElementEventMap, (rawEv) => {
       const ev = rawEv as PointerEvent;
@@ -4759,6 +4804,249 @@ export class CanvasView extends ItemView {
       }
     })());
     input.click();
+  }
+
+  // ─── Stamps ─────────────────────────────────────────────────────────────────
+
+  private get myStamps(): MyStamp[] {
+    return (this.plugin.settings.myStamps ??= []);
+  }
+
+  private renderStampPanel(host: HTMLElement): void {
+    const panel = host.createDiv({ cls: "ln-stamp-panel" });
+    panel.addEventListener("pointerdown", (e) => e.stopPropagation());
+    const head = panel.createDiv({ cls: "ln-stamp-head" });
+    head.createSpan({ cls: "ln-stamp-title", text: "Stamps" });
+    const page = this.getCurrentPage();
+    const hasSelection = !!page && this.lassoTool.hasSelection() && this.lassoTool.getSelectedStrokes(page).length > 0;
+    const saveBtn = head.createEl("button", {
+      cls: "ln-stamp-round-btn",
+      attr: {
+        type: "button",
+        title: hasSelection ? "Save selection as stamp" : "Select ink with the lasso first, then save it as a stamp",
+        "aria-label": "Save selection as stamp",
+      },
+    });
+    saveBtn.disabled = !hasSelection;
+    appendIcon(saveBtn, "check", 16);
+    saveBtn.addEventListener("click", () => {
+      if (page) this.saveSelectionAsStamp(page);
+    });
+    const closeBtn = head.createEl("button", { cls: "ln-stamp-round-btn", attr: { type: "button", title: "Close", "aria-label": "Close stamps" } });
+    closeBtn.setText("✕");
+    closeBtn.addEventListener("click", () => {
+      this.showStampPanel = false;
+      this.buildWorkspaceDom();
+      this.resizeCanvas();
+      this.scheduleRender();
+    });
+
+    panel.createDiv({ cls: "ln-stamp-hint", text: "Tap a stamp to place it in the middle of the page, or drag it onto the page. Built-in stamps use your pen colour." });
+
+    const cell = (grid: HTMLElement, id: string, name: string, svg: string | null, imgSrc?: string): HTMLElement => {
+      const c = grid.createEl("button", { cls: "ln-stamp-cell", attr: { type: "button", title: name, draggable: "true" } });
+      const thumb = c.createDiv({ cls: "ln-stamp-thumb" });
+      thumb.createEl("img", {
+        attr: { alt: name, draggable: "false", src: imgSrc ?? `data:image/svg+xml;charset=utf-8,${encodeURIComponent(svg ?? "")}` },
+      });
+      c.createDiv({ cls: "ln-stamp-name", text: name });
+      c.addEventListener("click", () => {
+        const pg = this.getCurrentPage();
+        if (pg) this.placeStampById(pg, id, this.getViewportCenterWorld(pg));
+      });
+      c.addEventListener("dragstart", (ev) => {
+        ev.dataTransfer?.setData(STAMP_DRAG_TYPE, id);
+        if (ev.dataTransfer) ev.dataTransfer.effectAllowed = "copy";
+      });
+      return c;
+    };
+
+    panel.createDiv({ cls: "ln-stamp-section", text: "Built-in" });
+    const builtin = panel.createDiv({ cls: "ln-stamp-grid" });
+    const penColor = this.lastPenStyle.color;
+    for (const def of BUILTIN_STAMPS) cell(builtin, `builtin:${def.id}`, def.name, stampThumbnailSvg(def, penColor));
+
+    panel.createDiv({ cls: "ln-stamp-section", text: "My stamps" });
+    const mine = this.myStamps;
+    if (mine.length === 0) {
+      panel.createDiv({ cls: "ln-stamp-hint", text: "No personal stamps yet. Select something with the lasso and choose Save as stamp, or make one below." });
+    } else {
+      const grid = panel.createDiv({ cls: "ln-stamp-grid" });
+      for (const st of mine) {
+        const c = cell(grid, `mine:${st.id}`, st.name, st.kind === "ink" ? stampThumbnailSvg(st) : null, st.kind === "image" ? st.imageDataUrl : undefined);
+        const del = c.createSpan({ cls: "ln-stamp-delete", attr: { role: "button", title: `Delete "${st.name}"`, "aria-label": `Delete stamp ${st.name}` } });
+        del.setText("✕");
+        del.addEventListener("click", (ev) => {
+          ev.stopPropagation();
+          this.plugin.settings.myStamps = this.myStamps.filter((m) => m.id !== st.id);
+          void this.plugin.saveSettings();
+          this.buildWorkspaceDom();
+          this.resizeCanvas();
+        });
+      }
+    }
+
+    const actions = panel.createDiv({ cls: "ln-stamp-actions" });
+    const fromFile = actions.createEl("button", { cls: "ln-btn-sm", attr: { type: "button", title: "Make a stamp from a picture" } });
+    appendIcon(fromFile, "image", 13);
+    fromFile.createSpan({ text: "From file…" });
+    fromFile.addEventListener("click", () => this.createStampFromFile());
+    const draw = actions.createEl("button", { cls: "ln-btn-sm", attr: { type: "button", title: "Draw a stamp on a blank canvas" } });
+    appendIcon(draw, "pen", 13);
+    draw.createSpan({ text: "Draw…" });
+    draw.addEventListener("click", () => {
+      new StampDrawModal(this.app, this.lastPenStyle.color, Math.max(1.5, this.lastPenStyle.width), (stamp) => this.addMyStamp(stamp)).open();
+    });
+  }
+
+  private addMyStamp(stamp: MyStamp): void {
+    this.plugin.settings.myStamps = [...this.myStamps, stamp];
+    void this.plugin.saveSettings();
+    new Notice(`Saved stamp "${stamp.name}".`);
+    this.showStampPanel = true;
+    this.buildWorkspaceDom();
+    this.resizeCanvas();
+    this.scheduleRender();
+  }
+
+  private saveSelectionAsStamp(page: PageData): void {
+    const strokes = this.lassoTool.getSelectedStrokes(page);
+    if (strokes.length === 0) {
+      new Notice("Select some ink with the lasso first.");
+      return;
+    }
+    new TextInputModal(this.app, "Save selection as stamp", "Stamp name", (name) => {
+      const stamp = stampFromStrokes(strokes, name);
+      if (stamp) this.addMyStamp(stamp);
+    }).open();
+  }
+
+  private createStampFromFile(): void {
+    const input = createEl("input");
+    input.type = "file";
+    input.accept = "image/png,image/jpeg,image/webp,image/gif";
+    input.addEventListener("change", () => void (async () => {
+      const file = input.files?.[0];
+      if (!file) return;
+      if (file.size > 2 * 1024 * 1024) {
+        new Notice("Stamp pictures are kept in your settings, so they must be under 2 MB.");
+        return;
+      }
+      const dataUrl = await new Promise<string>((resolve) => {
+        const reader = new FileReader();
+        reader.onload = () => resolve(typeof reader.result === "string" ? reader.result : "");
+        reader.onerror = () => resolve("");
+        reader.readAsDataURL(file);
+      });
+      if (!/^data:image\/(png|jpeg|webp|gif);base64,/.test(dataUrl)) {
+        new Notice("That file is not a PNG, JPEG, WebP or GIF picture.");
+        return;
+      }
+      const img = new Image();
+      img.onload = () => {
+        const w = img.naturalWidth || 100;
+        const h = img.naturalHeight || 100;
+        const k = Math.min(1, 120 / Math.max(w, h));
+        this.addMyStamp({
+          id: generateId("stamp"),
+          name: file.name.replace(/\.[^.]+$/, "").slice(0, 60) || "Picture",
+          kind: "image",
+          width: Math.round(w * k),
+          height: Math.round(h * k),
+          imageDataUrl: dataUrl,
+          createdAt: Date.now(),
+        });
+      };
+      img.onerror = () => new Notice("That picture could not be read.");
+      img.src = dataUrl;
+    })());
+    input.click();
+  }
+
+  /** Places a stamp ("builtin:<id>" or "mine:<id>") centred on a world point. */
+  private placeStampById(page: PageData, id: string, world: Point2D): void {
+    const [source, key] = id.split(":");
+    if (source === "builtin") {
+      const def = BUILTIN_STAMPS.find((d) => d.id === key);
+      if (!def) return;
+      const width = Math.max(2, Math.min(6, this.lastPenStyle.width));
+      this.placeStampStrokes(page, builtinStampStrokes(def, world.x, world.y, this.lastPenStyle.color, width), def.name);
+      return;
+    }
+    const stamp = this.myStamps.find((m) => m.id === key);
+    if (!stamp) return;
+    if (stamp.kind === "ink") this.placeStampStrokes(page, myStampStrokes(stamp, world.x, world.y, page.width * 0.8), stamp.name);
+    else void this.placeImageStamp(page, stamp, world);
+  }
+
+  private placeStampStrokes(page: PageData, strokes: Stroke[], name: string): void {
+    if (strokes.length === 0) return;
+    const ids = new Set(strokes.map((s) => s.id));
+    this.undoManager.execute({
+      label: `Stamp: ${name}`,
+      timestamp: Date.now(),
+      execute: () => page.strokes.push(...strokes),
+      undo: () => {
+        page.strokes = page.strokes.filter((s) => !ids.has(s.id));
+        this.lassoTool.clearSelection();
+      },
+    });
+    // Select it so it can be moved, resized or recoloured straight away
+    this.lassoTool.selectByIds([...ids], [], page);
+    this.tileRenderer.markDirty();
+    this.queueAutosave();
+    this.scheduleRender();
+  }
+
+  private async placeImageStamp(page: PageData, stamp: MyStamp, world: Point2D): Promise<void> {
+    const nb = this.notebook;
+    const m = /^data:(image\/[a-z]+);base64,(.*)$/.exec(stamp.imageDataUrl ?? "");
+    if (!nb || !m) return;
+    const ext = m[1] === "image/jpeg" ? "jpg" : m[1].slice(6);
+    const bin = atob(m[2]);
+    const bytes = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+    try {
+      const relPath = await this.plugin.store.saveAttachment(nb.handle.dirPath, `stamp-${stamp.name.replace(/[^\w-]+/g, "_")}.${ext}`, bytes);
+      const img = new Image();
+      img.src = stamp.imageDataUrl ?? "";
+      this.imageCache.set(relPath, img);
+      const now = Date.now();
+      const el: PageElement = {
+        id: generateId("img"),
+        type: "image",
+        src: relPath,
+        alt: stamp.name,
+        opacity: 1,
+        x: world.x - stamp.width / 2,
+        y: world.y - stamp.height / 2,
+        width: stamp.width,
+        height: stamp.height,
+        rotation: 0,
+        zIndex: page.elements.length,
+        createdAt: now,
+        updatedAt: now,
+      };
+      this.undoManager.execute({
+        label: `Stamp: ${stamp.name}`,
+        timestamp: now,
+        execute: () => page.elements.push(el),
+        undo: () => {
+          page.elements = page.elements.filter((e) => e.id !== el.id);
+          this.lassoTool.clearSelection();
+        },
+      });
+      this.lassoTool.selectByIds([], [el.id], page);
+      img.onload = () => {
+        this.tileRenderer.markDirty();
+        this.scheduleRender();
+      };
+      this.tileRenderer.markDirty();
+      this.queueAutosave();
+      this.scheduleRender();
+    } catch (err) {
+      new Notice(`Could not place stamp: ${err instanceof Error ? err.message : String(err)}`);
+    }
   }
 
   private placeSticker(page: PageData, world: Point2D): void {

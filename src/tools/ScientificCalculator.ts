@@ -350,66 +350,216 @@ export function formatCalcResult(val: number, asFraction = false): string {
 /**
  * Converts a plain LaTeX string into a clean readable mathematical display string for Canvas2D.
  */
+const LATEX_SYMBOLS: Record<string, string> = {
+  alpha: "α", beta: "β", gamma: "γ", delta: "δ", epsilon: "ϵ", varepsilon: "ε", zeta: "ζ", eta: "η", theta: "θ", vartheta: "ϑ",
+  iota: "ι", kappa: "κ", lambda: "λ", mu: "μ", nu: "ν", xi: "ξ", omicron: "ο", pi: "π", varpi: "ϖ", rho: "ρ", varrho: "ϱ",
+  sigma: "σ", varsigma: "ς", tau: "τ", upsilon: "υ", phi: "ϕ", varphi: "φ", chi: "χ", psi: "ψ", omega: "ω",
+  Gamma: "Γ", Delta: "Δ", Theta: "Θ", Lambda: "Λ", Xi: "Ξ", Pi: "Π", Sigma: "Σ", Upsilon: "Υ", Phi: "Φ", Psi: "Ψ", Omega: "Ω",
+  infty: "∞", int: "∫", iint: "∬", iiint: "∭", oint: "∮", sum: "∑", prod: "∏", coprod: "∐", partial: "∂", nabla: "∇",
+  pm: "±", mp: "∓", times: "×", cdot: "·", cdots: "⋯", ldots: "…", dots: "…", vdots: "⋮", ddots: "⋱", div: "÷", ast: "∗", star: "⋆",
+  circ: "∘", bullet: "•", oplus: "⊕", otimes: "⊗", odot: "⊙", wedge: "∧", land: "∧", vee: "∨", lor: "∨", neg: "¬", lnot: "¬",
+  leq: "≤", le: "≤", geq: "≥", ge: "≥", neq: "≠", ne: "≠", approx: "≈", sim: "∼", simeq: "≃", cong: "≅", equiv: "≡", propto: "∝",
+  ll: "≪", gg: "≫", lesssim: "≲", gtrsim: "≳", prec: "≺", succ: "≻", perp: "⊥", parallel: "∥", mid: "∣",
+  in: "∈", notin: "∉", ni: "∋", subset: "⊂", supset: "⊃", subseteq: "⊆", supseteq: "⊇", cup: "∪", cap: "∩", setminus: "∖",
+  emptyset: "∅", varnothing: "∅", forall: "∀", exists: "∃", nexists: "∄", therefore: "∴", because: "∵",
+  to: "→", rightarrow: "→", leftarrow: "←", gets: "←", leftrightarrow: "↔", Rightarrow: "⇒", Leftarrow: "⇐", Leftrightarrow: "⇔",
+  implies: "⟹", iff: "⟺", mapsto: "↦", longrightarrow: "⟶", longleftarrow: "⟵", uparrow: "↑", downarrow: "↓", rightleftharpoons: "⇌",
+  ell: "ℓ", hbar: "ℏ", hslash: "ℏ", Re: "ℜ", Im: "ℑ", aleph: "ℵ", wp: "℘", angle: "∠", triangle: "△", square: "□", degree: "°",
+  prime: "′", dagger: "†", ddagger: "‡", langle: "⟨", rangle: "⟩", lfloor: "⌊", rfloor: "⌋", lceil: "⌈", rceil: "⌉",
+  lbrace: "{", rbrace: "}", vert: "|", Vert: "‖", backslash: "\\", colon: ":", quad: "  ", qquad: "    ",
+  sin: "sin", cos: "cos", tan: "tan", cot: "cot", sec: "sec", csc: "csc", arcsin: "arcsin", arccos: "arccos", arctan: "arctan",
+  sinh: "sinh", cosh: "cosh", tanh: "tanh", exp: "exp", log: "log", ln: "ln", lg: "lg", lim: "lim", max: "max", min: "min",
+  sup: "sup", inf: "inf", det: "det", dim: "dim", ker: "ker", deg: "deg", gcd: "gcd", arg: "arg", Pr: "Pr", mod: "mod", bmod: "mod",
+};
+/** Commands that only change font/size/spacing: dropped, their argument (if any) kept. */
+const LATEX_TRANSPARENT = new Set([
+  "rm", "mathrm", "text", "textrm", "textnormal", "mathit", "mathsf", "mathtt", "textit", "textbf", "mathbf", "boldsymbol", "bm",
+  "operatorname", "mbox", "hbox", "displaystyle", "textstyle", "scriptstyle", "left", "right", "big", "Big", "bigg", "Bigg",
+  "bigl", "bigr", "Bigl", "Bigr", "limits", "nolimits", "mathrel", "mathbin", "mathop", "mathord", "it", "bf", "sf", "tt", "cal",
+]);
+const LATEX_ACCENTS: Record<string, string> = {
+  hat: "\u0302", widehat: "\u0302", bar: "\u0304", overline: "\u0305", tilde: "\u0303", widetilde: "\u0303", vec: "\u20d7",
+  dot: "\u0307", ddot: "\u0308", acute: "\u0301", grave: "\u0300", breve: "\u0306", check: "\u030c", underline: "\u0332",
+};
+const BLACKBOARD: Record<string, string> = { R: "ℝ", N: "ℕ", Z: "ℤ", Q: "ℚ", C: "ℂ", P: "ℙ", H: "ℍ", E: "𝔼" };
+const SUP: Record<string, string> = {
+  "0": "⁰", "1": "¹", "2": "²", "3": "³", "4": "⁴", "5": "⁵", "6": "⁶", "7": "⁷", "8": "⁸", "9": "⁹", "+": "⁺", "-": "⁻", "−": "⁻",
+  "=": "⁼", "(": "⁽", ")": "⁾", a: "ᵃ", b: "ᵇ", c: "ᶜ", d: "ᵈ", e: "ᵉ", f: "ᶠ", g: "ᵍ", h: "ʰ", i: "ⁱ", j: "ʲ", k: "ᵏ", l: "ˡ",
+  m: "ᵐ", n: "ⁿ", o: "ᵒ", p: "ᵖ", r: "ʳ", s: "ˢ", t: "ᵗ", u: "ᵘ", v: "ᵛ", w: "ʷ", x: "ˣ", y: "ʸ", z: "ᶻ", T: "ᵀ", "∘": "°", "′": "′",
+  " ": "",
+};
+const SUB: Record<string, string> = {
+  "0": "₀", "1": "₁", "2": "₂", "3": "₃", "4": "₄", "5": "₅", "6": "₆", "7": "₇", "8": "₈", "9": "₉", "+": "₊", "-": "₋", "−": "₋",
+  "=": "₌", "(": "₍", ")": "₎", a: "ₐ", e: "ₑ", h: "ₕ", i: "ᵢ", j: "ⱼ", k: "ₖ", l: "ₗ", m: "ₘ", n: "ₙ", o: "ₒ", p: "ₚ", r: "ᵣ",
+  s: "ₛ", t: "ₜ", u: "ᵤ", v: "ᵥ", x: "ₓ", β: "ᵦ", γ: "ᵧ", ρ: "ᵨ", φ: "ᵩ", χ: "ᵪ", " ": "",
+};
+
+/** Raises/lowers text with Unicode super/subscript characters, or writes ^x / _(xy) when some have none. */
+function scriptText(text: string, map: Record<string, string>, mark: string): string {
+  const t = text.trim();
+  if (!t) return "";
+  if (t === "∘" && mark === "^") return "°";
+  const chars = Array.from(t);
+  if (chars.every((c) => map[c] !== undefined)) return chars.map((c) => map[c]).join("");
+  return chars.length === 1 || /^[\p{L}\p{N}]+$/u.test(t) ? `${mark}${t}` : `${mark}(${t})`;
+}
+
+/**
+ * Converts LaTeX math to readable Unicode text for the canvas and PDF export: Greek letters,
+ * operators, fractions, roots, accents and sub/superscripts. "\\" breaks lines.
+ */
 export function formatLatexForCanvas(raw: string): string {
-  let out = raw.trim().replace(/^\$\$|\$\$$/g, "").replace(/^\$|\$$/g, "");
-  const symbols: [RegExp, string][] = [
-    [/\\alpha\b/g, "α"],
-    [/\\beta\b/g, "β"],
-    [/\\gamma\b/g, "γ"],
-    [/\\delta\b/g, "δ"],
-    [/\\Delta\b/g, "Δ"],
-    [/\\epsilon\b/g, "ε"],
-    [/\\theta\b/g, "θ"],
-    [/\\lambda\b/g, "λ"],
-    [/\\mu\b/g, "μ"],
-    [/\\pi\b/g, "π"],
-    [/\\sigma\b/g, "σ"],
-    [/\\Sigma\b/g, "Σ"],
-    [/\\omega\b/g, "ω"],
-    [/\\Omega\b/g, "Ω"],
-    [/\\phi\b/g, "φ"],
-    [/\\psi\b/g, "ψ"],
-    [/\\infty\b/g, "∞"],
-    [/\\int\b/g, "∫"],
-    [/\\sum\b/g, "∑"],
-    [/\\prod\b/g, "∏"],
-    [/\\partial\b/g, "∂"],
-    [/\\nabla\b/g, "∇"],
-    [/\\pm\b/g, "±"],
-    [/\\times\b/g, "×"],
-    [/\\cdot\b/g, "·"],
-    [/\\div\b/g, "÷"],
-    [/\\leq?\b/g, "≤"],
-    [/\\geq?\b/g, "≥"],
-    [/\\neq\b/g, "≠"],
-    [/\\approx\b/g, "≈"],
-    [/\\to\b|\\rightarrow\b/g, "→"],
-    [/\\Leftarrow\b/g, "⇐"],
-    [/\\Rightarrow\b/g, "⇒"],
-    [/\\sqrt\{([^}]+)\}/g, "√($1)"],
-    [/\\frac\{([^}]+)\}\{([^}]+)\}/g, "($1) / ($2)"],
-  ];
-  for (const [re, rep] of symbols) {
-    out = out.replace(re, rep);
+  const src = raw.trim().replace(/^\$\$|\$\$$/g, "").replace(/^\$|\$$/g, "").replace(/^\\\[|\\\]$/g, "");
+  let i = 0;
+  const srcRef = { s: src };
+  const wrap = (t: string) => (/^[\p{L}\p{M}\p{N}.′_^\u2070-\u209f\u00b2\u00b3\u00b9\u1d00-\u1dbf]+$/u.test(t) || /^\(.*\)$/.test(t) ? t : `(${t})`);
+  // Parses a sub-expression with its own cursor (arguments are parsed recursively)
+  function parse(expr: string): string {
+    const saveSrc = srcRef.s;
+    const saveI = i;
+    srcRef.s = expr;
+    i = 0;
+    let out = "";
+    while (i < srcRef.s.length) {
+      const c = srcRef.s[i];
+      if (c === "\\") {
+        const m = /^\\([a-zA-Z]+|.)/.exec(srcRef.s.slice(i));
+        if (!m) {
+          i++;
+          continue;
+        }
+        const name = m[1];
+        i += m[0].length;
+        if (name === "\\") {
+          out += "\n";
+          optOf();
+        } else if (name === "," || name === ":" || name === ";" || name === " " || name === ">") out += " ";
+        else if (name === "!") out += "";
+        else if ("{}%$&#_|".includes(name)) out += name === "|" ? "‖" : name;
+        else if (name === "frac" || name === "dfrac" || name === "tfrac" || name === "cfrac") {
+          const num = argOf();
+          const den = argOf();
+          out += `${wrap(num)}/${wrap(den)}`;
+        } else if (name === "binom" || name === "dbinom") {
+          const n = argOf();
+          const k = argOf();
+          out += `C(${n}, ${k})`;
+        } else if (name === "sqrt") {
+          const idx = optOf();
+          const body = argOf();
+          out += `${idx ? scriptText(idx, SUP, "^") : ""}√${wrap(body)}`;
+        } else if (name === "boxed" || name === "fbox" || name === "framebox") out += `[ ${argOf()} ]`;
+        else if (name === "mathbb") {
+          const a = argOf();
+          out += Array.from(a).map((ch) => BLACKBOARD[ch] ?? ch).join("");
+        } else if (name in LATEX_ACCENTS) {
+          const a = argOf();
+          const chars = Array.from(a);
+          out += chars.length === 1 ? a + JSON.parse(`"${LATEX_ACCENTS[name]}"`) : `${name}(${a})`;
+        } else if (name === "not") {
+          const a = argOf();
+          out += a === "=" ? "≠" : a === "∈" ? "∉" : `${a}\u0338`;
+        } else if (name === "overbrace" || name === "underbrace" || name === "phantom" || name === "hphantom" || name === "vphantom") {
+          const a = argOf();
+          if (!name.endsWith("phantom")) out += a;
+        } else if (name === "begin" || name === "end") {
+          const env = argOf();
+          if (name === "begin" && /array|tabular/.test(env)) argOf();
+          if (/matrix|cases/.test(env)) out += name === "begin" ? (env === "cases" ? "{ " : "[ ") : env === "cases" ? "" : " ]";
+        } else if (name === "color" || name === "label" || name === "tag" || name === "hspace" || name === "vspace") {
+          argOf();
+        } else if (name === "textcolor") {
+          argOf();
+          out += argOf();
+        } else if (name === "stackrel" || name === "overset") {
+          const top = argOf();
+          out += `${argOf()}${scriptText(top, SUP, "^")}`;
+        } else if (name in LATEX_SYMBOLS) {
+          out += LATEX_SYMBOLS[name];
+          // Function names read better with a following space before a letter
+          if (/^[a-z]{2,}$/.test(LATEX_SYMBOLS[name]) && /[A-Za-z0-9\\(]/.test(srcRef.s[i] ?? "")) out += " ";
+        } else if (LATEX_TRANSPARENT.has(name)) {
+          while (srcRef.s[i] === " ") i++;
+          if (srcRef.s[i] === "{") out += argOf();
+        } else out += name; // unknown command: show its name
+      } else if (c === "^" || c === "_") {
+        i++;
+        const a = argOf();
+        out += scriptText(a, c === "^" ? SUP : SUB, c);
+      } else if (c === "{" || c === "}") {
+        if (c === "{") out += argOf(true);
+        else i++;
+      } else if (c === "&") {
+        out += " ";
+        i++;
+      } else if (c === "~") {
+        out += " ";
+        i++;
+      } else if (c === "'") {
+        out += "′";
+        i++;
+      } else if (c === "\n" || c === "\t" || c === "\r") {
+        out += " ";
+        i++;
+      } else if (c === "-") {
+        out += "−";
+        i++;
+      } else {
+        out += c;
+        i++;
+      }
+    }
+    srcRef.s = saveSrc;
+    i = saveI;
+    return out;
   }
-  // Superscript & subscript digits
-  const supMap: Record<string, string> = {
-    "0": "⁰", "1": "¹", "2": "²", "3": "³", "4": "⁴",
-    "5": "⁵", "6": "⁶", "7": "⁷", "8": "⁸", "9": "⁹",
-    "+": "⁺", "-": "⁻", "n": "ⁿ", "i": "ⁱ",
-  };
-  const subMap: Record<string, string> = {
-    "0": "₀", "1": "₁", "2": "₂", "3": "₃", "4": "₄",
-    "5": "₅", "6": "₆", "7": "₇", "8": "₈", "9": "₉",
-    "+": "₊", "-": "₋", "n": "ₙ", "i": "ᵢ", "x": "ₓ",
-  };
-  out = out.replace(/\^\{([^}]+)\}/g, (_, g: string) =>
-    Array.from(g).map((c) => supMap[c] ?? c).join(""),
-  );
-  out = out.replace(/\^([0-9n+-])/g, (_, c: string) => supMap[c] ?? `^${c}`);
-  out = out.replace(/_\{([^}]+)\}/g, (_, g: string) =>
-    Array.from(g).map((c) => subMap[c] ?? c).join(""),
-  );
-  out = out.replace(/_([0-9nix+-])/g, (_, c: string) => subMap[c] ?? `_${c}`);
-  return out.replace(/[{}]/g, "");
+  // Argument readers bound to the current sub-expression
+  function argOf(bracePeek = false): string {
+    const s = srcRef.s;
+    while (s[i] === " ") i++;
+    if (s[i] === "{") {
+      let depth = 0;
+      const start = i;
+      for (; i < s.length; i++) {
+        if (s[i] === "\\") {
+          i++;
+          continue;
+        }
+        if (s[i] === "{") depth++;
+        else if (s[i] === "}" && --depth === 0) {
+          const inner = s.slice(start + 1, i);
+          i++;
+          return parse(inner);
+        }
+      }
+      const inner = s.slice(start + 1);
+      i = s.length;
+      return parse(inner);
+    }
+    if (bracePeek) return "";
+    if (s[i] === "\\") {
+      const m = /^\\([a-zA-Z]+|.)/.exec(s.slice(i));
+      if (m) {
+        i += m[0].length;
+        return parse(m[0]);
+      }
+    }
+    return s[i] !== undefined ? s[i++] : "";
+  }
+  function optOf(): string | null {
+    const s = srcRef.s;
+    while (s[i] === " ") i++;
+    if (s[i] !== "[") return null;
+    const end = s.indexOf("]", i);
+    if (end < 0) return null;
+    const inner = s.slice(i + 1, end);
+    i = end + 1;
+    return parse(inner);
+  }
+  const text = parse(src);
+  return text
+    .split("\n")
+    .map((line) => line.replace(/[ \t]{2,}/g, (m) => (m.length >= 4 ? "    " : " ")).trim())
+    .join("\n")
+    .normalize("NFC");
 }

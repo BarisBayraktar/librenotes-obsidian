@@ -151,11 +151,17 @@ export type IconName =
   | "edit"
   | "presentation"
   | "spotlight"
-  | "video";
+  | "video"
+  | "shuffle"
+  | "image"
+  | "stamp";
 
 const STROKE_ATTRS = `fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round"`;
 
 const ICON_PATHS: Record<Exclude<IconName, "logo">, string> = {
+  stamp: `<path d="M9 3h6v4l-1.5 5h-3L9 7z"/><path d="M4 15h16v3H4z"/><line x1="6" y1="21" x2="18" y2="21"/>`,
+  shuffle: `<path d="M16 3h5v5"/><path d="M4 20L21 3"/><path d="M21 16v5h-5"/><path d="M15 15l6 6"/><path d="M4 4l5 5"/>`,
+  image: `<rect x="3" y="3" width="18" height="18" rx="2"/><circle cx="8.5" cy="8.5" r="1.5"/><path d="M21 15l-5-5L5 21"/>`,
   library: `<path d="M4 19.5A2.5 2.5 0 0 1 6.5 17H20"/><path d="M6.5 2H20v20H6.5A2.5 2.5 0 0 1 4 19.5v-15A2.5 2.5 0 0 1 6.5 2z"/>`,
   pages: `<rect x="3" y="3" width="7" height="7" rx="1.2"/><rect x="14" y="3" width="7" height="7" rx="1.2"/><rect x="3" y="14" width="7" height="7" rx="1.2"/><rect x="14" y="14" width="7" height="7" rx="1.2"/>`,
   bookmark: `<path d="M19 21l-7-5-7 5V5a2 2 0 0 1 2-2h10a2 2 0 0 1 2 2z"/>`,

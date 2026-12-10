@@ -179,6 +179,21 @@ export type CoverStyle =
   | "pattern-ripple"
   | "pattern-function"
   | "pattern-leaf"
+  | "astro-lensed-gold"
+  | "astro-lensed-blue"
+  | "astro-lensed-crimson"
+  | "ship-fleet-navy"
+  | "ship-fleet-gold"
+  | "ship-fleet-midnight"
+  | "ship-log-command"
+  | "ship-log-science"
+  | "ship-log-operations"
+  | "ship-console-amber"
+  | "ship-console-teal"
+  | "ship-plan-red"
+  | "ship-plan-blue"
+  | "ship-academy-crimson"
+  | "ship-academy-navy"
   | "custom";
 
 export interface PageTemplateConfig {

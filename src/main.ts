@@ -4,6 +4,7 @@
  * SPDX-License-Identifier: GPL-3.0-or-later
  */
 
+import { sanitizeMyStamps } from "./tools/Stamps";
 import { addIcon, Notice, Plugin, TFile, WorkspaceLeaf } from "obsidian";
 import { DEFAULT_SETTINGS, type LibreNotesSettings } from "./types/settings";
 import { ObsidianFileSystemAdapter } from "./notebook/FileSystemAdapter";
@@ -241,6 +242,7 @@ export default class LibreNotesPlugin extends Plugin {
       stylus: { ...DEFAULT_SETTINGS.stylus, ...(saved.stylus ?? {}) },
       defaultTemplate: { ...DEFAULT_SETTINGS.defaultTemplate, ...(saved.defaultTemplate ?? {}) },
       speechToText: { ...DEFAULT_SETTINGS.speechToText, ...(saved.speechToText ?? {}) },
+      myStamps: sanitizeMyStamps(saved.myStamps),
     };
   }
 

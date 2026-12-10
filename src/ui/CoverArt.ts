@@ -7,6 +7,7 @@
 import type { CoverStyle, NotebookCover } from "../types/notebook";
 import { escapeXml } from "../utils/sanitize";
 import { generateStemCoverArt } from "./StemCoverArt";
+import { sciFiCoverArt, sciFiCoverLabel } from "./SciFiCoverArt";
 
 export type CoverCategory =
   | "Astro & Cosmos"
@@ -23,6 +24,7 @@ export type CoverCategory =
   | "Classic Leather"
   | "Botanical & Art"
   | "Patterns"
+  | "Sci-Fi"
   | "Custom";
 
 export interface CoverCatalogItem {
@@ -167,6 +169,23 @@ export const COVER_CATALOG: CoverCatalogItem[] = [
   { style: "art-waves", label: "Seigaiha Waves", category: "Botanical & Art", bg: "#13293d", spine: "#0b1926", accent: "#7dd3fc", lightText: true },
   { style: "art-arch", label: "Terracotta Arch", category: "Botanical & Art", bg: "#efe5dc", spine: "#8c4a32", accent: "#c76d4f", lightText: false },
   { style: "art-sunburst", label: "Art Deco Sunburst", category: "Botanical & Art", bg: "#121826", spine: "#090d16", accent: "#f5c542", lightText: true },
+
+  // ─── Lensed black holes (Astro) and original sci-fi covers ──────
+  { style: "astro-lensed-gold", label: "Lensed Black Hole", category: "Astro & Cosmos", bg: "#05060a", spine: "#2a1a0c", accent: "#d9a066", lightText: true },
+  { style: "astro-lensed-blue", label: "Blue Accretion Disk", category: "Astro & Cosmos", bg: "#05060a", spine: "#0f1e3a", accent: "#7fb2ff", lightText: true },
+  { style: "astro-lensed-crimson", label: "Crimson Accretion Disk", category: "Astro & Cosmos", bg: "#05060a", spine: "#3a120c", accent: "#ff7a4d", lightText: true },
+  { style: "ship-fleet-navy", label: "Fleet Navy", category: "Sci-Fi", bg: "#1b2a4a", spine: "#0f1a33", accent: "#e5e7eb", lightText: true },
+  { style: "ship-fleet-gold", label: "Fleet Navy & Gold", category: "Sci-Fi", bg: "#1b2a4a", spine: "#0f1a33", accent: "#f3c969", lightText: true },
+  { style: "ship-fleet-midnight", label: "Fleet Midnight", category: "Sci-Fi", bg: "#15171c", spine: "#0a0b0e", accent: "#e5e7eb", lightText: true },
+  { style: "ship-log-command", label: "Captain's Log · Command", category: "Sci-Fi", bg: "#e7b416", spine: "#141414", accent: "#141414", lightText: true },
+  { style: "ship-log-science", label: "Captain's Log · Science", category: "Sci-Fi", bg: "#3b82c4", spine: "#141414", accent: "#141414", lightText: true },
+  { style: "ship-log-operations", label: "Captain's Log · Operations", category: "Sci-Fi", bg: "#c0392b", spine: "#141414", accent: "#141414", lightText: true },
+  { style: "ship-console-amber", label: "Bridge Console · Amber", category: "Sci-Fi", bg: "#0b0b0d", spine: "#1c1c20", accent: "#f7a85c", lightText: true },
+  { style: "ship-console-teal", label: "Bridge Console · Teal", category: "Sci-Fi", bg: "#0b0b0d", spine: "#1c1c20", accent: "#5fd3c6", lightText: true },
+  { style: "ship-plan-red", label: "Starship Plan · Red", category: "Sci-Fi", bg: "#b3261e", spine: "#7f1712", accent: "#e0b252", lightText: true },
+  { style: "ship-plan-blue", label: "Starship Plan · Blue", category: "Sci-Fi", bg: "#1f4e8c", spine: "#123461", accent: "#e0b252", lightText: true },
+  { style: "ship-academy-crimson", label: "Academy Seal · Crimson", category: "Sci-Fi", bg: "#1a0f10", spine: "#5e1418", accent: "#d9a85b", lightText: true },
+  { style: "ship-academy-navy", label: "Academy Seal · Navy", category: "Sci-Fi", bg: "#0e1626", spine: "#1e3a6b", accent: "#d6dde8", lightText: true },
 
   // ─── Pattern × Colour covers (white line art over any chosen colour) ────────
   { style: "pattern-topo", label: "Topography", category: "Patterns", bg: "#22c55e", spine: "#15803d", accent: "#ffffff", lightText: true },
@@ -621,7 +640,7 @@ export function generateCoverSvg(cover: NotebookCover, title?: string): string {
       break;
 
     default: {
-      const stemArt = generateStemCoverArt(cover.style, uid, bg);
+      const stemArt = sciFiCoverArt(cover.style, uid) ?? generateStemCoverArt(cover.style, uid, bg);
       art =
         stemArt ??
         `
@@ -639,7 +658,10 @@ export function generateCoverSvg(cover: NotebookCover, title?: string): string {
     cover.style === "astro-chalkboard";
 
   let labelBlock = "";
-  if (title) {
+  const sciFiLabel = title ? sciFiCoverLabel(cover.style, title) : null;
+  if (sciFiLabel) {
+    labelBlock = sciFiLabel;
+  } else if (title) {
     if (isPattern) {
       labelBlock = `<text x="26" y="222" font-family="sans-serif" font-weight="700" font-size="13" fill="#ffffff" fill-opacity="0.96" stroke="#000000" stroke-opacity="0.18" stroke-width="0.6" paint-order="stroke">${escapeXml(title.slice(0, 20))}</text>`;
     } else if (isMarbleWrap) {
@@ -660,7 +682,7 @@ export function generateCoverSvg(cover: NotebookCover, title?: string): string {
     : `<rect x="0" y="0" width="16" height="240" fill="${spine}"/>
     <line x1="16" y1="0" x2="16" y2="240" stroke="#000000" stroke-opacity="0.22" stroke-width="1.5"/>`;
 
-  return `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 180 240" width="180" height="240">
+  return `<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" viewBox="0 0 180 240" width="180" height="240">
     ${art}
     ${bindingMarkup}
     ${labelBlock}

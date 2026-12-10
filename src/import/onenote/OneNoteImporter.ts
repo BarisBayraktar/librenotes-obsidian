@@ -16,7 +16,7 @@ import type {
 } from "../../types/elements";
 import type { PageBookmark, PageOrientation } from "../../types/notebook";
 import { measureRichTextHeight, paragraphScale, paragraphsToPlainText } from "../../canvas/RichText";
-import { computeBBox } from "../../utils/math";
+import { computeBBox, simplifyStrokePoints } from "../../utils/math";
 import { generateId } from "../../utils/id";
 import { joinVaultPath } from "../../utils/sanitize";
 import {
@@ -34,6 +34,8 @@ import {
 const PT = 36;
 /** OneNote ink unit (HIMETRIC, 0.01 mm) → points. */
 const INK_PT = PT / INK_UNITS_PER_HALF_INCH;
+/** Largest deviation (points, 0.05 mm) allowed when simplifying imported ink. */
+const INK_SIMPLIFY_PT = 0.15;
 const DEFAULT_FONT_PT = 11;
 const MAX_PAGE_PT = 30000;
 
@@ -261,14 +263,20 @@ class PageBuilder {
     }
     const now = Date.now();
     for (const s of ink.strokes) {
-      const points: StrokePoint[] = s.points.map((p, i) => ({
-        x: originX + (p.x - minX) * INK_PT,
-        y: originY + (p.y - minY) * INK_PT,
-        pressure: 0.5,
-        tiltX: 0,
-        tiltY: 0,
-        timestamp: now + i,
-      }));
+      // OneNote samples the pen very densely (~200 points per stroke, millions per page). Drop
+      // points that move the line by less than INK_SIMPLIFY_PT, far below what screen or print
+      // can show; this keeps page files small enough to save, load and draw.
+      const points: StrokePoint[] = simplifyStrokePoints(
+        s.points.map((p, i) => ({
+          x: Math.round((originX + (p.x - minX) * INK_PT) * 100) / 100,
+          y: Math.round((originY + (p.y - minY) * INK_PT) * 100) / 100,
+          pressure: 0.5,
+          tiltX: 0,
+          tiltY: 0,
+          timestamp: now + i,
+        })),
+        INK_SIMPLIFY_PT,
+      );
       const width = Math.max(0.5, Math.min(60, s.width * INK_PT));
       const opacity = s.highlighter ? 0.45 : Math.max(0.1, 1 - s.transparency / 255);
       const bbox = computeBBox(points, width * 1.5);
