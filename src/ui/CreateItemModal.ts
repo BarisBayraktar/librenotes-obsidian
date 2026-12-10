@@ -161,7 +161,8 @@ export class CreateItemModal extends Modal {
   private topic = "";
   private lectureDate = new Date().toISOString().slice(0, 10);
   private lectureSource: "blank" | "file" = "blank";
-  private lectureFile?: File;
+  /** Read as soon as it is picked: a File read later can fail once the original moves or access lapses */
+  private lectureFile?: { name: string; bytes: Uint8Array };
 
   // Folder
   private folderName = "";
@@ -715,13 +716,18 @@ export class CreateItemModal extends Modal {
       const input = pickBtn.createEl("input", {
         attr: { type: "file", accept: ".pdf,application/pdf,image/png,image/jpeg,image/webp,.odp,.odt,.docx,.md,.markdown,.tex,.epub" },
       });
-      input.addEventListener("change", () => {
+      input.addEventListener("change", () => void (async () => {
         const f = input.files?.[0];
         if (!f) return;
-        this.lectureFile = f;
+        try {
+          this.lectureFile = { name: f.name, bytes: new Uint8Array(await f.arrayBuffer()) };
+        } catch {
+          new Notice(`Could not read "${f.name}". It may have been moved, or LibreNotes was not allowed to open it; choose it again.`);
+          return;
+        }
         if (!this.topic.trim()) this.topic = f.name.replace(/\.[^.]+$/, "");
         this.render();
-      });
+      })());
       fileField.createDiv({
         cls: "ln-create-hint",
         text: "PDF, LibreOffice slides (.odp), documents (.odt, .docx), Markdown, LaTeX or a picture: it comes in as pages you can write on. PowerPoint or Keynote? Save as PDF or .odp first.",
@@ -915,8 +921,7 @@ export class CreateItemModal extends Modal {
   /** Lecture started from slides/handout: imported like any PDF or picture, then named and tagged. */
   private async createLectureFromFile(): Promise<void> {
     const file = this.lectureFile!;
-    const bytes = new Uint8Array(await file.arrayBuffer());
-    const report = await new ArchiveImporter().importFile(this.plugin.store, this.plugin.fsAdapter, file.name, bytes, this.folder);
+    const report = await new ArchiveImporter().importFile(this.plugin.store, this.plugin.fsAdapter, file.name, file.bytes, this.folder);
     const loaded = report.notebook;
     const meta = loaded.handle.metadata;
     meta.title = this.lectureTitle();
