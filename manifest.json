@@ -1,10 +1,10 @@
 {
   "id": "librenotes",
   "name": "LibreNotes",
-  "version": "0.1.0",
+  "version": "0.1.2",
   "minAppVersion": "1.5.0",
   "description": "Create handwritten notebooks with stylus input, PDF annotation, synchronized audio, offline handwriting recognition, and Markdown note linking.",
   "author": "Barış Bayraktar",
-  "authorUrl": "https://github.com/BarisBayraktar/librenotes-obsidian",
+  "authorUrl": "https://github.com/BarisBayraktar",
   "isDesktopOnly": false
 }
