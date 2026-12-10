@@ -13,7 +13,7 @@ Noteshelf + Notability + OneNote — rebuilt as a free/libre, cross-platform Obs
 
 - **Repository:** [https://codefloe.com/BarisBayraktar/librenotes-obsidian](https://codefloe.com/BarisBayraktar/librenotes-obsidian)
 - **Plugin ID:** `librenotes`
-- **Platforms:** Desktop (Linux, Windows, macOS) & Mobile/Tablet (Android / Samsung Galaxy Tab + S Pen, iPadOS)
+- **Platforms:** Desktop & Mobile/Tablet
 
 ---
 
