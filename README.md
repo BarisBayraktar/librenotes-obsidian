@@ -31,7 +31,8 @@ Noteshelf + Notability + OneNote — rebuilt as a free/libre, cross-platform Obs
 
 ### Notebook Library & Galaxy of Covers
 - **Noteshelf-inspired bookshelf & list view** with nested folders/subfolders, Favorites, Recents, Tags, and Recoverable Trash.
-- **Astro & Cosmos Cover Pack** (8 original procedural vector covers: *Carina Nebula*, *Star Chart & Orion*, *Event Horizon*, *Ringed Saturn*, *Total Solar Eclipse*, *Milky Way Ridge*, *Cosmic Latte Stars*, and *H-R Diagram*).
+- **Astro & Cosmos Cover Pack** (15 original procedural vector covers including *Carina Nebula*, *Star Chart & Orion*, *Event Horizon*, *Ringed Saturn*, *Total Solar Eclipse*, *Milky Way*, *Hubble Ultra Deep Field*, *Cosmic Pillars Nebula*, *Astrophysics Chalkboard*, and *Active Galactic Nucleus*).
+- **STEM & Programming Cover Packs** (29 original vector covers across **Programming**, **Math**, **Physics**, **Chemistry**, and **Biology**: *GNU/Linux Libre*, *Linux Terminal*, *Git Branch Graph*, *PCB Circuit Board*, *Schrödinger's Cat*, *Feynman Diagram*, *Einstein & Relativity*, *Maxwell's Equations*, *Quantum Mechanics*, *Calculus*, *Golden Ratio*, *Euler's Identity*, *Organic Benzene*, *Periodic Table*, *DNA Double Helix*, *Neuroscience*, and more).
 - **Composition, Band, Horizon, Grids, Gradients, Classic Leather, and Custom Covers** (pick custom cover + spine colors or upload any custom cover image stored locally in your vault).
 
 ### Stylus, Samsung S Pen, Wacom Pen & Multi-Layered Palm Rejection
@@ -41,6 +42,8 @@ Noteshelf + Notability + OneNote — rebuilt as a free/libre, cross-platform Obs
   3. Touch contact radius filter (rejects large palm/heel blobs).
   4. Pen-only ink mode (finger touches route smoothly to pan, pinch-to-zoom, 2-finger tap undo, and 3-finger tap redo).
 - **Samsung S Pen:** High-Hz `getCoalescedEvents()` sampling, hover cursor ring, pressure + tilt, and side barrel button hold/toggle for Eraser or Lasso.
+  - **Hold-to-erase (Android):** hold the side button and move over ink — the hover ring turns red while the eraser is active. It works both when you press the button while the nib is on the glass and when you press it first and then touch down.
+  - **Known limitation — short delay when the nib touches with the button held:** while hovering, the eraser responds immediately, but when the nib touches the glass with the side button held, erasing starts after roughly a second. Android's WebView turns the S Pen button into a long-press "right click" and sends Obsidian no pen events until it has fired; native apps (e.g. Samsung Notes, Noteshelf) are not affected, and an Obsidian plugin cannot bypass it. A quick swipe across a word still clears it, since erasing resumes along the path once events arrive.
 - **Wacom Pen (Intuos / Cintiq / One / EMR / AES):** Automatic **flipped tail eraser** (`button === 5` / `buttons & 32`), configurable primary & secondary barrel buttons, tilt + barrel twist calligraphy awareness, and live hover ring.
 
 ### Pens, Brushes, Highlighters & OneNote Special Effect Inks

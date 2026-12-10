@@ -117,9 +117,61 @@ describe("PDF Export & Import, SVG Export, Markdown Export & Multi-Format Archiv
     ).rejects.toThrow(/Invalid or corrupted ZIP/i);
   });
 
-  it("renders all Astro, Composition, Band, Horizon, and Custom covers & stickers as valid SVG", () => {
-    expect(COVER_CATALOG.filter((c) => c.category === "Astro & Cosmos").length).toBeGreaterThanOrEqual(8);
+  it("keeps nested .librenote pages with the same basename instead of overwriting one", async () => {
+    const fs = new InMemoryFileSystemAdapter();
+    const store = new NotebookStore(fs, "Notebooks");
+    const src = await store.createNotebook({ title: "Dup Source", initialPageCount: 2 });
+    const archiver = new ArchiveImporter();
+    const pageJson = (p: (typeof src.pages)[number]) => strToU8(JSON.stringify(p));
+    const zip = zipSync({
+      "notebook.json": strToU8(JSON.stringify(src.handle.metadata)),
+      "pages/a/page.ink": pageJson(src.pages[0]),
+      "pages/b/page.ink": pageJson(src.pages[1]),
+    });
+    const report = await archiver.importFile(store, fs, "Dup.librenote", zip);
+    expect(report.importedPages).toBe(2);
+    const fileNames = Object.values(report.notebook.handle.metadata.pageFiles);
+    expect(new Set(fileNames).size).toBe(2);
+    for (const name of fileNames) {
+      expect(await fs.exists(`${report.notebook.handle.dirPath}/pages/${name}`)).toBe(true);
+    }
+  });
+
+  it("rejects archives whose declared uncompressed size exceeds the safety limit (zip bomb guard)", async () => {
+    const fs = new InMemoryFileSystemAdapter();
+    const store = new NotebookStore(fs, "Notebooks");
+    // Stored (level 0) entry: fflate's own 1032:1 deflate-ratio check doesn't apply, so only our cap guards it.
+    const zip = zipSync({ "lecture.pdf": strToU8("tiny") }, { level: 0 });
+    // Patch the central-directory "uncompressed size" field to claim ~2 GB.
+    for (let i = 0; i < zip.length - 4; i++) {
+      if (zip[i] === 0x50 && zip[i + 1] === 0x4b && zip[i + 2] === 0x01 && zip[i + 3] === 0x02) {
+        new DataView(zip.buffer, zip.byteOffset).setUint32(i + 24, 0x7fffffff, true);
+        break;
+      }
+    }
+    await expect(new ArchiveImporter().importFile(store, fs, "Bomb.noteshelf", zip)).rejects.toThrow(
+      /too large to import safely/i,
+    );
+  });
+
+  it("renders all Astro, Programming, Math, Physics, Chemistry, Biology, and Custom covers & stickers as valid SVG", () => {
+    const astroCovers = COVER_CATALOG.filter((c) => c.category === "Astro & Cosmos");
+    expect(astroCovers.length).toBeGreaterThanOrEqual(15);
+    expect(astroCovers.some((c) => c.style === "astro-milkyway-core")).toBe(true);
+    expect(astroCovers.some((c) => c.style === "astro-hubble-udf")).toBe(true);
+    expect(astroCovers.some((c) => c.style === "astro-mystic-nebula")).toBe(true);
+    expect(astroCovers.some((c) => c.style === "astro-chalkboard")).toBe(true);
+    expect(astroCovers.some((c) => c.style === "astro-agn")).toBe(true);
+    expect(COVER_CATALOG.filter((c) => c.category === "Programming").length).toBeGreaterThanOrEqual(7);
+    expect(COVER_CATALOG.filter((c) => c.category === "Math").length).toBeGreaterThanOrEqual(5);
+    expect(COVER_CATALOG.filter((c) => c.category === "Physics").length).toBeGreaterThanOrEqual(7);
+    expect(COVER_CATALOG.filter((c) => c.category === "Chemistry").length).toBeGreaterThanOrEqual(5);
+    expect(COVER_CATALOG.filter((c) => c.category === "Biology").length).toBeGreaterThanOrEqual(5);
+    const seenUids = new Set<string>();
     for (const item of COVER_CATALOG) {
+      const uid = `cv_${item.style.replace(/[^a-z0-9]/gi, "")}`;
+      expect(seenUids.has(uid)).toBe(false);
+      seenUids.add(uid);
       const svg = generateCoverSvg({ style: item.style, accentColor: item.accent }, "Test");
       expect(svg).toContain("<svg");
       expect(svg).toContain("</svg>");

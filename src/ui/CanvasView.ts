@@ -137,6 +137,9 @@ export class CanvasView extends ItemView {
   private spenDebugLog: string[] = [];
   private spenLastLogMs: number | null = null;
   private spenSkippedSamples = 0;
+  private spenLastWinLine = "";
+  /** Last time a mouse-typed event was taken as the S Pen with its side button held (Samsung). */
+  private lastPenButtonMouseMs = -Infinity;
   private spenLastSignature = "";
   /** Last StylusInputManager toggle version shown to the user (S Pen button click feedback). */
   private stylusToggleSeen = 0;
@@ -362,7 +365,13 @@ export class CanvasView extends ItemView {
     this.registerDomEvent(window, "resize", () => this.resizeCanvas());
     // Stylus debugger: record where press events land window-wide (capture phase), to spot a
     // platform redirecting S Pen contacts away from the canvas. No-op unless the debugger is on.
-    for (const type of ["pointerdown", "touchstart", "mousedown", "contextmenu", "selectstart"] as const) {
+    // Move/up types too, so a copied log shows whether Android delivers the button-held pen as
+    // mouse/touch events while its pen stream is silent (the ~1s delay before erasing starts).
+    for (const type of [
+      "pointerdown", "touchstart", "mousedown", "contextmenu", "selectstart",
+      "pointermove", "pointerup", "pointercancel", "mousemove", "mouseup", "auxclick",
+      "touchmove", "touchend", "touchcancel",
+    ] as const) {
       this.registerDomEvent(window, type, (ev: Event) => this.logWindowEventForStylusDebug(ev), { capture: true });
     }
     // Samsung S Pen: pressing the side button while hovering makes Android fire a mouse `contextmenu`
@@ -2854,6 +2863,33 @@ export class CanvasView extends ItemView {
     this.scheduleRender();
   }
 
+  /**
+   * Samsung S Pen on Android: Android turns the side button into a secondary-click, and may deliver
+   * the held pen as mouse-typed pointer events (buttons & 2) while the pen stream is silent. Such an
+   * event right after pen activity on this canvas is the pen, not a mouse (Android only).
+   */
+  private isPenButtonAsMouse(sample: NormalizedPointerInput): boolean {
+    if (!this.stylusManager.isZeroPressureBarrelQuirkEnabled()) return false;
+    if (sample.pointerType !== "mouse" || (sample.buttons & 2) === 0) return false;
+    const now = Date.now();
+    return (
+      now - this.stylusManager.getLastPenActivityMs() <= PEN_CONTEXTMENU_WINDOW_MS ||
+      now - this.lastPenButtonMouseMs <= 300
+    );
+  }
+
+  private handlePenButtonAsMouse(page: PageData, samples: NormalizedPointerInput[]): void {
+    this.lastPenButtonMouseMs = Date.now();
+    if (this.isStylusDebugEnabled() && this.stylusManager.isBarrelDragActive() === false) {
+      this.pushSpenDebugLine("mouse(btn2) → treated as S Pen button held");
+    }
+    this.stylusManager.noteHoverBarrelContextMenu();
+    if (!this.stylusManager.isBarrelDragActive()) return; // only "eraser-hold" erases this way
+    const asPen = samples.map((s) => ({ ...s, pointerType: "pen" }));
+    this.applyBarrelDragErase(page, asPen);
+    this.scheduleRender();
+  }
+
   private swallowHoverBarrelContextMenu(ev: MouseEvent): void {
     if (!this.canvasEl || ev.target === this.canvasEl) return; // the canvas listener handles its own
     // Android may send pointerleave just before this event, so go by recent pen activity on this canvas
@@ -2890,6 +2926,11 @@ export class CanvasView extends ItemView {
     if (!page || !this.canvasEl) return;
 
     const sample = this.stylusManager.extractSingleSample(ev);
+    if (this.isPenButtonAsMouse(sample)) {
+      ev.preventDefault(); // never pan: this "mouse" is the S Pen with its side button held
+      this.handlePenButtonAsMouse(page, [sample]);
+      return;
+    }
     try {
       this.handlePointerDown(ev, sample, page);
     } finally {
@@ -3170,6 +3211,10 @@ export class CanvasView extends ItemView {
 
     const samples = this.stylusManager.extractSamples(ev);
     const latest = samples[samples.length - 1];
+    if (this.isPenButtonAsMouse(latest)) {
+      this.handlePenButtonAsMouse(page, samples);
+      return;
+    }
     try {
       this.handlePointerMove(ev, page, samples, latest);
     } finally {
@@ -5183,7 +5228,10 @@ export class CanvasView extends ItemView {
 
   private logWindowEventForStylusDebug(ev: Event): void {
     if (!this.isStylusDebugEnabled() || !this.spenDebugEl) return;
-    if (ev.target === this.canvasEl && ev.type === "pointerdown") return; // already logged as "down"
+    const onCanvas = ev.target === this.canvasEl;
+    const isPointer = typeof PointerEvent !== "undefined" && ev instanceof PointerEvent;
+    // Pen pointer events on the canvas are already logged by the canvas handlers
+    if (onCanvas && isPointer && (ev.type === "pointerdown" || (ev as PointerEvent).pointerType === "pen")) return;
     const target = ev.target as HTMLElement | null;
     const where = target
       ? `${target.tagName?.toLowerCase() ?? "?"}${target.classList?.length ? "." + target.classList[0] : ""}`
@@ -5191,13 +5239,20 @@ export class CanvasView extends ItemView {
     let detail = "";
     if (typeof PointerEvent !== "undefined" && ev instanceof PointerEvent) {
       detail = ` type=${ev.pointerType} btn=${ev.button} btns=${ev.buttons} p=${ev.pressure.toFixed(2)} w=${Math.round(ev.width)}`;
-    } else if (typeof TouchEvent !== "undefined" && ev instanceof TouchEvent && ev.touches.length > 0) {
-      const t = ev.touches[0] as Touch & { touchType?: string };
+    } else if (typeof TouchEvent !== "undefined" && ev instanceof TouchEvent && (ev.touches.length > 0 || ev.changedTouches.length > 0)) {
+      const t = (ev.touches[0] ?? ev.changedTouches[0]) as Touch & { touchType?: string };
       detail = ` touches=${ev.touches.length} force=${(t.force ?? 0).toFixed(2)} r=${Math.round(t.radiusX ?? 0)}${t.touchType ? " kind=" + t.touchType : ""}`;
     } else if (ev instanceof MouseEvent) {
       detail = ` btn=${ev.button} btns=${ev.buttons}`;
     }
-    this.pushSpenDebugLine(`win:${ev.type.padEnd(11)} @${where}${detail}`);
+    const line = `win:${ev.type.padEnd(11)} @${where}${detail}`;
+    // High-rate move events: collapse repeats into the next line's (×N same) count
+    if (ev.type.endsWith("move") && line === this.spenLastWinLine) {
+      this.spenSkippedSamples++;
+      return;
+    }
+    this.spenLastWinLine = line;
+    this.pushSpenDebugLine(line);
   }
 
   private isStylusDebugEnabled(): boolean {

@@ -6,9 +6,15 @@
 
 import type { CoverStyle, NotebookCover } from "../types/notebook";
 import { escapeXml } from "../utils/sanitize";
+import { generateStemCoverArt } from "./StemCoverArt";
 
 export type CoverCategory =
   | "Astro & Cosmos"
+  | "Programming"
+  | "Math"
+  | "Physics"
+  | "Chemistry"
+  | "Biology"
   | "Marble"
   | "Composition"
   | "Band"
@@ -40,6 +46,50 @@ export const COVER_CATALOG: CoverCatalogItem[] = [
   { style: "astro-hr-diagram", label: "H-R Diagram", category: "Astro & Cosmos", bg: "#0f172a", spine: "#1e293b", accent: "#f472b6", lightText: true },
   { style: "astro-lunar-phases", label: "Lunar Phases", category: "Astro & Cosmos", bg: "#0b1020", spine: "#1e293b", accent: "#e2e8f0", lightText: true },
   { style: "astro-red-giant", label: "Crimson Supernova", category: "Astro & Cosmos", bg: "#120409", spine: "#4c0519", accent: "#fb7185", lightText: true },
+  { style: "astro-milkyway-core", label: "Milky Way", category: "Astro & Cosmos", bg: "#060a14", spine: "#5c1024", accent: "#9f1239", lightText: true },
+  { style: "astro-hubble-udf", label: "Hubble Ultra Deep Field", category: "Astro & Cosmos", bg: "#04060d", spine: "#161b2e", accent: "#fbbf24", lightText: false },
+  { style: "astro-mystic-nebula", label: "Cosmic Pillars Nebula", category: "Astro & Cosmos", bg: "#130b14", spine: "#1c1218", accent: "#60a5fa", lightText: false },
+  { style: "astro-chalkboard", label: "Astrophysics Chalkboard", category: "Astro & Cosmos", bg: "#181a20", spine: "#111318", accent: "#e2e8f0", lightText: true },
+  { style: "astro-agn", label: "Active Galactic Nucleus", category: "Astro & Cosmos", bg: "#05060f", spine: "#312e81", accent: "#38bdf8", lightText: true },
+
+  // ─── Programming Pack ─────────────────────────────────────────────────────
+  { style: "code-gnu-linux", label: "GNU/Linux Libre", category: "Programming", bg: "#f6f1e4", spine: "#7f1d1d", accent: "#991b1b", lightText: false },
+  { style: "code-terminal", label: "Linux Terminal", category: "Programming", bg: "#0d1117", spine: "#15803d", accent: "#4ade80", lightText: true },
+  { style: "code-git-graph", label: "Git Branch Graph", category: "Programming", bg: "#0f172a", spine: "#c2410c", accent: "#fb923c", lightText: true },
+  { style: "code-circuit", label: "PCB Circuit Board", category: "Programming", bg: "#0a3628", spine: "#b45309", accent: "#fbbf24", lightText: true },
+  { style: "code-syntax-dark", label: "Syntax Highlighted", category: "Programming", bg: "#181825", spine: "#5b21b6", accent: "#c084fc", lightText: true },
+  { style: "code-matrix-binary", label: "Binary Matrix", category: "Programming", bg: "#04100a", spine: "#064e3b", accent: "#10b981", lightText: true },
+  { style: "code-algorithms", label: "Algorithms & Graphs", category: "Programming", bg: "#0c192c", spine: "#0369a1", accent: "#38bdf8", lightText: true },
+
+  // ─── Math Pack ────────────────────────────────────────────────────────────
+  { style: "math-calculus", label: "Calculus & Integrals", category: "Math", bg: "#111827", spine: "#3730a3", accent: "#818cf8", lightText: true },
+  { style: "math-golden-spiral", label: "Golden Ratio & Fibonacci", category: "Math", bg: "#faf5e8", spine: "#92400e", accent: "#b45309", lightText: false },
+  { style: "math-euler-complex", label: "Euler & Complex Plane", category: "Math", bg: "#0a1329", spine: "#9f1239", accent: "#fb7185", lightText: true },
+  { style: "math-topology", label: "Topology & Torus", category: "Math", bg: "#160e24", spine: "#6d28d9", accent: "#a78bfa", lightText: true },
+  { style: "math-linear-algebra", label: "Linear Algebra", category: "Math", bg: "#eef2ec", spine: "#115e59", accent: "#0f766e", lightText: false },
+
+  // ─── Physics Pack ─────────────────────────────────────────────────────────
+  { style: "phys-schrodinger-cat", label: "Schrödinger's Cat", category: "Physics", bg: "#0b0d1f", spine: "#5b21b6", accent: "#38bdf8", lightText: true },
+  { style: "phys-feynman", label: "Feynman Diagram", category: "Physics", bg: "#f8f4ea", spine: "#1e3a5f", accent: "#b91c1c", lightText: false },
+  { style: "phys-relativity", label: "Einstein & Relativity", category: "Physics", bg: "#0c0f1a", spine: "#b45309", accent: "#fbbf24", lightText: true },
+  { style: "phys-maxwell", label: "Maxwell's Equations", category: "Physics", bg: "#0b1222", spine: "#0369a1", accent: "#fde68a", lightText: true },
+  { style: "phys-quantum-atom", label: "Quantum Mechanics", category: "Physics", bg: "#090d1f", spine: "#0e7490", accent: "#22d3ee", lightText: true },
+  { style: "phys-em-waves", label: "Electromagnetic Waves", category: "Physics", bg: "#0b1528", spine: "#be123c", accent: "#fb7185", lightText: true },
+  { style: "phys-prism-optics", label: "Prism & Spectrum", category: "Physics", bg: "#09090d", spine: "#27272a", accent: "#e2e8f0", lightText: true },
+
+  // ─── Chemistry Pack ───────────────────────────────────────────────────────
+  { style: "chem-organic-hex", label: "Organic Benzene Ring", category: "Chemistry", bg: "#071c22", spine: "#0f766e", accent: "#2dd4bf", lightText: true },
+  { style: "chem-periodic", label: "Periodic Table", category: "Chemistry", bg: "#f4f7f9", spine: "#1d4ed8", accent: "#2563eb", lightText: false },
+  { style: "chem-flask-lab", label: "Analytical Lab Glass", category: "Chemistry", bg: "#0f172a", spine: "#4f46e5", accent: "#22d3ee", lightText: true },
+  { style: "chem-molecular-3d", label: "Molecular Geometry", category: "Chemistry", bg: "#17141d", spine: "#9f1239", accent: "#fda4af", lightText: true },
+  { style: "chem-crystal-lattice", label: "Crystal & Thermo", category: "Chemistry", bg: "#1a0b12", spine: "#7f1d1d", accent: "#fde68a", lightText: true },
+
+  // ─── Biology Pack ─────────────────────────────────────────────────────────
+  { style: "bio-dna-helix", label: "DNA Double Helix", category: "Biology", bg: "#071524", spine: "#0d9488", accent: "#22d3ee", lightText: true },
+  { style: "bio-cell-microscopy", label: "Cell & Organelles", category: "Biology", bg: "#edf6f1", spine: "#15803d", accent: "#16a34a", lightText: false },
+  { style: "bio-neuron-synapse", label: "Neuroscience & Synapse", category: "Biology", bg: "#0b0c1e", spine: "#7e22ce", accent: "#c084fc", lightText: true },
+  { style: "bio-botany-leaf", label: "Botanical Anatomy", category: "Biology", bg: "#f4efe2", spine: "#166534", accent: "#15803d", lightText: false },
+  { style: "bio-microbiome", label: "Microbiology & Phage", category: "Biology", bg: "#0a1c1c", spine: "#b45309", accent: "#2dd4bf", lightText: true },
 
   // ─── Noteshelf-Style Composition Pack ─────────────────────────────────────
   { style: "composition-cobalt", label: "Cobalt Composition", category: "Composition", bg: "#4a78c2", spine: "#2e5494", accent: "#ffffff", lightText: false },
@@ -310,6 +360,22 @@ export function generateCoverSvg(cover: NotebookCover, title?: string): string {
       `;
       break;
 
+    case "astro-milkyway-core":
+      art = milkyWayCoreSvg(uid, bg);
+      break;
+
+    case "astro-hubble-udf":
+      art = hubbleDeepFieldSvg(uid, bg);
+      break;
+
+    case "astro-mystic-nebula":
+      art = mysticNebulaSvg(uid, bg);
+      break;
+
+    case "astro-chalkboard":
+      art = astroChalkboardSvg(uid, bg);
+      break;
+
     case "marble-coral":
     case "marble-obsidian":
     case "marble-sage":
@@ -524,25 +590,47 @@ export function generateCoverSvg(cover: NotebookCover, title?: string): string {
       `;
       break;
 
-    default:
-      art = `
+    default: {
+      const stemArt = generateStemCoverArt(cover.style, uid, bg);
+      art =
+        stemArt ??
+        `
         <rect width="180" height="240" fill="${bg}"/>
         ${cover.style === "blueprint-grid" ? coverGridLinesSvg("#93c5fd", 0.25) : ""}
       `;
       break;
+    }
   }
 
   const isMarbleWrap = cover.style.startsWith("marble-");
-  const labelBlock = title
-    ? isMarbleWrap
-      ? `<text x="118" y="102" text-anchor="middle" font-family="sans-serif" font-weight="700" font-size="11.5" fill="#1e293b">${escapeXml(title.slice(0, 18))}</text>`
-      : `<text x="98" y="34" text-anchor="middle" font-family="sans-serif" font-weight="700" font-size="11" fill="${item.lightText ? "#f8fafc" : "#1e293b"}">${escapeXml(title.slice(0, 18))}</text>`
-    : "";
+  const isSpiralCover =
+    cover.style === "astro-hubble-udf" ||
+    cover.style === "astro-mystic-nebula" ||
+    cover.style === "astro-chalkboard";
+
+  let labelBlock = "";
+  if (title) {
+    if (isMarbleWrap) {
+      labelBlock = `<text x="118" y="102" text-anchor="middle" font-family="sans-serif" font-weight="700" font-size="11.5" fill="#1e293b">${escapeXml(title.slice(0, 18))}</text>`;
+    } else if (cover.style === "astro-hubble-udf") {
+      labelBlock = `<text x="102" y="67" text-anchor="middle" font-family="sans-serif" font-weight="700" font-size="11" fill="#090d16">${escapeXml(title.slice(0, 18))}</text>`;
+    } else if (cover.style === "astro-mystic-nebula") {
+      labelBlock = `<text x="102" y="177" text-anchor="middle" font-family="sans-serif" font-weight="700" font-size="11" fill="#090d16">${escapeXml(title.slice(0, 18))}</text>`;
+    } else if (cover.style === "astro-chalkboard") {
+      labelBlock = `<text x="102" y="34" text-anchor="middle" font-family="sans-serif" font-weight="700" font-size="11" fill="#f1f5f9">${escapeXml(title.slice(0, 18))}</text>`;
+    } else {
+      labelBlock = `<text x="98" y="34" text-anchor="middle" font-family="sans-serif" font-weight="700" font-size="11" fill="${item.lightText ? "#f8fafc" : "#1e293b"}">${escapeXml(title.slice(0, 18))}</text>`;
+    }
+  }
+
+  const bindingMarkup = isSpiralCover
+    ? spiralBindingSvg()
+    : `<rect x="0" y="0" width="16" height="240" fill="${spine}"/>
+    <line x1="16" y1="0" x2="16" y2="240" stroke="#000000" stroke-opacity="0.22" stroke-width="1.5"/>`;
 
   return `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 180 240" width="180" height="240">
     ${art}
-    <rect x="0" y="0" width="16" height="240" fill="${spine}"/>
-    <line x1="16" y1="0" x2="16" y2="240" stroke="#000000" stroke-opacity="0.22" stroke-width="1.5"/>
+    ${bindingMarkup}
     ${labelBlock}
   </svg>`;
 }
@@ -633,4 +721,723 @@ function coverGridLinesSvg(color: string, opacity: number): string {
     lines.push(`<line x1="16" y1="${y}" x2="180" y2="${y}" stroke="${color}" stroke-opacity="${opacity}" stroke-width="0.7"/>`);
   }
   return lines.join("");
+}
+
+function milkyWayCoreSvg(uid: string, bg: string): string {
+  // Deterministic PRNG for realistic astrophotographic star & dust distribution
+  let seed = 133791;
+  const rand = (): number => {
+    seed = (seed * 1664525 + 1013904223) >>> 0;
+    return seed / 4294967296;
+  };
+
+  // Spine of the Milky Way sweeping diagonally from bottom-left (24, 232) to top-right (166, 8)
+  const spinePoint = (t: number): { x: number; y: number } => {
+    const x = 24 + t * 142 + Math.sin(t * Math.PI * 1.45) * 6;
+    const y = 234 - t * 226 + Math.cos(t * Math.PI * 1.15) * 3.5;
+    return { x, y };
+  };
+
+  // 1. Soft, feather-edged outer galactic haze (no hard-edged paths)
+  const outerHaze: string[] = [];
+  for (let i = 0; i <= 14; i++) {
+    const t = i / 14;
+    const p = spinePoint(t);
+    const rx = (34 + Math.sin(t * Math.PI) * 18 + (t > 0.55 ? 10 : 0)).toFixed(1);
+    const ry = (18 + Math.sin(t * Math.PI) * 10 + (t > 0.55 ? 6 : 0)).toFixed(1);
+    const grad = t > 0.58 && t < 0.9 ? `${uid}dustWarm` : `${uid}outerBlue`;
+    const op = (0.38 + Math.sin(t * Math.PI) * 0.2).toFixed(2);
+    outerHaze.push(
+      `<ellipse cx="${p.x.toFixed(1)}" cy="${p.y.toFixed(1)}" rx="${rx}" ry="${ry}" fill="url(#${grad})" fill-opacity="${op}" transform="rotate(-56 ${p.x.toFixed(1)} ${p.y.toFixed(1)})"/>`,
+    );
+  }
+
+  // 2. Sculpted luminous star clouds & warm golden-amber Sagittarius core
+  const clouds: string[] = [];
+  const cloudNodes: Array<{ t: number; offX: number; offY: number; rx: number; ry: number; rot: number; grad: string; op: number }> = [
+    // Lower-left Carina / Vela silver-violet star clouds
+    { t: 0.07, offX: -3, offY: 2, rx: 24, ry: 12, rot: -55, grad: `${uid}silver`, op: 0.42 },
+    { t: 0.16, offX: 2, offY: -2, rx: 30, ry: 14, rot: -57, grad: `${uid}silver`, op: 0.48 },
+    { t: 0.24, offX: -4, offY: 4, rx: 28, ry: 15, rot: -52, grad: `${uid}dustWarm`, op: 0.4 },
+    { t: 0.34, offX: 3, offY: -2, rx: 32, ry: 14, rot: -56, grad: `${uid}silver`, op: 0.46 },
+    // Mid-band Scutum / Norma star clouds
+    { t: 0.46, offX: -5, offY: 1, rx: 34, ry: 15, rot: -55, grad: `${uid}silver`, op: 0.54 },
+    { t: 0.55, offX: 7, offY: 5, rx: 32, ry: 16, rot: -53, grad: `${uid}dustWarm`, op: 0.52 },
+    // Upper-right Sagittarius Galactic Core (warm golden-amber-bronze clouds)
+    { t: 0.67, offX: -7, offY: -3, rx: 38, ry: 18, rot: -56, grad: `${uid}coreGold`, op: 0.8 },
+    { t: 0.75, offX: -6, offY: -5, rx: 28, ry: 13, rot: -53, grad: `${uid}coreBright`, op: 0.9 },
+    { t: 0.72, offX: 16, offY: 9, rx: 32, ry: 16, rot: -48, grad: `${uid}coreBronze`, op: 0.78 },
+    { t: 0.83, offX: 10, offY: 6, rx: 34, ry: 16, rot: -52, grad: `${uid}coreBronze`, op: 0.66 },
+    { t: 0.87, offX: -6, offY: -3, rx: 26, ry: 12, rot: -56, grad: `${uid}silver`, op: 0.55 },
+    { t: 0.96, offX: 3, offY: 2, rx: 26, ry: 13, rot: -55, grad: `${uid}dustWarm`, op: 0.44 },
+  ];
+
+  for (const c of cloudNodes) {
+    const p = spinePoint(c.t);
+    const cx = (p.x + c.offX).toFixed(1);
+    const cy = (p.y + c.offY).toFixed(1);
+    clouds.push(
+      `<ellipse cx="${cx}" cy="${cy}" rx="${c.rx}" ry="${c.ry}" fill="url(#${c.grad})" fill-opacity="${c.op}" transform="rotate(${c.rot} ${cx} ${cy})"/>`,
+    );
+  }
+
+  // 3. Organic dark Great Rift dust lanes weaving irregularly through the bright core
+  const riftBlobs: Array<[number, number, number, number, number, number]> = [
+    [156, 40, 22, 8.5, -48, 0.56],
+    [144, 58, 24, 9.0, -45, 0.64],
+    [136, 76, 20, 8.2, -56, 0.62],
+    [122, 92, 22, 7.8, -58, 0.54],
+    [104, 114, 21, 7.0, -52, 0.48],
+    [88, 138, 19, 6.4, -56, 0.44],
+    [70, 166, 18, 5.8, -54, 0.4],
+    [54, 192, 16, 5.2, -55, 0.36],
+    // Side branching dark dust filaments flanking the Sagittarius core
+    [152, 72, 16, 6.8, -36, 0.58],
+    [128, 84, 13, 5.6, -66, 0.46],
+    [114, 62, 11, 4.4, -44, 0.38],
+  ];
+  const darkRift = riftBlobs
+    .map(
+      ([cx, cy, rx, ry, rot, op]) =>
+        `<ellipse cx="${cx}" cy="${cy}" rx="${rx}" ry="${ry}" fill="url(#${uid}rift)" fill-opacity="${op}" transform="rotate(${rot} ${cx} ${cy})"/>`,
+    )
+    .join("");
+
+  // 4. Fine astrophotography starfield: crisp micro-stars across sky + dense Milky Way star clouds
+  const stars: string[] = [];
+  const skyStarPalette = ["#ffffff", "#e2e8f0", "#bfdbfe", "#fef3c7", "#cbd5e1", "#fde68a"];
+
+  // Full-sky pinprick stars
+  for (let i = 0; i < 310; i++) {
+    const x = 20 + rand() * 158;
+    const y = 3 + rand() * 234;
+    const r = 0.2 + Math.pow(rand(), 3.6) * 0.68;
+    const op = (0.2 + rand() * 0.72).toFixed(2);
+    const col = skyStarPalette[Math.floor(rand() * skyStarPalette.length)];
+    stars.push(`<circle cx="${x.toFixed(1)}" cy="${y.toFixed(1)}" r="${r.toFixed(2)}" fill="${col}" fill-opacity="${op}"/>`);
+  }
+
+  // Dense Milky Way band star-cloud dust & clusters
+  const bandStarPalette = ["#ffffff", "#fffbeb", "#fde68a", "#fed7aa", "#e0f2fe", "#dbeafe", "#fda4af"];
+  for (let i = 0; i < 280; i++) {
+    const t = rand();
+    const p = spinePoint(t);
+    const spread = ((rand() + rand() + rand()) / 3 - 0.5) * (t > 0.56 && t < 0.9 ? 66 : 48);
+    const x = p.x + spread * 0.84;
+    const y = p.y + spread * 0.54;
+    if (x < 20 || x > 178 || y < 2 || y > 238) continue;
+
+    const inRift = Math.abs(spread - 6) < 5 && t > 0.52 && t < 0.86;
+    const r = 0.2 + Math.pow(rand(), 3.1) * 0.66;
+    const op = ((inRift ? 0.12 : 0.28) + rand() * (inRift ? 0.22 : 0.64)).toFixed(2);
+    const col =
+      t > 0.6 && t < 0.9 && rand() < 0.58
+        ? rand() < 0.52
+          ? "#fde68a"
+          : "#fed7aa"
+        : bandStarPalette[Math.floor(rand() * bandStarPalette.length)];
+    stars.push(`<circle cx="${x.toFixed(1)}" cy="${y.toFixed(1)}" r="${r.toFixed(2)}" fill="${col}" fill-opacity="${op}"/>`);
+  }
+
+  // Crisp brighter astrophotography guide stars with soft radial glow
+  const brightStars: Array<[number, number, number, string]> = [
+    [130, 62, 1.05, "#fffbeb"],
+    [146, 108, 1.0, "#fbbf24"],
+    [98, 180, 0.95, "#f8fafc"],
+    [48, 88, 0.95, "#bfdbfe"],
+    [160, 152, 0.9, "#e2e8f0"],
+    [72, 154, 0.95, "#fef3c7"],
+    [46, 206, 0.9, "#e0f2fe"],
+    [118, 42, 0.9, "#ffffff"],
+  ];
+  for (const [bx, by, br, bc] of brightStars) {
+    stars.push(
+      `<circle cx="${bx}" cy="${by}" r="${(br * 2.8).toFixed(1)}" fill="url(#${uid}starGlow)" fill-opacity="0.55"/>`,
+      `<circle cx="${bx}" cy="${by}" r="${br}" fill="${bc}" fill-opacity="0.96"/>`,
+    );
+  }
+
+  return `
+    <defs>
+      <radialGradient id="${uid}sky" cx="62%" cy="38%" r="78%">
+        <stop offset="0%" stop-color="#132036" stop-opacity="1"/>
+        <stop offset="48%" stop-color="#0a1222" stop-opacity="1"/>
+        <stop offset="82%" stop-color="${bg}" stop-opacity="1"/>
+        <stop offset="100%" stop-color="#03050a" stop-opacity="1"/>
+      </radialGradient>
+      <radialGradient id="${uid}outerBlue" cx="50%" cy="50%" r="50%">
+        <stop offset="0%" stop-color="#64748b" stop-opacity="0.34"/>
+        <stop offset="50%" stop-color="#334155" stop-opacity="0.16"/>
+        <stop offset="100%" stop-color="#060a14" stop-opacity="0"/>
+      </radialGradient>
+      <radialGradient id="${uid}silver" cx="50%" cy="50%" r="50%">
+        <stop offset="0%" stop-color="#e2e8f0" stop-opacity="0.52"/>
+        <stop offset="45%" stop-color="#94a3b8" stop-opacity="0.24"/>
+        <stop offset="80%" stop-color="#475569" stop-opacity="0.08"/>
+        <stop offset="100%" stop-color="#060a14" stop-opacity="0"/>
+      </radialGradient>
+      <radialGradient id="${uid}dustWarm" cx="50%" cy="50%" r="50%">
+        <stop offset="0%" stop-color="#fed7aa" stop-opacity="0.38"/>
+        <stop offset="45%" stop-color="#9a6b54" stop-opacity="0.22"/>
+        <stop offset="80%" stop-color="#43302b" stop-opacity="0.08"/>
+        <stop offset="100%" stop-color="#060a14" stop-opacity="0"/>
+      </radialGradient>
+      <radialGradient id="${uid}coreGold" cx="50%" cy="50%" r="50%">
+        <stop offset="0%" stop-color="#fef3c7" stop-opacity="0.78"/>
+        <stop offset="35%" stop-color="#d97706" stop-opacity="0.46"/>
+        <stop offset="70%" stop-color="#78350f" stop-opacity="0.2"/>
+        <stop offset="100%" stop-color="#060a14" stop-opacity="0"/>
+      </radialGradient>
+      <radialGradient id="${uid}coreBright" cx="50%" cy="50%" r="50%">
+        <stop offset="0%" stop-color="#fffbeb" stop-opacity="0.9"/>
+        <stop offset="38%" stop-color="#fde68a" stop-opacity="0.56"/>
+        <stop offset="72%" stop-color="#b45309" stop-opacity="0.18"/>
+        <stop offset="100%" stop-color="#060a14" stop-opacity="0"/>
+      </radialGradient>
+      <radialGradient id="${uid}coreBronze" cx="50%" cy="50%" r="50%">
+        <stop offset="0%" stop-color="#fdba74" stop-opacity="0.54"/>
+        <stop offset="48%" stop-color="#92400e" stop-opacity="0.28"/>
+        <stop offset="100%" stop-color="#060a14" stop-opacity="0"/>
+      </radialGradient>
+      <radialGradient id="${uid}rift" cx="50%" cy="50%" r="50%">
+        <stop offset="0%" stop-color="#05060c" stop-opacity="0.9"/>
+        <stop offset="52%" stop-color="#090a12" stop-opacity="0.5"/>
+        <stop offset="100%" stop-color="#090a12" stop-opacity="0"/>
+      </radialGradient>
+      <radialGradient id="${uid}maroonHaze" cx="50%" cy="50%" r="50%">
+        <stop offset="0%" stop-color="#9f1239" stop-opacity="0.42"/>
+        <stop offset="48%" stop-color="#5c1024" stop-opacity="0.22"/>
+        <stop offset="100%" stop-color="#060a14" stop-opacity="0"/>
+      </radialGradient>
+      <radialGradient id="${uid}nebMaroon" cx="50%" cy="50%" r="50%">
+        <stop offset="0%" stop-color="#fda4af" stop-opacity="0.62"/>
+        <stop offset="42%" stop-color="#be123c" stop-opacity="0.34"/>
+        <stop offset="100%" stop-color="#4c0519" stop-opacity="0"/>
+      </radialGradient>
+      <radialGradient id="${uid}starGlow" cx="50%" cy="50%" r="50%">
+        <stop offset="0%" stop-color="#ffffff" stop-opacity="0.8"/>
+        <stop offset="45%" stop-color="#fde68a" stop-opacity="0.25"/>
+        <stop offset="100%" stop-color="#ffffff" stop-opacity="0"/>
+      </radialGradient>
+    </defs>
+    <rect width="180" height="240" fill="url(#${uid}sky)"/>
+    ${outerHaze.join("")}
+    <!-- Subtle maroon cosmic dust & H-alpha nebula accents woven along the galactic band -->
+    <ellipse cx="144" cy="58" rx="36" ry="19" fill="url(#${uid}maroonHaze)" transform="rotate(-52 144 58)"/>
+    <ellipse cx="96" cy="128" rx="30" ry="15" fill="url(#${uid}maroonHaze)" fill-opacity="0.72" transform="rotate(-54 96 128)"/>
+    <ellipse cx="44" cy="206" rx="28" ry="14" fill="url(#${uid}maroonHaze)" fill-opacity="0.82" transform="rotate(-55 44 206)"/>
+    ${clouds.join("")}
+    ${darkRift}
+    <!-- Delicate maroon-crimson Lagoon/Trifid & Carina H-alpha emission nebulae -->
+    <ellipse cx="136" cy="54" rx="8.5" ry="5.5" fill="url(#${uid}nebMaroon)" transform="rotate(-48 136 54)"/>
+    <ellipse cx="38" cy="214" rx="9.5" ry="6.2" fill="url(#${uid}nebMaroon)" fill-opacity="0.82" transform="rotate(-52 38 214)"/>
+    <ellipse cx="114" cy="108" rx="7.2" ry="4.5" fill="url(#${uid}nebMaroon)" fill-opacity="0.48" transform="rotate(-54 114 108)"/>
+    ${stars.join("")}
+    <!-- Sleek maroon accent bar alongside spine -->
+    <rect x="16" y="0" width="3.5" height="240" fill="#881337" fill-opacity="0.92"/>
+    <line x1="19.5" y1="0" x2="19.5" y2="240" stroke="#fb7185" stroke-opacity="0.34" stroke-width="0.75"/>
+  `;
+}
+
+function hubbleDeepFieldSvg(uid: string, bg: string): string {
+  // Deterministic PRNG for natural, isotropic deep-field galaxy scattering
+  let seed = 424289;
+  const rand = (): number => {
+    seed = (seed * 1664525 + 1013904223) >>> 0;
+    return seed / 4294967296;
+  };
+
+  const miniSpiral = (
+    cx: number,
+    cy: number,
+    scale: number,
+    rotDeg: number,
+    tiltY: number,
+    armColor: string,
+    outerColor: string,
+    haloGradId: string,
+    coreGradId: string,
+    armCount = 2,
+  ): string => {
+    const arms: string[] = [];
+    for (let a = 0; a < armCount; a++) {
+      const offset = (a * Math.PI * 2) / armCount;
+      const allPts: string[] = [];
+      for (let i = 0; i <= 24; i++) {
+        const t = (i / 24) * 4.85;
+        const r = 1.45 * Math.exp(0.4 * t) * scale;
+        const x = (r * Math.cos(t + offset)).toFixed(1);
+        const y = (r * Math.sin(t + offset) * tiltY).toFixed(1);
+        allPts.push(`${x},${y}`);
+      }
+      const segInner = allPts.slice(0, 12).join(" ");
+      const segMid = allPts.slice(9, 19).join(" ");
+      const segOuter = allPts.slice(16).join(" ");
+      arms.push(
+        `<polyline points="${segInner}" fill="none" stroke="${outerColor}" stroke-opacity="0.32" stroke-width="${(2.6 * scale).toFixed(1)}" stroke-linecap="round" stroke-linejoin="round"/>`,
+        `<polyline points="${segMid}" fill="none" stroke="${outerColor}" stroke-opacity="0.22" stroke-width="${(1.8 * scale).toFixed(1)}" stroke-linecap="round" stroke-linejoin="round"/>`,
+        `<polyline points="${segOuter}" fill="none" stroke="${armColor}" stroke-opacity="0.26" stroke-width="${(0.95 * scale).toFixed(1)}" stroke-linecap="round" stroke-linejoin="round"/>`,
+        `<polyline points="${segInner}" fill="none" stroke="${armColor}" stroke-opacity="0.62" stroke-width="${(1.25 * scale).toFixed(1)}" stroke-linecap="round" stroke-linejoin="round"/>`,
+        `<polyline points="${segMid}" fill="none" stroke="${armColor}" stroke-opacity="0.46" stroke-width="${(0.85 * scale).toFixed(1)}" stroke-linecap="round" stroke-linejoin="round"/>`,
+        `<polyline points="${segInner}" fill="none" stroke="#f8fafc" stroke-opacity="0.56" stroke-width="${(0.55 * scale).toFixed(1)}" stroke-linecap="round" stroke-linejoin="round"/>`,
+      );
+    }
+    return `
+      <g transform="translate(${cx} ${cy}) rotate(${rotDeg})">
+        <ellipse cx="0" cy="0" rx="${(15.5 * scale).toFixed(1)}" ry="${(15.5 * scale * tiltY).toFixed(1)}" fill="url(#${haloGradId})"/>
+        ${arms.join("")}
+        <ellipse cx="0" cy="0" rx="${(6.2 * scale).toFixed(1)}" ry="${(4.6 * scale * tiltY + 1.0).toFixed(1)}" fill="url(#${coreGradId})"/>
+        <circle cx="0" cy="0" r="${(1.35 * scale).toFixed(1)}" fill="#ffffff" fill-opacity="0.96"/>
+      </g>
+    `;
+  };
+
+  const diffractionStar = (
+    cx: number,
+    cy: number,
+    spikeLen: number,
+    coreR: number,
+    tint: string,
+    glowGradId: string,
+    rotDeg: number,
+  ): string => {
+    const w = Math.max(0.55, coreR * 0.36).toFixed(2);
+    const l = spikeLen.toFixed(1);
+    return `
+      <g transform="translate(${cx} ${cy}) rotate(${rotDeg})">
+        <circle cx="0" cy="0" r="${(coreR * 4.2).toFixed(1)}" fill="url(#${glowGradId})"/>
+        <polygon points="0,-${l} ${w},0 0,${l} -${w},0" fill="${tint}" fill-opacity="0.82"/>
+        <polygon points="-${l},0 0,${w} ${l},0 0,-${w}" fill="${tint}" fill-opacity="0.82"/>
+        <circle cx="0" cy="0" r="${coreR.toFixed(1)}" fill="${tint}" fill-opacity="0.94"/>
+        <circle cx="0" cy="0" r="${(coreR * 0.56).toFixed(1)}" fill="#ffffff"/>
+      </g>
+    `;
+  };
+
+  // Hero galaxies & Hubble foreground stars (keep clear buffer for procedural galaxies)
+  const heroCenters: Array<[number, number, number]> = [
+    [60, 168, 22],
+    [138, 114, 19],
+    [50, 114, 17],
+    [98, 144, 15],
+    [140, 192, 16],
+    [52, 60, 12],
+    [96, 212, 14],
+    [128, 156, 14],
+    [82, 112, 11],
+  ];
+
+  // Radial-gradient palette IDs for soft, realistic distant galaxies (no flat hard edges)
+  const gradIds = [
+    `${uid}gBlue`,
+    `${uid}gGold`,
+    `${uid}gAmber`,
+    `${uid}gCoral`,
+    `${uid}gViolet`,
+    `${uid}gCrimson`,
+    `${uid}gCyan`,
+  ];
+
+  const distantGalaxies: string[] = [];
+  for (let i = 0; i < 104; i++) {
+    const x = 21 + rand() * 154;
+    const y = 8 + rand() * 224;
+    const inTitleBand = y >= 18 && y <= 44 && x >= 36 && x <= 162;
+    const tooClose = heroCenters.some(([hx, hy, hr]) => {
+      const dx = x - hx;
+      const dy = y - hy;
+      return dx * dx + dy * dy < hr * hr;
+    });
+    if (tooClose) continue;
+
+    const gradId = gradIds[Math.floor(rand() * gradIds.length)];
+    const rx = inTitleBand ? 1.4 + rand() * 1.4 : 1.8 + Math.pow(rand(), 1.6) * 5.2;
+    const aspect = 0.28 + rand() * 0.62;
+    const ry = Math.max(0.85, rx * aspect);
+    const rot = Math.floor(rand() * 180);
+    const op = inTitleBand ? 0.36 + rand() * 0.2 : 0.62 + rand() * 0.36;
+
+    distantGalaxies.push(
+      `<ellipse cx="${x.toFixed(1)}" cy="${y.toFixed(1)}" rx="${rx.toFixed(1)}" ry="${ry.toFixed(1)}" fill="url(#${gradId})" fill-opacity="${op.toFixed(2)}" transform="rotate(${rot} ${x.toFixed(1)} ${y.toFixed(1)})"/>`,
+    );
+  }
+
+  // Ultra-faint high-redshift galaxy specks filling the 13-billion-year cosmic void
+  const faintSpecks: string[] = [];
+  const speckColors = ["#93c5fd", "#fde68a", "#fb923c", "#f87171", "#e2e8f0", "#c4b5fd", "#fdba74"];
+  for (let i = 0; i < 110; i++) {
+    const x = 19 + rand() * 158;
+    const y = 6 + rand() * 228;
+    const r = (0.32 + Math.pow(rand(), 2.2) * 0.68).toFixed(2);
+    const color = speckColors[Math.floor(rand() * speckColors.length)];
+    const op = (0.24 + rand() * 0.56).toFixed(2);
+    faintSpecks.push(`<circle cx="${x.toFixed(1)}" cy="${y.toFixed(1)}" r="${r}" fill="${color}" fill-opacity="${op}"/>`);
+  }
+
+  return `
+    <defs>
+      <radialGradient id="${uid}void" cx="55%" cy="52%" r="74%">
+        <stop offset="0%" stop-color="#090d1b" stop-opacity="1"/>
+        <stop offset="65%" stop-color="#05070f" stop-opacity="1"/>
+        <stop offset="100%" stop-color="${bg}" stop-opacity="1"/>
+      </radialGradient>
+      <radialGradient id="${uid}gBlue" cx="50%" cy="50%" r="50%">
+        <stop offset="0%" stop-color="#f0f9ff" stop-opacity="0.96"/>
+        <stop offset="32%" stop-color="#60a5fa" stop-opacity="0.72"/>
+        <stop offset="68%" stop-color="#2563eb" stop-opacity="0.24"/>
+        <stop offset="100%" stop-color="#1e3a8a" stop-opacity="0"/>
+      </radialGradient>
+      <radialGradient id="${uid}gGold" cx="50%" cy="50%" r="50%">
+        <stop offset="0%" stop-color="#ffffff" stop-opacity="0.96"/>
+        <stop offset="30%" stop-color="#fde68a" stop-opacity="0.82"/>
+        <stop offset="66%" stop-color="#d97706" stop-opacity="0.28"/>
+        <stop offset="100%" stop-color="#78350f" stop-opacity="0"/>
+      </radialGradient>
+      <radialGradient id="${uid}gAmber" cx="50%" cy="50%" r="50%">
+        <stop offset="0%" stop-color="#fff7ed" stop-opacity="0.94"/>
+        <stop offset="34%" stop-color="#fb923c" stop-opacity="0.76"/>
+        <stop offset="70%" stop-color="#c2410c" stop-opacity="0.24"/>
+        <stop offset="100%" stop-color="#7c2d12" stop-opacity="0"/>
+      </radialGradient>
+      <radialGradient id="${uid}gCoral" cx="50%" cy="50%" r="50%">
+        <stop offset="0%" stop-color="#fff1f2" stop-opacity="0.92"/>
+        <stop offset="36%" stop-color="#fb7185" stop-opacity="0.74"/>
+        <stop offset="72%" stop-color="#be123c" stop-opacity="0.24"/>
+        <stop offset="100%" stop-color="#881337" stop-opacity="0"/>
+      </radialGradient>
+      <radialGradient id="${uid}gViolet" cx="50%" cy="50%" r="50%">
+        <stop offset="0%" stop-color="#f5f3ff" stop-opacity="0.94"/>
+        <stop offset="34%" stop-color="#a78bfa" stop-opacity="0.72"/>
+        <stop offset="70%" stop-color="#5b21b6" stop-opacity="0.22"/>
+        <stop offset="100%" stop-color="#2e1065" stop-opacity="0"/>
+      </radialGradient>
+      <radialGradient id="${uid}gCrimson" cx="50%" cy="50%" r="50%">
+        <stop offset="0%" stop-color="#fee2e2" stop-opacity="0.9"/>
+        <stop offset="38%" stop-color="#ef4444" stop-opacity="0.7"/>
+        <stop offset="74%" stop-color="#991b1b" stop-opacity="0.22"/>
+        <stop offset="100%" stop-color="#450a0a" stop-opacity="0"/>
+      </radialGradient>
+      <radialGradient id="${uid}gCyan" cx="50%" cy="50%" r="50%">
+        <stop offset="0%" stop-color="#f0fdfa" stop-opacity="0.94"/>
+        <stop offset="34%" stop-color="#38bdf8" stop-opacity="0.72"/>
+        <stop offset="70%" stop-color="#0369a1" stop-opacity="0.22"/>
+        <stop offset="100%" stop-color="#0c4a6e" stop-opacity="0"/>
+      </radialGradient>
+      <radialGradient id="${uid}spGoldHalo" cx="50%" cy="50%" r="50%">
+        <stop offset="0%" stop-color="#f59e0b" stop-opacity="0.34"/>
+        <stop offset="55%" stop-color="#92400e" stop-opacity="0.16"/>
+        <stop offset="100%" stop-color="#04060d" stop-opacity="0"/>
+      </radialGradient>
+      <radialGradient id="${uid}spBlueHalo" cx="50%" cy="50%" r="50%">
+        <stop offset="0%" stop-color="#60a5fa" stop-opacity="0.34"/>
+        <stop offset="55%" stop-color="#1d4ed8" stop-opacity="0.15"/>
+        <stop offset="100%" stop-color="#04060d" stop-opacity="0"/>
+      </radialGradient>
+      <radialGradient id="${uid}spVioletHalo" cx="50%" cy="50%" r="50%">
+        <stop offset="0%" stop-color="#818cf8" stop-opacity="0.32"/>
+        <stop offset="55%" stop-color="#3730a3" stop-opacity="0.14"/>
+        <stop offset="100%" stop-color="#04060d" stop-opacity="0"/>
+      </radialGradient>
+      <radialGradient id="${uid}starGoldGlow" cx="50%" cy="50%" r="50%">
+        <stop offset="0%" stop-color="#fef3c7" stop-opacity="0.7"/>
+        <stop offset="38%" stop-color="#f59e0b" stop-opacity="0.28"/>
+        <stop offset="100%" stop-color="#04060d" stop-opacity="0"/>
+      </radialGradient>
+      <radialGradient id="${uid}starBlueGlow" cx="50%" cy="50%" r="50%">
+        <stop offset="0%" stop-color="#e0f2fe" stop-opacity="0.68"/>
+        <stop offset="38%" stop-color="#38bdf8" stop-opacity="0.24"/>
+        <stop offset="100%" stop-color="#04060d" stop-opacity="0"/>
+      </radialGradient>
+      <radialGradient id="${uid}spindleGlow" cx="50%" cy="50%" r="50%">
+        <stop offset="0%" stop-color="#fef3c7" stop-opacity="0.88"/>
+        <stop offset="45%" stop-color="#f59e0b" stop-opacity="0.42"/>
+        <stop offset="100%" stop-color="#04060d" stop-opacity="0"/>
+      </radialGradient>
+    </defs>
+    <rect width="180" height="240" fill="url(#${uid}void)"/>
+    ${faintSpecks.join("")}
+    ${distantGalaxies.join("")}
+
+    <!-- Hero 1: Golden-Blue Grand-Design Spiral (lower-left) -->
+    ${miniSpiral(60, 168, 1.38, 26, 0.62, "#bae6fd", "#f59e0b", `${uid}spGoldHalo`, `${uid}gGold`, 2)}
+    <circle cx="52" cy="161" r="0.95" fill="#f472b6" fill-opacity="0.75"/>
+    <circle cx="69" cy="174" r="0.85" fill="#7dd3fc" fill-opacity="0.82"/>
+
+    <!-- Hero 2: Sapphire Spiral Galaxy (mid-right below frosted plaque) -->
+    ${miniSpiral(138, 114, 1.12, -24, 0.64, "#93c5fd", "#3b82f6", `${uid}spBlueHalo`, `${uid}gGold`, 2)}
+    <circle cx="146" cy="108" r="0.8" fill="#e0f2fe" fill-opacity="0.86"/>
+
+    <!-- Hero 3: Edge-On Dusty Spindle Galaxy (mid-left) -->
+    <g transform="translate(50 114) rotate(-40)">
+      <ellipse cx="0" cy="0" rx="19" ry="4.5" fill="url(#${uid}spindleGlow)"/>
+      <ellipse cx="0" cy="0" rx="13.5" ry="1.5" fill="#fef3c7" fill-opacity="0.85"/>
+      <ellipse cx="0" cy="0" rx="5.2" ry="3.8" fill="url(#${uid}gGold)"/>
+      <line x1="-11" y1="0.25" x2="11" y2="0.25" stroke="#1c1917" stroke-opacity="0.58" stroke-width="0.85"/>
+      <circle cx="0" cy="0" r="1.4" fill="#ffffff"/>
+    </g>
+
+    <!-- Hero 4: Compact Face-On Lavender-Cyan Spiral (center) -->
+    ${miniSpiral(98, 144, 0.85, 14, 0.86, "#c4b5fd", "#6366f1", `${uid}spVioletHalo`, `${uid}gViolet`, 2)}
+
+    <!-- Hero 5: Luminous Golden Elliptical Galaxy (lower-right) -->
+    <g transform="translate(140 192) rotate(18)">
+      <ellipse cx="0" cy="0" rx="15" ry="10.5" fill="url(#${uid}gGold)"/>
+      <circle cx="0" cy="0" r="2.0" fill="#ffffff" fill-opacity="0.95"/>
+    </g>
+
+    <!-- Hero 6: High-Redshift Coral Lenticular Galaxy (upper-left) -->
+    <g transform="translate(52 60) rotate(-16)">
+      <ellipse cx="0" cy="0" rx="10" ry="6.5" fill="url(#${uid}gAmber)"/>
+      <circle cx="0" cy="0" r="1.2" fill="#fff7ed" fill-opacity="0.92"/>
+    </g>
+
+    <!-- Hero 7: Interacting Blue Starburst / Tadpole Galaxy (bottom-center) -->
+    <g transform="translate(96 212) rotate(-12)">
+      <path d="M-4 0 Q6 -2 15 4" fill="none" stroke="#60a5fa" stroke-opacity="0.38" stroke-width="2.2" stroke-linecap="round"/>
+      <path d="M-3 0 Q5 -1.5 13 3.2" fill="none" stroke="#bae6fd" stroke-opacity="0.62" stroke-width="0.9" stroke-linecap="round"/>
+      <ellipse cx="-4" cy="0" rx="6.8" ry="4.8" fill="url(#${uid}gCyan)"/>
+      <circle cx="-4" cy="0" r="1.8" fill="#ffffff" fill-opacity="0.92"/>
+      <circle cx="14" cy="4" r="1.0" fill="#93c5fd" fill-opacity="0.82"/>
+    </g>
+
+    <!-- Iconic Hubble Foreground Stars with 4-Point Diffraction Spikes -->
+    ${diffractionStar(128, 156, 17, 2.0, "#fde68a", `${uid}starGoldGlow`, 8)}
+    ${diffractionStar(82, 112, 11, 1.4, "#bae6fd", `${uid}starBlueGlow`, 8)}
+
+    <!-- Frosted Translucent Title Plaque (inspired by astrophysics course notebooks) -->
+    <rect x="40" y="34" width="124" height="58" rx="12" fill="#e2e8f0" fill-opacity="0.6" stroke="#ffffff" stroke-opacity="0.22" stroke-width="0.7"/>
+  `;
+}
+
+function spiralBindingSvg(): string {
+  const rings: string[] = [];
+  for (let y = 14; y <= 226; y += 16) {
+    rings.push(
+      // Punched ring hole with subtle inner edge highlight
+      `<circle cx="15" cy="${y}" r="3.1" fill="#06070a"/>` +
+        `<circle cx="15" cy="${y}" r="3.1" fill="none" stroke="#ffffff" stroke-opacity="0.16" stroke-width="0.5"/>` +
+        // Soft shadow under twin wire loops
+        `<line x1="0.8" y1="${y - 0.8}" x2="15.4" y2="${y - 0.8}" stroke="#000000" stroke-opacity="0.62" stroke-width="1.9" stroke-linecap="round"/>` +
+        `<line x1="0.8" y1="${y + 2.2}" x2="15.4" y2="${y + 2.2}" stroke="#000000" stroke-opacity="0.62" stroke-width="1.9" stroke-linecap="round"/>` +
+        // Twin-wire matte black metal loops
+        `<line x1="0.8" y1="${y - 1.4}" x2="15.2" y2="${y - 1.4}" stroke="#14171f" stroke-width="1.7" stroke-linecap="round"/>` +
+        `<line x1="0.8" y1="${y + 1.5}" x2="15.2" y2="${y + 1.5}" stroke="#14171f" stroke-width="1.7" stroke-linecap="round"/>` +
+        // Specular metallic sheen along top edge of each wire
+        `<line x1="2.2" y1="${y - 1.9}" x2="13.6" y2="${y - 1.9}" stroke="#94a3b8" stroke-opacity="0.46" stroke-width="0.48" stroke-linecap="round"/>` +
+        `<line x1="2.2" y1="${y + 1.0}" x2="13.6" y2="${y + 1.0}" stroke="#94a3b8" stroke-opacity="0.46" stroke-width="0.48" stroke-linecap="round"/>`,
+    );
+  }
+  return `
+    <!-- Left spine margin & vertical cover hinge crease -->
+    <rect x="0" y="0" width="4" height="240" fill="#050609" fill-opacity="0.55"/>
+    <line x1="22.5" y1="0" x2="22.5" y2="240" stroke="#000000" stroke-opacity="0.58" stroke-width="1.3"/>
+    <line x1="23.8" y1="0" x2="23.8" y2="240" stroke="#ffffff" stroke-opacity="0.1" stroke-width="0.6"/>
+    ${rings.join("")}
+  `;
+}
+
+function mysticNebulaSvg(uid: string, bg: string): string {
+  let seed = 883241;
+  const rand = (): number => {
+    seed = (seed * 1664525 + 1013904223) >>> 0;
+    return seed / 4294967296;
+  };
+
+  // Sculpted glowing nebula cloud layers inspired by Carina / Mystic Mountain pillars
+  const nebulaPuffs: Array<[number, number, number, number, number, string, number]> = [
+    // Deep warm crimson/rust-red outer ionized fringes
+    [32, 32, 48, 34, -22, `${uid}rust`, 0.72],
+    [156, 26, 42, 28, 18, `${uid}rust`, 0.74],
+    [28, 148, 38, 30, 12, `${uid}rust`, 0.45],
+    [34, 212, 42, 28, -15, `${uid}rust`, 0.52],
+    // Rich royal indigo & violet pillars sweeping upward
+    [98, 72, 58, 44, -18, `${uid}violet`, 0.8],
+    [138, 96, 52, 42, 24, `${uid}violet`, 0.78],
+    [66, 132, 54, 40, -14, `${uid}violet`, 0.74],
+    [146, 152, 46, 36, 15, `${uid}violet`, 0.76],
+    [102, 188, 56, 40, -10, `${uid}violet`, 0.68],
+    // Electric cobalt & luminous cyan star-forming heart
+    [108, 114, 42, 34, -20, `${uid}cobalt`, 0.86],
+    [92, 144, 44, 32, 12, `${uid}cyan`, 0.88],
+    [122, 134, 34, 24, -15, `${uid}cobalt`, 0.8],
+    // Warm golden-amber backlit pillar crests & rims
+    [104, 72, 26, 18, -16, `${uid}amber`, 0.78],
+    [134, 54, 22, 13, 28, `${uid}amber`, 0.64],
+    [64, 124, 28, 14, -22, `${uid}goldRim`, 0.82],
+    [88, 108, 22, 16, 10, `${uid}amber`, 0.56],
+    // Dark Bok globules & dust pillar silhouettes for crisp contrast
+    [164, 96, 28, 44, 8, `${uid}darkDust`, 0.82],
+    [166, 198, 30, 42, -10, `${uid}darkDust`, 0.84],
+    [76, 98, 15, 9, -28, `${uid}darkDust`, 0.58],
+    [126, 86, 12, 7, 32, `${uid}darkDust`, 0.62],
+  ];
+
+  const clouds = nebulaPuffs
+    .map(
+      ([cx, cy, rx, ry, rot, grad, op]) =>
+        `<ellipse cx="${cx}" cy="${cy}" rx="${rx}" ry="${ry}" fill="url(#${grad})" fill-opacity="${op}" transform="rotate(${rot} ${cx} ${cy})"/>`,
+    )
+    .join("");
+
+  // Fine star cluster embedded inside the nebula
+  const stars: string[] = [];
+  const starPalette = ["#ffffff", "#e0f2fe", "#fde68a", "#fed7aa", "#c4b5fd", "#fbcfe8"];
+  for (let i = 0; i < 160; i++) {
+    const x = 18 + rand() * 158;
+    const y = 4 + rand() * 232;
+    const r = 0.24 + Math.pow(rand(), 3.2) * 0.95;
+    const col = starPalette[Math.floor(rand() * starPalette.length)];
+    const op = (0.28 + rand() * 0.68).toFixed(2);
+    stars.push(`<circle cx="${x.toFixed(1)}" cy="${y.toFixed(1)}" r="${r.toFixed(2)}" fill="${col}" fill-opacity="${op}"/>`);
+  }
+
+  // Bright young cluster stars near the ionized nebula core
+  const clusterStars: Array<[number, number, number, string]> = [
+    [108, 124, 1.35, "#ffffff"],
+    [134, 138, 1.25, "#f5d0fe"],
+    [142, 144, 1.15, "#e0f2fe"],
+    [54, 106, 1.2, "#fffbeb"],
+    [82, 158, 1.15, "#ffffff"],
+    [126, 178, 1.1, "#fde68a"],
+  ];
+  for (const [sx, sy, sr, sc] of clusterStars) {
+    stars.push(
+      `<circle cx="${sx}" cy="${sy}" r="${(sr * 2.8).toFixed(1)}" fill="url(#${uid}stGlow)" fill-opacity="0.65"/>`,
+      `<circle cx="${sx}" cy="${sy}" r="${sr}" fill="${sc}" fill-opacity="0.96"/>`,
+    );
+  }
+
+  return `
+    <defs>
+      <radialGradient id="${uid}bg" cx="55%" cy="52%" r="76%">
+        <stop offset="0%" stop-color="#22193c" stop-opacity="1"/>
+        <stop offset="56%" stop-color="#191021" stop-opacity="1"/>
+        <stop offset="100%" stop-color="${bg}" stop-opacity="1"/>
+      </radialGradient>
+      <radialGradient id="${uid}rust" cx="50%" cy="50%" r="50%">
+        <stop offset="0%" stop-color="#b91c1c" stop-opacity="0.62"/>
+        <stop offset="48%" stop-color="#7f1d1d" stop-opacity="0.34"/>
+        <stop offset="100%" stop-color="#130b14" stop-opacity="0"/>
+      </radialGradient>
+      <radialGradient id="${uid}violet" cx="50%" cy="50%" r="50%">
+        <stop offset="0%" stop-color="#7c3aed" stop-opacity="0.62"/>
+        <stop offset="48%" stop-color="#4c1d95" stop-opacity="0.32"/>
+        <stop offset="100%" stop-color="#130b14" stop-opacity="0"/>
+      </radialGradient>
+      <radialGradient id="${uid}cobalt" cx="50%" cy="50%" r="50%">
+        <stop offset="0%" stop-color="#93c5fd" stop-opacity="0.82"/>
+        <stop offset="42%" stop-color="#3b82f6" stop-opacity="0.54"/>
+        <stop offset="78%" stop-color="#4338ca" stop-opacity="0.22"/>
+        <stop offset="100%" stop-color="#130b14" stop-opacity="0"/>
+      </radialGradient>
+      <radialGradient id="${uid}cyan" cx="50%" cy="50%" r="50%">
+        <stop offset="0%" stop-color="#e0f2fe" stop-opacity="0.86"/>
+        <stop offset="38%" stop-color="#38bdf8" stop-opacity="0.58"/>
+        <stop offset="76%" stop-color="#2563eb" stop-opacity="0.22"/>
+        <stop offset="100%" stop-color="#130b14" stop-opacity="0"/>
+      </radialGradient>
+      <radialGradient id="${uid}amber" cx="50%" cy="50%" r="50%">
+        <stop offset="0%" stop-color="#fde68a" stop-opacity="0.82"/>
+        <stop offset="42%" stop-color="#ea580c" stop-opacity="0.5"/>
+        <stop offset="78%" stop-color="#9a3412" stop-opacity="0.18"/>
+        <stop offset="100%" stop-color="#130b14" stop-opacity="0"/>
+      </radialGradient>
+      <radialGradient id="${uid}goldRim" cx="50%" cy="50%" r="50%">
+        <stop offset="0%" stop-color="#fef9c3" stop-opacity="0.9"/>
+        <stop offset="42%" stop-color="#f59e0b" stop-opacity="0.55"/>
+        <stop offset="100%" stop-color="#130b14" stop-opacity="0"/>
+      </radialGradient>
+      <radialGradient id="${uid}darkDust" cx="50%" cy="50%" r="50%">
+        <stop offset="0%" stop-color="#09070d" stop-opacity="0.92"/>
+        <stop offset="56%" stop-color="#120d16" stop-opacity="0.52"/>
+        <stop offset="100%" stop-color="#120d16" stop-opacity="0"/>
+      </radialGradient>
+      <radialGradient id="${uid}stGlow" cx="50%" cy="50%" r="50%">
+        <stop offset="0%" stop-color="#ffffff" stop-opacity="0.85"/>
+        <stop offset="45%" stop-color="#bae6fd" stop-opacity="0.32"/>
+        <stop offset="100%" stop-color="#ffffff" stop-opacity="0"/>
+      </radialGradient>
+    </defs>
+    <rect width="180" height="240" fill="url(#${uid}bg)"/>
+    ${clouds}
+    <!-- Soft backlit golden & ionized blue cloud crests (organic feathered wisps) -->
+    <ellipse cx="76" cy="120" rx="18" ry="6.5" fill="url(#${uid}goldRim)" fill-opacity="0.72" transform="rotate(-14 76 120)"/>
+    <ellipse cx="106" cy="68" rx="16" ry="7" fill="url(#${uid}amber)" fill-opacity="0.64" transform="rotate(-8 106 68)"/>
+    <ellipse cx="142" cy="54" rx="15" ry="5.5" fill="url(#${uid}amber)" fill-opacity="0.54" transform="rotate(16 142 54)"/>
+    <ellipse cx="102" cy="134" rx="22" ry="12" fill="url(#${uid}cyan)" fill-opacity="0.58" transform="rotate(-18 102 134)"/>
+    ${stars.join("")}
+    <!-- Lower Frosted Translucent Title Plaque (matching Astro Notebook cover style) -->
+    <rect x="40" y="142" width="124" height="62" rx="12" fill="#e2e8f0" fill-opacity="0.6" stroke="#ffffff" stroke-opacity="0.24" stroke-width="0.7"/>
+  `;
+}
+
+function astroChalkboardSvg(uid: string, bg: string): string {
+  return `
+    <defs>
+      <radialGradient id="${uid}board" cx="56%" cy="48%" r="72%">
+        <stop offset="0%" stop-color="#242730" stop-opacity="1"/>
+        <stop offset="68%" stop-color="${bg}" stop-opacity="1"/>
+        <stop offset="100%" stop-color="#111318" stop-opacity="1"/>
+      </radialGradient>
+      <radialGradient id="${uid}smudge" cx="50%" cy="50%" r="50%">
+        <stop offset="0%" stop-color="#cbd5e1" stop-opacity="0.08"/>
+        <stop offset="100%" stop-color="#181a20" stop-opacity="0"/>
+      </radialGradient>
+    </defs>
+    <rect width="180" height="240" fill="url(#${uid}board)"/>
+    <!-- Subtle chalk dust smudges -->
+    <ellipse cx="104" cy="126" rx="64" ry="52" fill="url(#${uid}smudge)" transform="rotate(-18 104 126)"/>
+    <ellipse cx="66" cy="74" rx="34" ry="26" fill="url(#${uid}smudge)"/>
+    <ellipse cx="136" cy="192" rx="38" ry="24" fill="url(#${uid}smudge)"/>
+
+    <!-- Chalk astrophysics geometry & equations -->
+    <g stroke="#e2e8f0" fill="none" stroke-linecap="round" stroke-linejoin="round">
+      <!-- Top-left: Parallax / Eclipse Ray-Cone Geometry -->
+      <circle cx="60" cy="64" r="14" stroke-opacity="0.58" stroke-width="0.9"/>
+      <circle cx="60" cy="64" r="2.6" fill="#e2e8f0" fill-opacity="0.75" stroke="none"/>
+      <line x1="46" y1="64" x2="74" y2="64" stroke-opacity="0.32" stroke-width="0.6" stroke-dasharray="2 2"/>
+      <line x1="46" y1="64" x2="60" y2="108" stroke-opacity="0.46" stroke-width="0.75"/>
+      <line x1="74" y1="64" x2="60" y2="108" stroke-opacity="0.46" stroke-width="0.75"/>
+      <circle cx="60" cy="108" r="1.8" fill="#e2e8f0" fill-opacity="0.7" stroke="none"/>
+
+      <!-- Center: Concentric Keplerian Planetary Orbits -->
+      <g transform="translate(106 132) rotate(-24)">
+        <ellipse cx="0" cy="0" rx="52" ry="20" stroke-opacity="0.42" stroke-width="0.85"/>
+        <ellipse cx="0" cy="0" rx="40" ry="15" stroke-opacity="0.52" stroke-width="0.85"/>
+        <ellipse cx="0" cy="0" rx="28" ry="10.5" stroke-opacity="0.58" stroke-width="0.85"/>
+        <ellipse cx="0" cy="0" rx="17" ry="6.5" stroke-opacity="0.62" stroke-width="0.85"/>
+        <!-- Eccentric comet orbit -->
+        <ellipse cx="6" cy="0" rx="56" ry="12" stroke-opacity="0.34" stroke-width="0.75" stroke-dasharray="3 2.5" transform="rotate(14)"/>
+        <!-- Central star & orbiting planets -->
+        <circle cx="0" cy="0" r="3.6" fill="#f8fafc" fill-opacity="0.85" stroke="none"/>
+        <circle cx="-16" cy="2.2" r="1.5" fill="#e2e8f0" fill-opacity="0.8" stroke="none"/>
+        <circle cx="24" cy="-5.2" r="2.1" fill="#e2e8f0" fill-opacity="0.85" stroke="none"/>
+        <circle cx="-35" cy="7.5" r="2.4" fill="#e2e8f0" fill-opacity="0.82" stroke="none"/>
+        <circle cx="48" cy="7.2" r="1.8" fill="#e2e8f0" fill-opacity="0.78" stroke="none"/>
+      </g>
+
+      <!-- Bottom-left: Spacetime / Gravitational Potential Well Funnel -->
+      <g transform="translate(62 192)" stroke-opacity="0.5" stroke-width="0.8">
+        <ellipse cx="0" cy="-8" rx="22" ry="6.5"/>
+        <ellipse cx="0" cy="2" rx="13" ry="4"/>
+        <ellipse cx="0" cy="11" rx="6.5" ry="2.2"/>
+        <path d="M-22 -8 Q-12 2 -6.5 11"/>
+        <path d="M22 -8 Q12 2 6.5 11"/>
+      </g>
+    </g>
+
+    <!-- Handwritten-style chalk astrophysics formulas -->
+    <g fill="#e2e8f0" fill-opacity="0.68" font-family="Georgia, serif" font-style="italic">
+      <text x="102" y="64" font-size="8.0">F = G m₁m₂ / r²</text>
+      <text x="98" y="84" font-size="7.1" fill-opacity="0.56">t′ = t / √(1 − v²/c²)</text>
+      <text x="108" y="192" font-size="8.2">c = 1 / √(μ₀ε₀)</text>
+      <text x="120" y="212" font-size="8.0" fill-opacity="0.58">E = mc²</text>
+      <text x="42" y="169" font-size="7.2" fill-opacity="0.54">z = Δλ / λ₀</text>
+    </g>
+
+    <!-- Subtle decorative corner chalk stars -->
+    <circle cx="154" cy="48" r="1.1" fill="#f1f5f9" fill-opacity="0.55"/>
+    <circle cx="42" cy="162" r="0.9" fill="#f1f5f9" fill-opacity="0.45"/>
+    <circle cx="158" cy="164" r="1.0" fill="#f1f5f9" fill-opacity="0.5"/>
+  `;
 }

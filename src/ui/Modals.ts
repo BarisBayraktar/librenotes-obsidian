@@ -133,6 +133,11 @@ export class CreateNotebookModal extends Modal {
 
     const categories: CoverCategory[] = [
       "Astro & Cosmos",
+      "Programming",
+      "Math",
+      "Physics",
+      "Chemistry",
+      "Biology",
       "Marble",
       "Composition",
       "Band",

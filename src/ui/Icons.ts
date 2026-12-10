@@ -14,36 +14,68 @@ import type { FolderIconId } from "../types/settings";
  * and Obsidian dark/light theme without inconsistent OS emojis.
  */
 
-/** Official LibreNotes emblem (Obsidian amethyst crystal + open book + fountain pen nib) */
+/** Official LibreNotes emblem (faceted Obsidian crystal + open notebook + centered vertical stylus) */
 export const LIBRENOTES_LOGO_SVG = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100" fill="none">
   <defs>
-    <linearGradient id="lnLogoBg" x1="0%" y1="0%" x2="100%" y2="100%">
-      <stop offset="0%" stop-color="#c084fc"/>
-      <stop offset="50%" stop-color="#8b5cf6"/>
-      <stop offset="100%" stop-color="#5b21b6"/>
-    </linearGradient>
-    <linearGradient id="lnLogoFacet" x1="0%" y1="0%" x2="0%" y2="100%">
+    <linearGradient id="lnLogoBarrel" x1="0%" y1="0%" x2="0%" y2="100%">
       <stop offset="0%" stop-color="#a855f7"/>
-      <stop offset="100%" stop-color="#4c1d95"/>
+      <stop offset="55%" stop-color="#9333ea"/>
+      <stop offset="100%" stop-color="#7e22ce"/>
+    </linearGradient>
+    <linearGradient id="lnLogoCover" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#a855f7"/>
+      <stop offset="100%" stop-color="#7e22ce"/>
+    </linearGradient>
+    <linearGradient id="lnLogoFacetLight" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#c084fc"/>
+      <stop offset="100%" stop-color="#9333ea"/>
+    </linearGradient>
+    <linearGradient id="lnLogoFacetDark" x1="0%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#7e22ce"/>
+      <stop offset="100%" stop-color="#581c87"/>
     </linearGradient>
   </defs>
-  <!-- Amethyst Obsidian Crystal -->
-  <polygon points="50,4 82,30 78,72 50,96 22,72 18,30" fill="url(#lnLogoBg)" stroke="#1e1b4b" stroke-width="2.2" stroke-linejoin="round"/>
-  <polygon points="50,4 82,30 50,52 18,30" fill="#c084fc" fill-opacity="0.35"/>
-  <polygon points="50,52 82,30 78,72 50,96" fill="url(#lnLogoFacet)" fill-opacity="0.45"/>
-  <!-- Fountain Pen Nib rising behind open book -->
-  <path d="M50 14 L60 35 L56 54 L44 54 L40 35 Z" fill="#ffffff" stroke="#1e1b4b" stroke-width="2.4" stroke-linejoin="round"/>
-  <line x1="50" y1="15" x2="50" y2="33" stroke="#1e1b4b" stroke-width="2.2" stroke-linecap="round"/>
-  <circle cx="50" cy="35" r="2.6" fill="#1e1b4b"/>
-  <!-- Open Notebook Cover (violet accent) -->
-  <path d="M16 48 Q33 45 50 53 Q67 45 84 48 L86 78 Q67 74 50 82 Q33 74 14 78 Z" fill="#a855f7" stroke="#1e1b4b" stroke-width="2.4" stroke-linejoin="round"/>
-  <!-- Open White Pages -->
-  <path d="M21 43 Q36 42 50 50 L50 75 Q36 68 20 71 Z" fill="#ffffff" stroke="#1e1b4b" stroke-width="2.4" stroke-linejoin="round"/>
-  <path d="M79 43 Q64 42 50 50 L50 75 Q64 68 80 71 Z" fill="#f8fafc" stroke="#1e1b4b" stroke-width="2.4" stroke-linejoin="round"/>
+  <!-- Faceted Purple Obsidian Crystal peeking behind the open book -->
+  <g stroke="#111322" stroke-width="2.4" stroke-linejoin="round">
+    <!-- Left crystal wing -->
+    <polygon points="44,12 23,29 35,33 44,21" fill="url(#lnLogoFacetLight)"/>
+    <polygon points="44,21 35,33 38,47 44,47" fill="#8b5cf6"/>
+    <polygon points="23,29 35,33 38,47 26,44" fill="url(#lnLogoFacetDark)"/>
+    <!-- Right crystal wing -->
+    <polygon points="56,12 77,29 65,33 56,21" fill="url(#lnLogoFacetLight)"/>
+    <polygon points="56,21 65,33 62,47 56,47" fill="#8b5cf6"/>
+    <polygon points="77,29 65,33 62,47 74,44" fill="url(#lnLogoFacetDark)"/>
+  </g>
+  <!-- Open Notebook Outer Purple Hardcover -->
+  <path d="M8 50 C8 47.5 10 46 12.5 46 L87.5 46 C90 46 92 47.5 92 50 L92 85.5 C92 88.2 89.8 90.2 87 90.2 L58 90.2 C54.5 90.2 52.5 93.8 50 93.8 C47.5 93.8 45.5 90.2 42 90.2 L13 90.2 C10.2 90.2 8 88.2 8 85.5 Z" fill="url(#lnLogoCover)" stroke="#111322" stroke-width="2.2" stroke-linejoin="round"/>
+  <!-- Open Notebook Page Stack (Crisp White Outer Frame) -->
+  <path d="M13 42.5 C13 40.5 14.5 39.2 16.5 39.2 L20 39.2 C20 37.2 21.6 36 23.8 36.2 C33 36.8 41.5 39.5 47 44.5 L53 44.5 C58.5 39.5 67 36.8 76.2 36.2 C78.4 36 80 37.2 80 39.2 L83.5 39.2 C85.5 39.2 87 40.5 87 42.5 L87 80.5 C87 82.4 85.4 83.8 83.4 83.8 C71.5 83.5 60.5 84.8 50 88.8 C39.5 84.8 28.5 83.5 16.6 83.8 C14.6 83.8 13 82.4 13 80.5 Z" fill="#ffffff" stroke="#111322" stroke-width="2.6" stroke-linejoin="round"/>
+  <!-- Inner Purple Page-Depth Accent Layer -->
+  <path d="M16.5 43.2 L19.8 43.2 L19.8 74.5 C29.5 74.6 38.5 76.6 46 81.2 L46 83.2 C36.5 80.6 26.8 80 16.5 80.2 Z" fill="#8b5cf6"/>
+  <path d="M83.5 43.2 L80.2 43.2 L80.2 74.5 C70.5 74.6 61.5 76.6 54 81.2 L54 83.2 C63.5 80.6 73.2 80 83.5 80.2 Z" fill="#8b5cf6"/>
+  <!-- Crisp White Open Left & Right Pages -->
+  <path d="M22.2 39.6 C31.5 40.4 38.8 43.2 43.8 47.6 L43.8 78.6 C37.2 74.4 29.8 72.8 22.2 72.5 Z" fill="#ffffff" stroke="#111322" stroke-width="2.6" stroke-linejoin="round"/>
+  <path d="M77.8 39.6 C68.5 40.4 61.2 43.2 56.2 47.6 L56.2 78.6 C62.8 74.4 70.2 72.8 77.8 72.5 Z" fill="#ffffff" stroke="#111322" stroke-width="2.6" stroke-linejoin="round"/>
+  <!-- Centered Vertical Stylus / S Pen (Dark Outer Separation + White Rim + Purple Barrel) -->
+  <g>
+    <!-- Dark halo separating stylus from book & crystal -->
+    <path d="M50 6.5 L55.8 21.5 L55.8 75.5 C55.8 79.4 53.2 82.4 50 82.4 C46.8 82.4 44.2 79.4 44.2 75.5 L44.2 21.5 Z" fill="#111322" stroke="#111322" stroke-width="4.4" stroke-linejoin="round"/>
+    <!-- White stylus shell & nib -->
+    <path d="M50 6.5 L55.6 21.5 L55.6 75.5 C55.6 79.2 53.1 82 50 82 C46.9 82 44.4 79.2 44.4 75.5 L44.4 21.5 Z" fill="#ffffff" stroke="#ffffff" stroke-width="1.6" stroke-linejoin="round"/>
+    <!-- Purple tapered nib cone -->
+    <polygon points="50,11.5 53.5,20.5 46.5,20.5" fill="url(#lnLogoBarrel)"/>
+    <!-- Purple stylus barrel -->
+    <path d="M46.1 22.4 L53.9 22.4 L53.9 75.3 C53.9 77.8 52.2 79.8 50 79.8 C47.8 79.8 46.1 77.8 46.1 75.3 Z" fill="url(#lnLogoBarrel)"/>
+    <!-- Iconic white side barrel button pill -->
+    <rect x="48.35" y="29.5" width="3.3" height="14.5" rx="1.65" fill="#ffffff"/>
+    <!-- Tail trim bands -->
+    <rect x="46.1" y="69.2" width="7.8" height="1.8" fill="#ffffff"/>
+    <rect x="46.1" y="73.2" width="7.8" height="1.8" fill="#ffffff"/>
+  </g>
 </svg>`;
 
 /** Monochrome ribbon variant for Obsidian's left sidebar ribbon (uses currentColor) */
-export const LIBRENOTES_RIBBON_ICON_INNER = `<polygon points="50,6 82,30 78,72 50,94 22,72 18,30" fill="none" stroke="currentColor" stroke-width="5.5" stroke-linejoin="round"/><path d="M50 18 L59 36 L55 52 L45 52 L41 36 Z" fill="none" stroke="currentColor" stroke-width="5" stroke-linejoin="round"/><line x1="50" y1="19" x2="50" y2="35" stroke="currentColor" stroke-width="4.5"/><path d="M21 46 Q36 44 50 53 Q64 44 79 46 L79 74 Q64 69 50 77 Q36 69 21 74 Z" fill="none" stroke="currentColor" stroke-width="5.5" stroke-linejoin="round"/><line x1="50" y1="53" x2="50" y2="77" stroke="currentColor" stroke-width="5"/>`;
+export const LIBRENOTES_RIBBON_ICON_INNER = `<polyline points="42,16 24,31 26,39" fill="none" stroke="currentColor" stroke-width="5" stroke-linejoin="round" stroke-linecap="round"/><polyline points="58,16 76,31 74,39" fill="none" stroke="currentColor" stroke-width="5" stroke-linejoin="round" stroke-linecap="round"/><path d="M12 47 L12 84 C26 84 39 85 50 90 C61 85 74 84 88 84 L88 47" fill="none" stroke="currentColor" stroke-width="5.5" stroke-linejoin="round" stroke-linecap="round"/><path d="M21 40 C31 41 38 43 43 48 L43 76 C36 73 29 72 21 72 Z" fill="none" stroke="currentColor" stroke-width="5" stroke-linejoin="round"/><path d="M79 40 C69 41 62 43 57 48 L57 76 C64 73 71 72 79 72 Z" fill="none" stroke="currentColor" stroke-width="5" stroke-linejoin="round"/><path d="M50 8 L56 22 L56 75 C56 79 53.3 82 50 82 C46.7 82 44 79 44 75 L44 22 Z" fill="none" stroke="currentColor" stroke-width="5" stroke-linejoin="round"/><line x1="50" y1="31" x2="50" y2="43" stroke="currentColor" stroke-width="4.5" stroke-linecap="round"/>`;
 
 export type IconName =
   | "logo"

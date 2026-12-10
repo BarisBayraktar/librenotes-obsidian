@@ -244,7 +244,7 @@ export class StylusInputManager {
     this.hoverState.primaryButtonHeld = true;
     if (this.settings.stylusPrimaryButtonAction === "eraser-hold" || this.barrelDragActive) {
       // Android's secondary click is confirmed button evidence: start (or keep) the button-held erase.
-      if (!this.barrelDragActive) this.barrelDragLastSampleMs = nowMs;
+      this.barrelDragLastSampleMs = nowMs;
       this.barrelDragActive = true;
       this.barrelDragEvidenceMs = nowMs;
     }
