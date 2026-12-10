@@ -65,7 +65,7 @@ export function escapeYamlString(value: string): string {
 
 /**
  * Validates whether a URL points strictly to a local loopback address.
- * Used as a privacy guardrail for opt-in local AI and local Whisper endpoints.
+ * Used as a privacy guardrail for the opt-in local Whisper endpoint.
  */
 export function isLocalhostUrl(rawUrl: string): boolean {
   try {

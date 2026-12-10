@@ -9,7 +9,6 @@ import { SpeechTranscriber } from "../src/audio/SpeechTranscriber";
 import { HandwritingRecognizer } from "../src/recognition/HandwritingRecognizer";
 import { MathRecognizer } from "../src/recognition/MathRecognizer";
 import { MarkdownConverter } from "../src/recognition/MarkdownConverter";
-import { LocalAiBridge } from "../src/recognition/LocalAiBridge";
 import { SearchEngine } from "../src/search/SearchEngine";
 import { StrokeEngine } from "../src/ink/StrokeEngine";
 import { DEFAULT_PEN_PRESETS, DEFAULT_SETTINGS } from "../src/types/settings";
@@ -187,38 +186,9 @@ describe("SearchEngine", () => {
   });
 });
 
-describe("Privacy Guardrails (LocalAiBridge & SpeechTranscriber)", () => {
-  it("keeps AI and speech-to-text strictly disabled by default and blocks remote URLs", async () => {
-    expect(DEFAULT_SETTINGS.localAi.enabled).toBe(false);
-    expect(DEFAULT_SETTINGS.localAi.explicitConsentGiven).toBe(false);
+describe("Privacy Guardrails (SpeechTranscriber)", () => {
+  it("keeps speech-to-text strictly disabled by default and blocks remote URLs", () => {
     expect(DEFAULT_SETTINGS.speechToText.enabled).toBe(false);
-
-    const ai = new LocalAiBridge();
-    await expect(
-      ai.runTask({ kind: "ocr-markdown" }, DEFAULT_SETTINGS.localAi),
-    ).rejects.toThrow(/disabled/i);
-
-    // Block remote cloud URL while localhostOnly is true
-    const remoteCheck = ai.validateConfig({
-      enabled: true,
-      explicitConsentGiven: true,
-      localhostOnly: true,
-      endpointUrl: "https://api.openai.com/v1/chat/completions",
-      modelName: "gpt-4o",
-      apiKey: "",
-    });
-    expect(remoteCheck.ok).toBe(false);
-
-    // Allow localhost Ollama when explicitly opted in with consent
-    const localCheck = ai.validateConfig({
-      enabled: true,
-      explicitConsentGiven: true,
-      localhostOnly: true,
-      endpointUrl: "http://127.0.0.1:11434/v1/chat/completions",
-      modelName: "llama3.2-vision",
-      apiKey: "",
-    });
-    expect(localCheck.ok).toBe(true);
 
     // SpeechTranscriber blocks remote URLs unconditionally
     const stt = new SpeechTranscriber();

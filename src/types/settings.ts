@@ -12,20 +12,6 @@ import type {
   PageTemplateConfig,
 } from "./notebook";
 
-export interface LocalAiSettings {
-  /** Strictly false by default — zero network calls unless user explicitly opts in */
-  enabled: boolean;
-  /** User acknowledged privacy & endpoint notice */
-  explicitConsentGiven: boolean;
-  /** Local OpenAI-compatible or Ollama endpoint, defaults to localhost */
-  endpointUrl: string;
-  /** Restrict endpoint strictly to localhost / loopback addresses */
-  localhostOnly: boolean;
-  modelName: string;
-  /** Optional API key for local gateway (never transmitted anywhere else) */
-  apiKey: string;
-}
-
 export interface SpeechToTextSettings {
   /** Strictly false by default */
   enabled: boolean;
@@ -131,8 +117,6 @@ export interface LibreNotesSettings {
   stylus: StylusSettings;
   /** Offline handwriting recognition auto-indexing */
   autoIndexHandwriting: boolean;
-  /** Strictly opt-in local AI bridge (disabled by default) */
-  localAi: LocalAiSettings;
   /** Strictly opt-in offline speech-to-text */
   speechToText: SpeechToTextSettings;
   /** UI layout */
@@ -358,14 +342,6 @@ export const DEFAULT_SETTINGS: LibreNotesSettings = {
     showStylusDebugger: false,
   },
   autoIndexHandwriting: true,
-  localAi: {
-    enabled: false,
-    explicitConsentGiven: false,
-    endpointUrl: "http://127.0.0.1:11434/v1/chat/completions",
-    localhostOnly: true,
-    modelName: "llama3.2-vision",
-    apiKey: "",
-  },
   speechToText: {
     enabled: false,
     localEndpointUrl: "http://127.0.0.1:8178/inference",

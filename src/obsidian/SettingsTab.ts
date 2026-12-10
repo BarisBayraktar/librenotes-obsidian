@@ -714,7 +714,6 @@ function renderTroubleshootingSection(containerEl: HTMLElement, plugin: LibreNot
             notebooksRoot: root,
             stylus: { ...DEFAULT_SETTINGS.stylus },
             defaultTemplate: { ...DEFAULT_SETTINGS.defaultTemplate },
-            localAi: { ...DEFAULT_SETTINGS.localAi },
             speechToText: { ...DEFAULT_SETTINGS.speechToText },
             penPresets: DEFAULT_SETTINGS.penPresets.map((p) => ({ ...p, style: { ...p.style } })),
           };

@@ -8,7 +8,7 @@
   - All SVG exports escape user text and attributes via `escapeXml()`.
   - Embedded SVGs rendered inside Obsidian UI are parsed via `DOMParser` (`image/svg+xml`) and imported safely as DOM nodes.
 - **Network & SSRF Guardrails:**
-  - `isLocalhostUrl()` enforces strict loopback validation (`localhost`, `127.0.0.1`, `::1`, `*.localhost`) for opt-in local Whisper and local AI endpoints.
+  - `isLocalhostUrl()` enforces strict loopback validation (`localhost`, `127.0.0.1`, `::1`, `*.localhost`) for the opt-in local Whisper endpoint.
 - **Data Integrity & Corruption Resilience:**
   - Write-ahead crash recovery journal (`RecoveryJournal.ts`), deterministic checksums (`checksum.ts`), schema validation, and malformed-JSON stroke salvage prevent data loss on abrupt crashes or partial syncs.
 - **Dependency Hygiene:**

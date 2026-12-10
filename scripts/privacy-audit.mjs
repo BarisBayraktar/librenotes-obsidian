@@ -9,11 +9,8 @@ import path from "node:path";
 
 const SRC_DIR = path.resolve("src");
 
-// Only these two strictly opt-in modules (disabled by default) may reference `fetch`
-const ALLOWED_NETWORK_FILES = new Set([
-  "src/recognition/LocalAiBridge.ts",
-  "src/audio/SpeechTranscriber.ts",
-]);
+// Only this strictly opt-in module (disabled by default) may reference `fetch`
+const ALLOWED_NETWORK_FILES = new Set(["src/audio/SpeechTranscriber.ts"]);
 
 const FORBIDDEN_PATTERNS = [
   { name: "XMLHttpRequest", re: /\bXMLHttpRequest\b/ },
@@ -59,12 +56,8 @@ for (const file of files) {
   }
 }
 
-// Verify default settings disable AI and Speech-to-Text
+// Verify default settings disable Speech-to-Text
 const settingsText = fs.readFileSync(path.join(SRC_DIR, "types/settings.ts"), "utf8");
-if (!/localAi:\s*\{[\s\S]*?enabled:\s*false/.test(settingsText)) {
-  console.error("[PRIVACY FAIL] DEFAULT_SETTINGS.localAi.enabled is not false!");
-  failures++;
-}
 if (!/speechToText:\s*\{[\s\S]*?enabled:\s*false/.test(settingsText)) {
   console.error("[PRIVACY FAIL] DEFAULT_SETTINGS.speechToText.enabled is not false!");
   failures++;

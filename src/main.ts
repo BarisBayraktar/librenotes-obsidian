@@ -243,7 +243,6 @@ export default class LibreNotesPlugin extends Plugin {
       ...(saved ?? {}),
       stylus: { ...DEFAULT_SETTINGS.stylus, ...(saved?.stylus ?? {}) },
       defaultTemplate: { ...DEFAULT_SETTINGS.defaultTemplate, ...(saved?.defaultTemplate ?? {}) },
-      localAi: { ...DEFAULT_SETTINGS.localAi, ...(saved?.localAi ?? {}) },
       speechToText: { ...DEFAULT_SETTINGS.speechToText, ...(saved?.speechToText ?? {}) },
     };
   }

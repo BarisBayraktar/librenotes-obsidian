@@ -17,7 +17,7 @@ src/
 │                   # MarkdownBridge (.note.md), NotebookStore (.trash/, CRUD)
 ├── audio/          # AudioSyncEngine (stroke<->audio sync) & opt-in SpeechTranscriber
 ├── recognition/    # InkPrototypes, offline HandwritingRecognizer + trainer,
-│                   # 2D spatial MathRecognizer -> LaTeX, MarkdownConverter, opt-in LocalAiBridge
+│                   # 2D spatial MathRecognizer -> LaTeX, MarkdownConverter
 ├── search/         # Vault-wide offline inverted search index with bbox jump targets
 ├── pdf/            # PdfImporter, PdfMacroParser (links/tabs/widgets/outlines), PdfAnnotator, pure-JS vector PdfExporter
 ├── export/         # SvgExporter, MarkdownExporter, PNG helper

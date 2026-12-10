@@ -4,7 +4,8 @@
 
 # LibreNotes for Obsidian
 
-[![License: GPL-3.0-or-later](https://img.shields.io/badge/License-GPL--3.0--or--later-blue.svg)](LICENSE)
+[![Add to Obsidian](https://img.shields.io/badge/Add%20to-Obsidian-7C3AED?logo=obsidian&logoColor=white&style=for-the-badge)](https://obsidian.md/plugins?id=librenotes)
+[![License: GPL-3.0-or-later](https://img.shields.io/badge/License-GPL--3.0--or--later-blue.svg?style=for-the-badge)](LICENSE)
 
 **A libre, local-first handwritten notebook for Obsidian.**
 
@@ -19,7 +20,11 @@ Noteshelf + Notability + OneNote — rebuilt as a free/libre, cross-platform Obs
 
 ## Installation
 
-LibreNotes is currently awaiting inclusion in the official Obsidian Community Plugins directory.
+### From Community Plugins (recommended)
+
+[![Add to Obsidian](https://img.shields.io/badge/Add%20to-Obsidian-7C3AED?logo=obsidian&logoColor=white&style=for-the-badge)](https://obsidian.md/plugins?id=librenotes)
+
+Click the button above, or open **Settings → Community plugins → Browse**, search for **LibreNotes**, then select **Install** and **Enable**.
 
 ### Manual installation
 
@@ -35,12 +40,11 @@ LibreNotes is currently awaiting inclusion in the official Obsidian Community Pl
 
 LibreNotes makes no network requests by default and contains no telemetry.
 
-Two optional features can communicate with services running on your own device:
+One optional feature can communicate with a service running on your own device:
 
-- **Local AI:** connects to a user-configured Ollama or LM Studio endpoint (`localhost` only by default).
 - **Offline speech-to-text:** connects to a local `whisper.cpp` or `faster-whisper` server.
 
-Both features are disabled by default and require explicit user action. See [PRIVACY.md](PRIVACY.md) for details.
+It is disabled by default and requires explicit user action. See [PRIVACY.md](PRIVACY.md) for details.
 
 ---
 
@@ -81,7 +85,6 @@ Both features are disabled by default and require explicit user action. See [PRI
 - **Optional Offline Speech-to-Text:** Strictly disabled by default; connects only to a local `127.0.0.1` `whisper.cpp` / `faster-whisper` server when explicitly enabled.
 - **100% Offline Handwriting Recognition & Personal Training:** Multi-stroke `$P` point-cloud recognizer with line/word segmentation and an interactive **Handwriting Trainer** that learns your personal handwriting locally.
 - **2D Spatial Math → LaTeX:** Parses handwritten fractions (`\frac{...}{...}`), superscripts (`x^{2}`), subscripts (`M_{0}`), square roots (`\sqrt{...}`), integrals, summations, and Greek letters offline.
-- **Optional Local AI Bridge:** Strictly disabled by default (`enabled: false`, `localhostOnly: true`), supporting local Ollama / LM Studio endpoints only on explicit user click.
 
 ### Deep Obsidian Integration, PDF & Open Storage
 - **Companion `<Notebook>.note.md`:** Automatically keeps frontmatter, tags, bookmarks, `[[wikilinks]]`, LaTeX equations, audio links, and recognized handwriting indexed for Obsidian Search, Backlinks, and Graph View.
