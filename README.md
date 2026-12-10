@@ -4,8 +4,9 @@
 
 # LibreNotes for Obsidian
 
-[![Add to Obsidian](https://img.shields.io/badge/Add%20to-Obsidian-7C3AED?logo=obsidian&logoColor=white&style=for-the-badge)](https://obsidian.md/plugins?id=librenotes)
-[![License: GPL-3.0-or-later](https://img.shields.io/badge/License-GPL--3.0--or--later-blue.svg?style=for-the-badge)](LICENSE)
+<a href="https://obsidian.md/plugins?id=librenotes"><img src="assets/badge_obsidian.svg" alt="Add to Obsidian" height="44" /></a>
+
+[![License: GPL-3.0-or-later](https://img.shields.io/badge/License-GPL--3.0--or--later-blue.svg)](LICENSE)
 
 **A libre, local-first handwritten notebook for Obsidian.**
 
@@ -22,7 +23,7 @@ Noteshelf + Notability + OneNote — rebuilt as a free/libre, cross-platform Obs
 
 ### From Community Plugins (recommended)
 
-[![Add to Obsidian](https://img.shields.io/badge/Add%20to-Obsidian-7C3AED?logo=obsidian&logoColor=white&style=for-the-badge)](https://obsidian.md/plugins?id=librenotes)
+<a href="https://obsidian.md/plugins?id=librenotes"><img src="assets/badge_obsidian.svg" alt="Add to Obsidian" height="44" /></a>
 
 Click the button above, or open **Settings → Community plugins → Browse**, search for **LibreNotes**, then select **Install** and **Enable**.
 
