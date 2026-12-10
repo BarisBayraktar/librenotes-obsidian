@@ -278,6 +278,40 @@ export class PdfImporter {
   /**
    * Renders page 1 of a PDF as a compact JPEG data URL suitable for a Library bookshelf cover.
    */
+  /**
+   * Renders the first page of a PDF to a transparent PNG (e.g. vector stickers), or null when
+   * PDF rendering is unavailable (outside Obsidian).
+   */
+  async renderPdfToPng(pdfBytes: Uint8Array, targetWidth: number): Promise<Uint8Array | null> {
+    const pdfjs = await this.resolvePdfJs();
+    if (!pdfjs) return null;
+    try {
+      const pdfDoc = await pdfjs.getDocument({ data: pdfBytes.slice() }).promise;
+      try {
+        const page = await pdfDoc.getPage(1);
+        const baseVp = page.getViewport({ scale: 1.0 });
+        const scale = Math.min(8, Math.max(0.25, targetWidth / Math.max(1, baseVp.width)));
+        const viewport = page.getViewport({ scale });
+        const canvas = createEl("canvas");
+        canvas.width = Math.max(1, Math.round(viewport.width));
+        canvas.height = Math.max(1, Math.round(viewport.height));
+        const ctx = canvas.getContext("2d");
+        if (!ctx) return null;
+        await page.render({ canvasContext: ctx, viewport }).promise;
+        const blob = await new Promise<Blob | null>((resolve) => canvas.toBlob(resolve, "image/png"));
+        return blob ? new Uint8Array(await blob.arrayBuffer()) : null;
+      } finally {
+        try {
+          await pdfDoc.destroy?.();
+        } catch {
+          // ignore cleanup
+        }
+      }
+    } catch {
+      return null;
+    }
+  }
+
   async renderPdfCoverThumbnail(
     pdfBytes: Uint8Array,
     targetWidth = 440,

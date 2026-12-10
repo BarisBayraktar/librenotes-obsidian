@@ -107,7 +107,7 @@ LibreNotes never uploads notebooks for conversion: every import runs locally, an
 - **Lossless:** native `.librenote` archives.
 - **Editable ink & text:** OneNote sections (`.one` files downloaded from OneNote for the web / OneDrive): every page in order with its handwriting as editable strokes, typed text (bold, italic, colors, highlights, lists, headings) as editable text boxes, pictures, and embedded files (e.g. PDF printouts) saved as attachments and linked on the page. Text layout is approximated and tables become tab-separated lines.
 - **Editable ink:** Xournal++ `.xopp` strokes (colors, widths, highlighters, page sizes and lined/graph/dotted backgrounds; pressure variation is imported at the stroke's base width) and FineNotes-compatible JSON ink. Xournal++ text, LaTeX and images are not converted yet and are listed in the report.
-- **Page-for-page:** Noteshelf 3 notebooks keep every page in order with working PDF tabs and links; handwriting annotation files are reported, not converted yet.
+- **Editable ink (Noteshelf):** Noteshelf 3 notebooks keep every page in order with working PDF tabs and links, and your handwriting, shapes, text boxes, pictures and stickers are converted onto the matching pages (strokes and shapes as editable ink).
 - **Flattened:** PDF pages, and the PDFs/images inside Goodnotes, Notability and Samsung Notes exports, become annotatable page backgrounds. Embedded audio is kept. Their native handwriting is not converted to editable strokes.
 - **Not supported yet:** OneNote `.onepkg` notebook packages and desktop-format `.one` files (import the sections downloaded from OneNote for the web, or export them as PDF).
 

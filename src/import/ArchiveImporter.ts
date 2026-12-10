@@ -16,6 +16,7 @@ import type { Stroke, StrokePoint } from "../types/ink";
 import type { PageData, PageOrientation, PageTemplateConfig } from "../types/notebook";
 import { parsePlist, type PlistValue } from "./PlistParser";
 import { importOneNoteSection } from "./onenote/OneNoteImporter";
+import { convertNoteshelfAnnotations, type NoteshelfPageConversion } from "./NoteshelfAnnotations";
 
 /** Upper bounds on uncompressed archive contents (guards against zip bombs exhausting memory). */
 export const MAX_ARCHIVE_ENTRY_BYTES = 512 * 1024 * 1024;
@@ -46,6 +47,13 @@ function decodeXournalXml(bytes: Uint8Array): string {
   }
   if (bytes.length > MAX_XOPP_XML_BYTES) throw new Error("Xournal++ file is too large to import safely.");
   return strFromU8(bytes);
+}
+
+/** Parses Noteshelf's "{{x, y}}, {w, h}}" page rect (note the unbalanced braces). */
+function parseNoteshelfRect(raw: string): { width: number; height: number } | null {
+  const nums = raw.match(/-?\d+(?:\.\d+)?/g)?.map(Number) ?? [];
+  if (nums.length < 4 || !(nums[2] > 0) || !(nums[3] > 0)) return null;
+  return { width: nums[2], height: nums[3] };
 }
 
 function isPlistDict(v: PlistValue | undefined): v is { [key: string]: PlistValue } {
@@ -617,6 +625,8 @@ export class ArchiveImporter {
         bookmarked: p.isBookmarked === true,
         bookmarkTitle: typeof p.bookmarkTitle === "string" ? p.bookmarkTitle : "",
         bookmarkColor: typeof p.bookmarkColor === "string" ? p.bookmarkColor : "",
+        uuid: typeof p.uuid === "string" ? p.uuid : "",
+        rect: parseNoteshelfRect(typeof p.pdfKitPageRect === "string" ? p.pdfKitPageRect : ""),
       }))
       .filter((e) => e.pdfName);
     if (entries.length === 0) return null;
@@ -666,11 +676,46 @@ export class ArchiveImporter {
       relPaths.set(name, await store.saveAttachment(loaded.handle.dirPath, `${stem}.pdf`, files[rec.key]));
     }
 
+    // Handwriting, shapes, text boxes and pictures live in per-page SQLite databases
+    const resourceKeys = keys.filter((k) => k.startsWith(`${root}Resources/`) && !k.endsWith("/"));
+    const findResource = (id: string) => {
+      const key = resourceKeys.find((k) => k.slice(k.lastIndexOf("/") + 1).toLowerCase().startsWith(`${id.toLowerCase()}.`));
+      return key ? { name: key.slice(key.lastIndexOf("/") + 1), data: files[key] } : undefined;
+    };
+    const saveImage = (name: string, data: Uint8Array) => store.saveAttachment(loaded.handle.dirPath, name, data);
+    let strokeTotal = 0;
+    let annotatedPages = 0;
+    let stickers = 0;
+    let unreadable = 0;
+    const annotations = new Map<number, NoteshelfPageConversion>();
+    for (let i = 0; i < usable.length; i++) {
+      const e = usable[i];
+      const db = e.uuid ? files[`${root}Annotations/${e.uuid}`] : undefined;
+      if (!db) continue;
+      const pi = pdfInfo.get(e.pdfName)!.info.pages[e.pageIndex - 1];
+      const shownWidth = pi.rotation % 180 === 90 ? pi.height : pi.width;
+      const scale = shownWidth / (e.rect?.width || 1200);
+      try {
+        const conv = await convertNoteshelfAnnotations(db, scale, findResource, saveImage, (data, widthPx) =>
+          this.pdfImporter.renderPdfToPng(data, widthPx),
+        );
+        annotations.set(i, conv);
+        strokeTotal += conv.strokes.length;
+        stickers += conv.stickers;
+        if (conv.strokes.length + conv.elements.length > 0) annotatedPages++;
+      } catch {
+        unreadable++;
+      }
+    }
+
     const now = Date.now();
-    const specs = usable.map((e) => {
+    const specs = usable.map((e, i) => {
       const pi = pdfInfo.get(e.pdfName)!.info.pages[e.pageIndex - 1];
       const orientation: PageOrientation = pi.width > pi.height ? "landscape" : "portrait";
+      const conv = annotations.get(i);
       return {
+        strokes: conv?.strokes,
+        elements: conv?.elements,
         sizePreset: "custom" as const,
         orientation,
         customDimensions: { width: pi.width, height: pi.height },
@@ -700,26 +745,15 @@ export class ArchiveImporter {
     if (first.pdfLinks) p1.pdfLinks = first.pdfLinks;
     p1.rotation = first.rotation;
     if (first.bookmark) p1.bookmark = first.bookmark;
+    if (first.strokes) p1.strokes = first.strokes;
+    if (first.elements) p1.elements = first.elements;
     const added = await store.addPagesBatch(loaded.handle, loaded.pages, rest, undefined, { syncMarkdown: false });
-    // addPagesBatch does not take rotation/bookmarks; apply them before the final save
-    let needsResave = false;
-    added.forEach((page, i) => {
-      const spec = rest[i];
-      if (spec.rotation) {
-        page.rotation = spec.rotation;
-        needsResave = true;
-      }
-      if (spec.bookmark) {
-        page.bookmark = spec.bookmark;
-        needsResave = true;
-      }
-    });
+    // addPagesBatch does not take page rotation; apply it before the final save
     await store.savePage(loaded.handle, p1, loaded.pages, loaded.index, { syncMarkdown: false });
-    if (needsResave) {
-      for (let i = 0; i < added.length; i++) {
-        if (rest[i].rotation || rest[i].bookmark) {
-          await store.savePage(loaded.handle, added[i], loaded.pages, loaded.index, { syncMarkdown: false });
-        }
+    for (let i = 0; i < added.length; i++) {
+      if (rest[i].rotation) {
+        added[i].rotation = rest[i].rotation;
+        await store.savePage(loaded.handle, added[i], loaded.pages, loaded.index, { syncMarkdown: false });
       }
     }
 
@@ -744,15 +778,17 @@ export class ArchiveImporter {
     const skipped = entries.length - usable.length;
     if (skipped > 0) notes.push(`${skipped} page(s) referenced missing or unreadable PDF data and were skipped.`);
     if (annotationFiles > 0) {
-      notes.push(`${annotationFiles} Noteshelf handwriting/annotation file(s) are not converted yet; the PDF pages underneath were imported.`);
+      notes.push(`Converted handwriting on ${annotatedPages} page(s): ${strokeTotal} stroke(s) and shape(s) as editable ink.`);
     }
+    if (stickers > 0) notes.push(`${stickers} Noteshelf sticker(s) could not be converted.`);
+    if (unreadable > 0) notes.push(`${unreadable} annotation file(s) could not be read.`);
     return {
       notebook: loaded,
       detectedFormat: "noteshelf-archive",
       importedPages: loaded.pages.length,
       importedAudioCount: 0,
-      preservation: annotationFiles > 0 || skipped > 0 ? "partial" : "flattened",
-      importedEditableStrokeCount: 0,
+      preservation: skipped > 0 || stickers > 0 || unreadable > 0 ? "partial" : strokeTotal > 0 ? "editable-ink" : "flattened",
+      importedEditableStrokeCount: strokeTotal,
       flattenedItemCount: loaded.pages.length,
       notes,
     };
