@@ -20,6 +20,14 @@ import { sanitizeHexColor } from "../utils/sanitize";
 
 export type LassoMode = "freeform" | "rectangle";
 
+/** Selection transform handles (matches PageRenderer.renderSelectionBox layout). */
+export type SelectionHandle = "nw" | "n" | "ne" | "e" | "se" | "s" | "sw" | "w" | "rotate";
+
+/** Padding between the selection bbox and the drawn marquee (world units). */
+export const SELECTION_PAD = 6;
+/** Distance of the rotation knob above the marquee (world units). */
+export const SELECTION_ROTATE_OFFSET = 22;
+
 export interface SelectionState {
   strokeIds: string[];
   elementIds: string[];
@@ -178,6 +186,46 @@ export class LassoTool {
   }
 
   /**
+   * Returns which transform handle (if any) lies under `p`. `zoom` keeps the touch target
+   * a comfortable size on screen regardless of zoom level.
+   */
+  hitTestHandle(page: PageData, p: Point2D, zoom = 1): SelectionHandle | null {
+    const sel = this.getSelectionState(page);
+    if (!sel.bbox) return null;
+    const x = sel.bbox.minX - SELECTION_PAD;
+    const y = sel.bbox.minY - SELECTION_PAD;
+    const w = sel.bbox.maxX - sel.bbox.minX + SELECTION_PAD * 2;
+    const h = sel.bbox.maxY - sel.bbox.minY + SELECTION_PAD * 2;
+    const r = Math.max(7, 14 / Math.max(0.1, zoom));
+    const candidates: [SelectionHandle, number, number][] = [
+      ["rotate", x + w * 0.5, y - SELECTION_ROTATE_OFFSET],
+      ["nw", x, y],
+      ["ne", x + w, y],
+      ["se", x + w, y + h],
+      ["sw", x, y + h],
+      ["n", x + w * 0.5, y],
+      ["e", x + w, y + h * 0.5],
+      ["s", x + w * 0.5, y + h],
+      ["w", x, y + h * 0.5],
+    ];
+    let best: SelectionHandle | null = null;
+    let bestD = r;
+    for (const [id, hx, hy] of candidates) {
+      const d = Math.hypot(p.x - hx, p.y - hy);
+      if (d <= bestD) {
+        best = id;
+        bestD = d;
+      }
+    }
+    return best;
+  }
+
+  /** Selected elements (for UI that reacts to e.g. a selected sticker). */
+  getSelectedElements(page: PageData): PageElement[] {
+    return page.elements.filter((e) => this.selectedElementIds.has(e.id));
+  }
+
+  /**
    * Applies an affine 2D transform (move / resize / rotate) to all selected strokes & elements.
    */
   applyTransform(page: PageData, transform: Transform2D): void {
@@ -219,7 +267,12 @@ export class LassoTool {
     for (const el of page.elements) {
       if (!this.selectedElementIds.has(el.id)) continue;
       if (el.type === "shape") el.strokeColor = safe;
-      else if (el.type === "text") el.color = safe;
+      else if (el.type === "text") {
+        el.color = safe;
+        if (Array.isArray(el.paragraphs)) {
+          for (const para of el.paragraphs) for (const run of para.runs ?? []) delete run.color;
+        }
+      }
       else if (el.type === "connector") el.strokeColor = safe;
       else if (el.type === "wikilink") el.color = safe;
       el.updatedAt = Date.now();

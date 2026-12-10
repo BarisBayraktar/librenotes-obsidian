@@ -22,7 +22,21 @@ import { TileRenderer } from "../canvas/TileRenderer";
 import { ShapeRecognizer } from "../tools/ShapeRecognizer";
 import { RulerTool } from "../tools/RulerTool";
 import { LassoTool } from "../tools/LassoTool";
-import { BUILTIN_STICKERS } from "../tools/StickerLibrary";
+import {
+  TEXT_HIGHLIGHT_COLORS,
+  getParagraphs,
+} from "../canvas/RichText";
+import { RichTextEditor } from "./RichTextEditor";
+import {
+  BUILTIN_STICKERS,
+  STICKER_CATEGORIES,
+  STICKER_COLOR_SWATCHES,
+  getStickerById,
+  renderStickerSvg,
+  type StickerCategory,
+} from "../tools/StickerLibrary";
+import type { SelectionHandle } from "../tools/LassoTool";
+import type { PageElement, StickerElement } from "../types/elements";
 import { UndoManager } from "../history/UndoManager";
 import { AudioSyncEngine } from "../audio/AudioSyncEngine";
 import { CanvasVideoRecorder } from "../audio/CanvasVideoRecorder";
@@ -212,6 +226,21 @@ export class CanvasView extends ItemView {
   private draggingRuler = false;
   private rotatingRuler = false;
   private draggingSelection = false;
+  /** Live resize / rotate gesture on the current selection's transform handles. */
+  private selectionGesture: {
+    handle: SelectionHandle;
+    centerX: number;
+    centerY: number;
+    lastAngle: number;
+  } | null = null;
+  /** Deep copies of the selection before a move/resize/rotate, for undo. */
+  private selectionGestureBefore: { strokes: Stroke[]; elements: PageElement[] } | null = null;
+  /** Where a lasso gesture started (a short tap selects the element under the pen). */
+  private lassoTapStart: Point2D | null = null;
+  private stickerCategory: StickerCategory | "All" = "All";
+  /** Tint applied to colorable stickers; null keeps each sticker's own default color. */
+  private stickerTint: string | null = null;
+  private stickerQuery = "";
   private panningWithMouse = false;
   private holdSnapTimer: number | null = null;
   private autosaveTimer: number | null = null;
@@ -759,9 +788,6 @@ export class CanvasView extends ItemView {
     if (!this.readOnlyMode && this.rulerTool.getState().visible) {
       this.renderRulerBar(root);
     }
-    if (!this.readOnlyMode && this.showStickerDrawer) {
-      this.renderStickerBar(root);
-    }
     if (this.notebook.handle.metadata.audioRecordings.length > 0 || this.audioEngine.isRecording()) {
       this.renderAudioPlaybackBar(root);
     }
@@ -1035,6 +1061,11 @@ export class CanvasView extends ItemView {
       this.spenDebugEl = null;
       this.spenDebugLiveEl = null;
       this.spenDebugHistoryEl = null;
+    }
+
+    // Floating Noteshelf-style sticker & heading picker with live thumbnails
+    if (!this.readOnlyMode && this.showStickerDrawer) {
+      this.renderStickerPanel(this.stageEl);
     }
 
     // Floating sleek Pen / Highlighter Studio Popover Card
@@ -2139,52 +2170,22 @@ export class CanvasView extends ItemView {
       });
     };
 
-    const sel = this.lassoTool.getSelectionState(page);
-    const pivotX = sel.bbox ? (sel.bbox.minX + sel.bbox.maxX) * 0.5 : 0;
-    const pivotY = sel.bbox ? (sel.bbox.minY + sel.bbox.maxY) * 0.5 : 0;
-
-    act(
-      "+15°",
-      () =>
-        this.lassoTool.applyTransform(page, {
-          dx: 0,
-          dy: 0,
-          scaleX: 1,
-          scaleY: 1,
-          rotation: (15 * Math.PI) / 180,
-          pivotX,
-          pivotY,
-        }),
-      "rotate",
-    );
-    act(
-      "Larger",
-      () =>
-        this.lassoTool.applyTransform(page, {
-          dx: 0,
-          dy: 0,
-          scaleX: 1.15,
-          scaleY: 1.15,
-          rotation: 0,
-          pivotX,
-          pivotY,
-        }),
-      "plus",
-    );
-    act(
-      "Smaller",
-      () =>
-        this.lassoTool.applyTransform(page, {
-          dx: 0,
-          dy: 0,
-          scaleX: 0.87,
-          scaleY: 0.87,
-          rotation: 0,
-          pivotX,
-          pivotY,
-        }),
-      "minus",
-    );
+    const transformAroundCenter = (scale: number, rotation: number) => {
+      const box = this.lassoTool.getSelectionState(page).bbox;
+      if (!box) return;
+      this.lassoTool.applyTransform(page, {
+        dx: 0,
+        dy: 0,
+        scaleX: scale,
+        scaleY: scale,
+        rotation,
+        pivotX: (box.minX + box.maxX) * 0.5,
+        pivotY: (box.minY + box.maxY) * 0.5,
+      });
+    };
+    act("+15°", () => transformAroundCenter(1, (15 * Math.PI) / 180), "rotate");
+    act("Larger", () => transformAroundCenter(1.15, 0), "plus");
+    act("Smaller", () => transformAroundCenter(0.87, 0), "minus");
     act("Duplicate", () => this.lassoTool.duplicateSelection(page), "duplicate");
     act("Group", () => this.lassoTool.groupSelection(page));
 
@@ -2193,10 +2194,51 @@ export class CanvasView extends ItemView {
     });
     recolor.addEventListener("input", () => {
       this.lassoTool.recolorSelection(page, recolor.value);
+      for (const el of this.lassoTool.getSelectedElements(page)) {
+        if (el.type === "sticker") this.retintSticker(el, recolor.value);
+      }
       this.tileRenderer.markDirty();
       this.queueAutosave();
       this.scheduleRender();
     });
+
+    // Highlight whole text boxes in the selection
+    const selectedText = this.lassoTool
+      .getSelectedElements(page)
+      .filter((e): e is TextElement => e.type === "text" && e.latex === undefined);
+    if (selectedText.length > 0) {
+      const hlWrap = bar.createDiv({ cls: "ln-lasso-hl", attr: { title: "Highlight selected text" } });
+      hlWrap.createSpan({ cls: "ln-subbar-label", text: "Highlight:" });
+      const applyHl = (color: string | null) => {
+        for (const el of selectedText) {
+          const paras = getParagraphs(el);
+          for (const para of paras) {
+            for (const run of para.runs) {
+              if (color) run.highlight = color;
+              else delete run.highlight;
+            }
+          }
+          el.paragraphs = paras;
+          el.updatedAt = Date.now();
+        }
+        this.tileRenderer.markDirty();
+        this.queueAutosave();
+        this.scheduleRender();
+      };
+      for (const hl of TEXT_HIGHLIGHT_COLORS.slice(0, 5)) {
+        const dot = hlWrap.createEl("button", {
+          cls: "ln-lasso-hl-dot",
+          attr: { type: "button", title: hl.label, "aria-label": `Highlight ${hl.label}` },
+        });
+        dot.style.backgroundColor = hl.color;
+        dot.addEventListener("click", () => applyHl(hl.color));
+      }
+      const none = hlWrap.createEl("button", {
+        cls: "ln-lasso-hl-dot is-none",
+        attr: { type: "button", title: "Remove highlight", "aria-label": "Remove highlight" },
+      });
+      none.addEventListener("click", () => applyHl(null));
+    }
 
     // Killer Obsidian conversion actions: Handwriting -> Markdown / LaTeX / [[Wikilink]] / #Tag / Heading!
     const convertTargets: [ConversionTarget, string][] = [
@@ -2260,20 +2302,332 @@ export class CanvasView extends ItemView {
     bar.createEl("button", { cls: "ln-btn-sm", text: "↻ +15°" }).addEventListener("click", () => rotate(15));
   }
 
-  private renderStickerBar(root: HTMLElement): void {
-    const bar = root.createDiv({ cls: "ln-subbar" });
-    bar.createSpan({ cls: "ln-subbar-label", text: "Stickers (tap page to place):" });
-    for (const st of BUILTIN_STICKERS) {
-      const btn = bar.createEl("button", {
-        cls: `ln-btn-sm ${this.activeStickerId === st.id ? "is-active" : ""}`,
-        text: st.name,
+  private renderStickerPanel(host: HTMLElement): void {
+    const panel = host.createDiv({ cls: "ln-sticker-panel" });
+    panel.addEventListener("pointerdown", (e) => e.stopPropagation());
+    panel.addEventListener("keydown", (e) => e.stopPropagation());
+
+    const header = panel.createDiv({ cls: "ln-sticker-panel-head" });
+    header.createSpan({ cls: "ln-sticker-panel-title", text: "Stickers & Headings" });
+    const search = header.createEl("input", {
+      cls: "ln-sticker-search",
+      attr: { type: "search", placeholder: "Search…", value: this.stickerQuery },
+    });
+    const closeBtn = header.createEl("button", {
+      cls: "ln-ghost-icon-btn ln-ghost-icon-sm",
+      text: "✕",
+      attr: { type: "button", title: "Hide sticker panel (tap the sticker tool to reopen)" },
+    });
+    closeBtn.addEventListener("click", () => {
+      this.showStickerDrawer = false;
+      this.buildWorkspaceDom();
+      this.resizeCanvas();
+    });
+
+    const tabs = panel.createDiv({ cls: "ln-sticker-tabs" });
+    const colorRow = panel.createDiv({ cls: "ln-sticker-colors" });
+    const grid = panel.createDiv({ cls: "ln-sticker-grid" });
+    panel.createDiv({
+      cls: "ln-sticker-hint",
+      text: "Tap a thumbnail to drop it on the page, or tap the paper to place it there. Drag the corner handles to resize and the round knob to rotate. Colors also recolor the selected sticker.",
+    });
+
+    const paintTabs = () => {
+      tabs.empty();
+      for (const cat of ["All", ...STICKER_CATEGORIES] as const) {
+        const count =
+          cat === "All" ? BUILTIN_STICKERS.length : BUILTIN_STICKERS.filter((s) => s.category === cat).length;
+        const chip = tabs.createEl("button", {
+          cls: `ln-sticker-tab ${this.stickerCategory === cat ? "is-active" : ""}`,
+          text: `${cat} · ${count}`,
+          attr: { type: "button" },
+        });
+        chip.addEventListener("click", () => {
+          this.stickerCategory = cat;
+          paintTabs();
+          paintGrid();
+        });
+      }
+    };
+
+    const applyTint = (color: string | null) => {
+      this.stickerTint = color;
+      const page = this.getCurrentPage();
+      if (page) {
+        let changed = false;
+        for (const el of this.lassoTool.getSelectedElements(page)) {
+          if (el.type === "sticker" && this.retintSticker(el, color)) changed = true;
+        }
+        if (changed) this.queueAutosave();
+      }
+      paintColors();
+      paintGrid();
+    };
+
+    const paintColors = () => {
+      colorRow.empty();
+      colorRow.createSpan({ cls: "ln-sticker-colors-label", text: "Color" });
+      const orig = colorRow.createEl("button", {
+        cls: `ln-sticker-color-orig ${this.stickerTint === null ? "is-active" : ""}`,
+        text: "Original",
+        attr: { type: "button", title: "Use each sticker's original color" },
       });
-      btn.addEventListener("click", () => {
-        this.activeStickerId = st.id;
-        this.buildWorkspaceDom();
-        this.resizeCanvas();
+      orig.addEventListener("click", () => applyTint(null));
+      for (const sw of STICKER_COLOR_SWATCHES) {
+        const dot = colorRow.createEl("button", {
+          cls: `ln-sticker-swatch ${this.stickerTint === sw.color ? "is-active" : ""}`,
+          attr: { type: "button", title: sw.label, "aria-label": sw.label },
+        });
+        dot.style.backgroundColor = sw.color;
+        dot.addEventListener("click", () => applyTint(sw.color));
+      }
+      const custom = colorRow.createEl("input", {
+        cls: "ln-sticker-custom-color",
+        attr: { type: "color", value: this.stickerTint ?? "#4f46e5", title: "Custom color" },
+      });
+      custom.addEventListener("change", () => applyTint(custom.value));
+    };
+
+    const paintGrid = () => {
+      grid.empty();
+      const q = this.stickerQuery.trim().toLowerCase();
+      const defs = BUILTIN_STICKERS.filter(
+        (d) =>
+          (this.stickerCategory === "All" || d.category === this.stickerCategory) &&
+          (!q || d.name.toLowerCase().includes(q) || d.category.toLowerCase().includes(q)),
+      );
+      if (defs.length === 0) {
+        grid.createDiv({ cls: "ln-sticker-empty", text: "No stickers match." });
+        return;
+      }
+      let lastCat = "";
+      for (const def of defs) {
+        if (this.stickerCategory === "All" && def.category !== lastCat) {
+          lastCat = def.category;
+          grid.createDiv({ cls: "ln-sticker-grid-heading", text: def.category });
+        }
+        const wide = def.defaultWidth / def.defaultHeight > 2.2;
+        const cell = grid.createEl("button", {
+          cls: `ln-sticker-cell ${wide ? "is-wide" : ""} ${this.activeStickerId === def.id ? "is-active" : ""}`,
+          attr: { type: "button", title: def.tintable ? `${def.name} (colorable)` : def.name },
+        });
+        const img = cell.createEl("img", {
+          attr: {
+            alt: def.name,
+            draggable: "false",
+            src: `data:image/svg+xml;charset=utf-8,${encodeURIComponent(
+              renderStickerSvg(def, this.stickerTint ?? undefined),
+            )}`,
+          },
+        });
+        img.loading = "lazy";
+        if (def.tintable) cell.createSpan({ cls: "ln-sticker-tint-dot", attr: { "aria-hidden": "true" } });
+        cell.addEventListener("click", () => {
+          this.activeStickerId = def.id;
+          const page = this.getCurrentPage();
+          if (page) this.placeSticker(page, this.getViewportCenterWorld(page));
+          grid.querySelectorAll(".ln-sticker-cell.is-active").forEach((n) => n.removeClass("is-active"));
+          cell.addClass("is-active");
+        });
+      }
+    };
+
+    search.addEventListener("input", () => {
+      this.stickerQuery = search.value;
+      paintGrid();
+    });
+
+    paintTabs();
+    paintColors();
+    paintGrid();
+  }
+
+  /** Re-colors a tintable sticker element; returns false for fixed-color stickers. */
+  private retintSticker(el: StickerElement, color: string | null): boolean {
+    const def = getStickerById(el.stickerId);
+    if (!def?.tintable) return false;
+    if (color) el.tintColor = color;
+    else delete el.tintColor;
+    el.svgData = renderStickerSvg(def, color ?? undefined);
+    el.updatedAt = Date.now();
+    this.imageCache.delete(`sticker:${el.id}`);
+    this.cacheStickerSvg(el.id, el.svgData);
+    this.tileRenderer.markDirty();
+    this.scheduleRender();
+    return true;
+  }
+
+  /** Topmost element under a world point (respects element rotation). */
+  private hitTestElementAt(
+    page: PageData,
+    world: Point2D,
+    filter: (el: PageElement) => boolean = () => true,
+  ): PageElement | null {
+    const ordered = page.elements
+      .map((el, i) => ({ el, i }))
+      .sort((a, b) => (b.el.zIndex ?? 0) - (a.el.zIndex ?? 0) || b.i - a.i);
+    const pad = 4 / this.viewport.zoom;
+    for (const { el } of ordered) {
+      if (!filter(el) || el.locked) continue;
+      const cx = el.x + el.width * 0.5;
+      const cy = el.y + el.height * 0.5;
+      const cos = Math.cos(-(el.rotation || 0));
+      const sin = Math.sin(-(el.rotation || 0));
+      const lx = (world.x - cx) * cos - (world.y - cy) * sin;
+      const ly = (world.x - cx) * sin + (world.y - cy) * cos;
+      if (Math.abs(lx) <= el.width * 0.5 + pad && Math.abs(ly) <= el.height * 0.5 + pad) return el;
+    }
+    return null;
+  }
+
+  /** Starts a handle resize/rotate or a body drag on the current selection. */
+  private beginSelectionGesture(page: PageData, world: Point2D): boolean {
+    if (!this.lassoTool.hasSelection()) return false;
+    const handle = this.lassoTool.hitTestHandle(page, world, this.viewport.zoom);
+    const sel = this.lassoTool.getSelectionState(page);
+    if (!sel.bbox) return false;
+    if (handle) {
+      const centerX = (sel.bbox.minX + sel.bbox.maxX) * 0.5;
+      const centerY = (sel.bbox.minY + sel.bbox.maxY) * 0.5;
+      this.selectionGesture = {
+        handle,
+        centerX,
+        centerY,
+        lastAngle: Math.atan2(world.y - centerY, world.x - centerX),
+      };
+    } else if (this.lassoTool.hitTestSelection(page, world)) {
+      this.draggingSelection = true;
+    } else {
+      return false;
+    }
+    this.selectionGestureBefore = {
+      strokes: this.lassoTool.getSelectedStrokes(page).map((st) => JSON.parse(JSON.stringify(st)) as Stroke),
+      elements: this.lassoTool
+        .getSelectedElements(page)
+        .map((el) => JSON.parse(JSON.stringify(el)) as PageElement),
+    };
+    return true;
+  }
+
+  private updateSelectionGesture(page: PageData, world: Point2D): void {
+    const g = this.selectionGesture;
+    if (!g) {
+      if (!this.draggingSelection || !this.lastWorldPoint) return;
+      this.lassoTool.applyTransform(page, {
+        dx: world.x - this.lastWorldPoint.x,
+        dy: world.y - this.lastWorldPoint.y,
+        scaleX: 1,
+        scaleY: 1,
+        rotation: 0,
+        pivotX: 0,
+        pivotY: 0,
+      });
+      this.tileRenderer.markDirty();
+      return;
+    }
+
+    if (g.handle === "rotate") {
+      const angle = Math.atan2(world.y - g.centerY, world.x - g.centerX);
+      let delta = angle - g.lastAngle;
+      if (delta > Math.PI) delta -= Math.PI * 2;
+      if (delta < -Math.PI) delta += Math.PI * 2;
+      g.lastAngle = angle;
+      this.lassoTool.applyTransform(page, {
+        dx: 0,
+        dy: 0,
+        scaleX: 1,
+        scaleY: 1,
+        rotation: delta,
+        pivotX: g.centerX,
+        pivotY: g.centerY,
+      });
+      this.tileRenderer.markDirty();
+      return;
+    }
+
+    const box = this.lassoTool.getSelectionState(page).bbox;
+    if (!box) return;
+    const w = box.maxX - box.minX;
+    const h = box.maxY - box.minY;
+    const hx = g.handle.includes("e") ? 1 : g.handle.includes("w") ? -1 : 0;
+    const hy = g.handle.includes("s") ? 1 : g.handle.includes("n") ? -1 : 0;
+    // Pointer position mapped back from the padded marquee onto the raw bbox edge
+    const px = world.x - hx * 6;
+    const py = world.y - hy * 6;
+    const anchorX = hx > 0 ? box.minX : hx < 0 ? box.maxX : (box.minX + box.maxX) * 0.5;
+    const anchorY = hy > 0 ? box.minY : hy < 0 ? box.maxY : (box.minY + box.maxY) * 0.5;
+    const minSize = 12;
+    let sx = 1;
+    let sy = 1;
+    if (hx !== 0 && hy !== 0) {
+      // Corner: uniform scale, projected onto the bbox diagonal so wide banners scale smoothly
+      const dX = hx * w;
+      const dY = hy * h;
+      const len2 = dX * dX + dY * dY;
+      if (len2 < 1) return;
+      let s = ((px - anchorX) * dX + (py - anchorY) * dY) / len2;
+      s = Math.max(s, minSize / Math.max(1, Math.min(w, h)));
+      sx = s;
+      sy = s;
+    } else if (hx !== 0) {
+      if (w < 1) return;
+      sx = Math.max(minSize, hx * (px - anchorX)) / w;
+    } else if (hy !== 0) {
+      if (h < 1) return;
+      sy = Math.max(minSize, hy * (py - anchorY)) / h;
+    }
+    if (!Number.isFinite(sx) || !Number.isFinite(sy) || (Math.abs(sx - 1) < 1e-3 && Math.abs(sy - 1) < 1e-3)) {
+      return;
+    }
+    this.lassoTool.applyTransform(page, {
+      dx: 0,
+      dy: 0,
+      scaleX: sx,
+      scaleY: sy,
+      rotation: 0,
+      pivotX: anchorX,
+      pivotY: anchorY,
+    });
+    this.tileRenderer.markDirty();
+  }
+
+  private endSelectionGesture(page: PageData): void {
+    const before = this.selectionGestureBefore;
+    const label = this.selectionGesture
+      ? this.selectionGesture.handle === "rotate"
+        ? "Rotate selection"
+        : "Resize selection"
+      : "Move selection";
+    this.selectionGesture = null;
+    this.draggingSelection = false;
+    this.selectionGestureBefore = null;
+    if (before) {
+      const after = {
+        strokes: this.lassoTool.getSelectedStrokes(page).map((st) => JSON.parse(JSON.stringify(st)) as Stroke),
+        elements: this.lassoTool
+          .getSelectedElements(page)
+          .map((el) => JSON.parse(JSON.stringify(el)) as PageElement),
+      };
+      const restore = (snap: { strokes: Stroke[]; elements: PageElement[] }) => {
+        for (const st of snap.strokes) {
+          const live = page.strokes.find((x) => x.id === st.id);
+          if (live) Object.assign(live, JSON.parse(JSON.stringify(st)));
+        }
+        for (const el of snap.elements) {
+          const live = page.elements.find((x) => x.id === el.id);
+          if (live) Object.assign(live, JSON.parse(JSON.stringify(el)));
+        }
+        this.tileRenderer.markDirty();
+      };
+      this.undoManager.pushExecuted({
+        label,
+        timestamp: Date.now(),
+        execute: () => restore(after),
+        undo: () => restore(before),
       });
     }
+    this.tileRenderer.markDirty();
+    this.queueAutosave();
   }
 
   private renderAudioPlaybackBar(root: HTMLElement): void {
@@ -3107,11 +3461,10 @@ export class CanvasView extends ItemView {
     }
 
     if (effectiveTool === "lasso") {
-      if (this.lassoTool.hitTestSelection(page, world)) {
-        this.draggingSelection = true;
-      } else {
+      if (!this.beginSelectionGesture(page, world)) {
         this.lassoTool.clearSelection();
         this.lassoTool.beginLasso(world);
+        this.lassoTapStart = world;
       }
       this.scheduleRender();
       return;
@@ -3160,6 +3513,24 @@ export class CanvasView extends ItemView {
       return;
     }
     if (effectiveTool === "sticker") {
+      // Noteshelf-style: drag handles to resize/rotate, drag body to move, tap another
+      // sticker to select it, tap empty paper to deselect (then tap again to place).
+      if (this.beginSelectionGesture(page, world)) {
+        this.scheduleRender();
+        return;
+      }
+      const hit = this.hitTestElementAt(page, world, (e) => e.type === "sticker");
+      if (hit) {
+        this.lassoTool.selectByIds([], [hit.id], page);
+        this.beginSelectionGesture(page, world);
+        this.scheduleRender();
+        return;
+      }
+      if (this.lassoTool.hasSelection()) {
+        this.lassoTool.clearSelection();
+        this.scheduleRender();
+        return;
+      }
       this.placeSticker(page, world);
       return;
     }
@@ -3435,27 +3806,20 @@ export class CanvasView extends ItemView {
       return;
     }
 
-    if (effectiveTool === "lasso") {
-      if (this.draggingSelection && this.lastWorldPoint) {
-        const dx = world.x - this.lastWorldPoint.x;
-        const dy = world.y - this.lastWorldPoint.y;
-        this.lassoTool.applyTransform(page, {
-          dx,
-          dy,
-          scaleX: 1,
-          scaleY: 1,
-          rotation: 0,
-          pivotX: 0,
-          pivotY: 0,
-        });
-        this.lastWorldPoint = world;
-        this.tileRenderer.markDirty();
-      } else {
-        this.lassoTool.updateLasso(world);
-      }
+    if (this.selectionGesture || this.draggingSelection) {
+      this.updateSelectionGesture(page, world);
+      this.lastWorldPoint = world;
       this.scheduleRender();
       return;
     }
+
+    if (effectiveTool === "lasso") {
+      this.lassoTool.updateLasso(world);
+      this.scheduleRender();
+      return;
+    }
+
+    if (effectiveTool === "sticker") return;
 
     // Feed all coalesced high-Hz S Pen / Wacom samples into StrokeEngine
     if (this.strokeEngine.getActiveStroke()) {
@@ -3566,15 +3930,31 @@ export class CanvasView extends ItemView {
       return;
     }
 
+    if (this.selectionGesture || this.draggingSelection) {
+      this.endSelectionGesture(page);
+      this.scheduleRender();
+      return;
+    }
+
     if (effectiveTool === "lasso") {
-      if (this.draggingSelection) {
-        this.draggingSelection = false;
-        this.queueAutosave();
-      } else {
-        this.lassoTool.completeLasso(page);
-        this.buildWorkspaceDom();
-        this.resizeCanvas();
+      const path = this.lassoTool.getLassoPath();
+      const start = this.lassoTapStart;
+      this.lassoTapStart = null;
+      const last = path[path.length - 1];
+      const isTap =
+        !!start && (!last || Math.hypot(last.x - start.x, last.y - start.y) < 6 / this.viewport.zoom);
+      this.lassoTool.completeLasso(page);
+      if (isTap && start && !this.lassoTool.hasSelection()) {
+        const hit = this.hitTestElementAt(page, start);
+        if (hit) this.lassoTool.selectByIds([], [hit.id], page);
       }
+      this.buildWorkspaceDom();
+      this.resizeCanvas();
+      this.scheduleRender();
+      return;
+    }
+
+    if (effectiveTool === "sticker") {
       this.scheduleRender();
       return;
     }
@@ -3967,8 +4347,9 @@ export class CanvasView extends ItemView {
       return;
     }
 
+    const isRich = el.type === "text" && el.latex === undefined;
     const card = layer.createDiv({
-      cls: `ln-inline-editor ${el.type === "sticky-note" ? "is-sticky" : el.latex !== undefined ? "is-latex" : "is-text"}`,
+      cls: `ln-inline-editor ${el.type === "sticky-note" ? "is-sticky" : el.latex !== undefined ? "is-latex" : "is-text is-rich"}`,
     });
     this.activeEditorEl = card;
     card.addEventListener("pointerdown", (e) => e.stopPropagation());
@@ -4044,7 +4425,7 @@ export class CanvasView extends ItemView {
         this.renderInteractiveEditorOverlay();
         this.scheduleRender();
       });
-    } else {
+    } else if (!isRich) {
       const minusBtn = toolbar.createEl("button", {
         cls: "ln-inline-mini-btn",
         text: "A−",
@@ -4167,6 +4548,26 @@ export class CanvasView extends ItemView {
       }
     }
 
+    if (isRich && el.type === "text") {
+      toolbar.createSpan({ cls: "ln-inline-editor-title", text: "Text" });
+      toolbar.appendChild(delBtn);
+      toolbar.appendChild(doneBtn);
+      const editor = new RichTextEditor(card, el, {
+        zoom: this.viewport.zoom,
+        onChange: () => {
+          this.syncInteractiveEditorPosition();
+          this.tileRenderer.markDirty();
+          this.queueAutosave();
+          this.scheduleRender();
+        },
+        onDone: () => doneBtn.click(),
+      });
+      this.attachInlineResizeHandle(card, el);
+      this.syncInteractiveEditorPosition();
+      editor.focus();
+      return;
+    }
+
     const area = card.createEl("textarea", {
       cls: "ln-inline-textarea",
       attr: {
@@ -4205,7 +4606,14 @@ export class CanvasView extends ItemView {
       }
     });
 
-    // Bottom-right interactive resize handle
+    this.attachInlineResizeHandle(card, el);
+
+    this.syncInteractiveEditorPosition();
+    area.focus();
+  }
+
+  /** Bottom-right drag handle that resizes the element being edited. */
+  private attachInlineResizeHandle(card: HTMLElement, el: PageElement): void {
     const resizer = card.createDiv({ cls: "ln-inline-resize-handle", attr: { title: "Drag to resize" } });
     let resizing = false;
     let rsX = 0;
@@ -4243,8 +4651,6 @@ export class CanvasView extends ItemView {
       this.windowDragCleanups.add(onResizeUp);
     });
 
-    this.syncInteractiveEditorPosition();
-    area.focus();
   }
 
   private syncInteractiveEditorPosition(): void {
@@ -4350,11 +4756,14 @@ export class CanvasView extends ItemView {
   private placeSticker(page: PageData, world: Point2D): void {
     const def = BUILTIN_STICKERS.find((s) => s.id === this.activeStickerId) ?? BUILTIN_STICKERS[0];
     const elId = generateId("stc");
+    const tint = def.tintable ? this.stickerTint ?? def.defaultColor : undefined;
+    const svg = renderStickerSvg(def, tint);
     page.elements.push({
       id: elId,
       type: "sticker",
       stickerId: def.id,
-      svgData: def.svg,
+      svgData: svg,
+      tintColor: tint,
       x: world.x - def.defaultWidth * 0.5,
       y: world.y - def.defaultHeight * 0.5,
       width: def.defaultWidth,
@@ -4364,7 +4773,21 @@ export class CanvasView extends ItemView {
       createdAt: Date.now(),
       updatedAt: Date.now(),
     });
-    this.cacheStickerSvg(elId, def.svg);
+    this.cacheStickerSvg(elId, svg);
+    // Select the fresh sticker so its resize / rotate handles are immediately available
+    this.lassoTool.selectByIds([], [elId], page);
+    const placed = page.elements[page.elements.length - 1];
+    this.undoManager.pushExecuted({
+      label: "Place sticker",
+      timestamp: Date.now(),
+      execute: () => {
+        if (!page.elements.some((e) => e.id === elId)) page.elements.push(placed);
+      },
+      undo: () => {
+        page.elements = page.elements.filter((e) => e.id !== elId);
+        this.lassoTool.clearSelection();
+      },
+    });
     this.tileRenderer.markDirty();
     this.queueAutosave();
     this.scheduleRender();
@@ -5093,6 +5516,10 @@ export class CanvasView extends ItemView {
     if (!page || !this.canvasEl || !this.stageEl) return;
     const ctx = this.canvasEl.getContext("2d");
     if (!ctx) return;
+
+    for (const el of page.elements) {
+      if (el.type === "sticker" && el.svgData) this.cacheStickerSvg(el.id, el.svgData);
+    }
 
     const dpr = window.devicePixelRatio || 1;
     const pdfKey = page.pdfBackground

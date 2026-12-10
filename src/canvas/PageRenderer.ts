@@ -4,6 +4,7 @@
  * SPDX-License-Identifier: GPL-3.0-or-later
  */
 
+import { drawRichText } from "./RichText";
 import type { BoundingBox, Point2D, Stroke } from "../types/ink";
 import type {
   DiagramConnectorElement,
@@ -417,6 +418,11 @@ export class PageRenderer {
       ctx.stroke();
     }
 
+    if (!el.latex) {
+      drawRichText(ctx, el);
+      return;
+    }
+
     const weight = el.bold ? "700 " : "";
     const style = el.italic || el.latex ? "italic " : "";
     const fontFace = el.latex ? "Georgia, 'Times New Roman', serif" : el.fontFamily || "sans-serif";
@@ -679,12 +685,17 @@ export class PageRenderer {
       { x, y: y + h },
       { x, y: y + h * 0.5 },
     ];
+    // Keep handles a constant, finger/pen-friendly size on screen at any zoom
+    const t = ctx.getTransform();
+    const dpr = typeof window !== "undefined" ? window.devicePixelRatio || 1 : 1;
+    const zoom = Math.max(0.05, Math.hypot(t.a, t.b) / dpr);
+    const hs = 5.5 / zoom;
     ctx.fillStyle = "#ffffff";
     ctx.strokeStyle = "#2563eb";
-    ctx.lineWidth = 1.4;
+    ctx.lineWidth = 1.4 / zoom;
     for (const pt of handles) {
       ctx.beginPath();
-      ctx.rect(pt.x - 4, pt.y - 4, 8, 8);
+      ctx.roundRect(pt.x - hs, pt.y - hs, hs * 2, hs * 2, hs * 0.4);
       ctx.fill();
       ctx.stroke();
     }
@@ -697,7 +708,7 @@ export class PageRenderer {
     ctx.lineTo(rotX, rotY);
     ctx.stroke();
     ctx.beginPath();
-    ctx.arc(rotX, rotY, 5, 0, Math.PI * 2);
+    ctx.arc(rotX, rotY, hs * 1.15, 0, Math.PI * 2);
     ctx.fill();
     ctx.stroke();
 

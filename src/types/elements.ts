@@ -48,9 +48,39 @@ export interface ShapeElement extends BaseElement {
   label?: string;
 }
 
+/** One styled span inside a rich text paragraph. */
+export interface RichTextRun {
+  text: string;
+  bold?: boolean;
+  italic?: boolean;
+  underline?: boolean;
+  strike?: boolean;
+  /** Hex text color; falls back to the element color. */
+  color?: string;
+  /** Hex highlighter color painted behind the glyphs. */
+  highlight?: string;
+}
+
+export type RichParagraphStyle = "normal" | "title" | "h1" | "h2" | "h3" | "quote" | "code";
+
+/** OneNote-style paragraph: styled runs + block formatting (lists, headings, indent). */
+export interface RichTextParagraph {
+  runs: RichTextRun[];
+  style?: RichParagraphStyle;
+  list?: "bullet" | "number" | "check";
+  checked?: boolean;
+  indent?: number;
+  align?: "left" | "center" | "right";
+}
+
 export interface TextElement extends BaseElement {
   type: "text";
+  /** Plain-text mirror of the content (used for search, export & recognition). */
   content: string;
+  /** Rich formatted content; when present it is what gets rendered. */
+  paragraphs?: RichTextParagraph[];
+  /** Line spacing multiplier (default 1.38). */
+  lineSpacing?: number;
   fontFamily: string;
   fontSize: number;
   color: string;
