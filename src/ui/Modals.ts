@@ -667,7 +667,7 @@ export class ImportFileModal extends Modal {
 
     rightCol.createDiv({
       cls: "ln-import-apps-note",
-      text: "Goodnotes, Noteshelf, Notability, Xournal++, Samsung Notes exports, OneNote exports and more. Preservation depends on the source format.",
+      text: "OneNote, Noteshelf, Goodnotes, Notability, Xournal++, Samsung Notes exports and more. Preservation depends on the source format.",
     });
 
     const pdfNote = rightCol.createDiv({ cls: "ln-import-pdf-note" });
@@ -688,7 +688,8 @@ export class ImportFileModal extends Modal {
       ul.createEl("li", { text: "Noteshelf: Share → Export → Noteshelf (.noteshelf) or PDF." });
       ul.createEl("li", { text: "Notability: Share → Other Apps → Format: Note (.note) or PDF." });
       ul.createEl("li", { text: "Xournal++: import .xopp directly; vector strokes remain editable." });
-      ul.createEl("li", { text: "Samsung Notes / OneNote: export a portable package or PDF; proprietary ink may be flattened." });
+      ul.createEl("li", { text: "OneNote: download a section as .one from OneNote for the web / OneDrive; ink and text stay editable." });
+      ul.createEl("li", { text: "Samsung Notes: share as PDF; proprietary ink is flattened." });
       ul.createEl("li", { text: "FineNotes / Freenotes: Export as .finenote, JSON, or PDF." });
     }
 

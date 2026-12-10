@@ -15,6 +15,7 @@ import { joinVaultPath, sanitizeFilename } from "../utils/sanitize";
 import type { Stroke, StrokePoint } from "../types/ink";
 import type { PageData, PageOrientation, PageTemplateConfig } from "../types/notebook";
 import { parsePlist, type PlistValue } from "./PlistParser";
+import { importOneNoteSection } from "./onenote/OneNoteImporter";
 
 /** Upper bounds on uncompressed archive contents (guards against zip bombs exhausting memory). */
 export const MAX_ARCHIVE_ENTRY_BYTES = 512 * 1024 * 1024;
@@ -151,6 +152,7 @@ export interface ImportReport {
     | "notability-archive"
     | "samsung-notes-archive"
     | "onenote-archive"
+    | "onenote-section"
     | "generic-archive"
     | "xournalpp"
     | "image"
@@ -241,8 +243,22 @@ export class ArchiveImporter {
 
     // Proprietary OneNote packages that are not ZIP containers cannot be decoded safely in-browser.
     // Fail explicitly instead of misinterpreting binary data as Markdown.
-    if (/\.(one|onepkg)$/i.test(lower)) {
-      throw new Error("This OneNote package is not a portable ZIP/PDF export. Export the notebook or section as PDF, or provide a ZIP-based export, then import that file into LibreNotes.");
+    // 2b. Native OneNote section (.one)
+    if (lower.endsWith(".one")) {
+      const result = await importOneNoteSection(store, baseName, bytes, folder);
+      return {
+        notebook: result.notebook,
+        detectedFormat: "onenote-section",
+        importedPages: result.pages,
+        importedAudioCount: 0,
+        preservation: "partial",
+        importedEditableStrokeCount: result.strokes,
+        flattenedItemCount: result.images + result.files,
+        notes: result.notes,
+      };
+    }
+    if (lower.endsWith(".onepkg")) {
+      throw new Error("OneNote notebook packages (.onepkg) are not supported yet. Import the notebook's sections (.one files) one by one, or export them as PDF.");
     }
     if (/\.(sdocx?|snb)$/i.test(lower)) {
       throw new Error("This Samsung Notes file is not a portable ZIP export. In Samsung Notes, share the note as PDF, then import that file into LibreNotes.");

@@ -182,7 +182,7 @@ describe("PDF Export & Import, SVG Export, Markdown Export & Multi-Format Archiv
     const store = new NotebookStore(fs, "Notebooks");
     const binary = new Uint8Array([0x00, 0x01, 0x02, 0xff, 0x00, 0x10]);
     const importer = new ArchiveImporter();
-    await expect(importer.importFile(store, fs, "Section.one", binary)).rejects.toThrow(/OneNote package/);
+    await expect(importer.importFile(store, fs, "Section.one", binary)).rejects.toThrow(/Not a OneNote section/);
     await expect(importer.importFile(store, fs, "Memo.sdocx", binary)).rejects.toThrow(/Samsung Notes/);
     await expect(importer.importFile(store, fs, "mystery.bin", binary)).rejects.toThrow(/not a format LibreNotes can import/);
     const ok = await importer.importFile(store, fs, "Notes.md", strToU8("# Hello"));

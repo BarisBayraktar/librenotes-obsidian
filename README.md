@@ -97,7 +97,7 @@ It is disabled by default and requires explicit user action. See [PRIVACY.md](PR
   ```
   ````
 - **PDF Import, Interactive Navigation Macros, Annotation & Vector Export:** Import multi-page PDFs losslessly (batched for rapid 800+ page coursepacks & hyperlinked planners), automatically recognizing embedded **PDF navigation macros, divider tabs, TOC links, interactive button widgets, named destinations, `/Named` actions (`NextPage`/`PrevPage`/`FirstPage`/`LastPage`/`GoBack`/`GoForward`), `/URI` links, and hierarchical `/Outlines`**. Tap PDF tabs/links directly with a finger while S Pen Palm Rejection is ON, click in Pan mode, or `Ctrl+Click` from any tool — with Jump Back/Forward history (`Alt+←`/`Alt+→`), Quick Page Jump, and Outline & Links sidebar! Annotate with ink/highlighter/underline/strikeout/bookmarks/page rotation & reordering, and export back to **multi-page vector PDFs preserving interactive links plus an invisible searchable text layer**, standalone **SVG**, **PNG**, **Markdown + SVGs**, or portable **`.librenote`** ZIP archives.
-- **Migration & Import (0.2):** PDF, `.librenote`, FineNotes JSON, Xournal++ (`.xopp`, editable vector strokes), Noteshelf (`.noteshelf`), Goodnotes (`.goodnotes`), Notability (`.note`), Samsung Notes portable archives, OneNote portable exports, images, and Markdown. Proprietary formats are imported locally with an explicit preservation report; embedded PDFs/images are flattened rather than falsely presented as editable ink.
+- **Migration & Import (0.2):** PDF, `.librenote`, FineNotes JSON, Xournal++ (`.xopp`, editable vector strokes), Noteshelf (`.noteshelf`), Goodnotes (`.goodnotes`), Notability (`.note`), Samsung Notes portable archives, OneNote sections (`.one`, editable ink and text), images, and Markdown. Proprietary formats are imported locally with an explicit preservation report; embedded PDFs/images are flattened rather than falsely presented as editable ink.
 - **Crash Safety & Recovery:** Write-ahead `.recovery/` journal, `.ink` checksums, v0→v1 schema migration, malformed-JSON stroke salvage, per-page `.history/` snapshots, and recoverable `.trash/`.
 
 ### Migration preservation
@@ -105,9 +105,11 @@ It is disabled by default and requires explicit user action. See [PRIVACY.md](PR
 LibreNotes never uploads notebooks for conversion: every import runs locally, and each one ends with a report of what stayed editable.
 
 - **Lossless:** native `.librenote` archives.
+- **Editable ink & text:** OneNote sections (`.one` files downloaded from OneNote for the web / OneDrive): every page in order with its handwriting as editable strokes, typed text (bold, italic, colors, highlights, lists, headings) as editable text boxes, pictures, and embedded files (e.g. PDF printouts) saved as attachments and linked on the page. Text layout is approximated and tables become tab-separated lines.
 - **Editable ink:** Xournal++ `.xopp` strokes (colors, widths, highlighters, page sizes and lined/graph/dotted backgrounds; pressure variation is imported at the stroke's base width) and FineNotes-compatible JSON ink. Xournal++ text, LaTeX and images are not converted yet and are listed in the report.
-- **Flattened:** PDF pages, and the PDFs/images inside Noteshelf, Goodnotes, Notability, Samsung Notes and OneNote exports, become annotatable page backgrounds. Embedded audio is kept. Their native handwriting is not converted to editable strokes.
-- **Not supported:** binary OneNote `.one` / `.onepkg` packages; export the section as PDF instead.
+- **Page-for-page:** Noteshelf 3 notebooks keep every page in order with working PDF tabs and links; handwriting annotation files are reported, not converted yet.
+- **Flattened:** PDF pages, and the PDFs/images inside Goodnotes, Notability and Samsung Notes exports, become annotatable page backgrounds. Embedded audio is kept. Their native handwriting is not converted to editable strokes.
+- **Not supported yet:** OneNote `.onepkg` notebook packages and desktop-format `.one` files (import the sections downloaded from OneNote for the web, or export them as PDF).
 
 ---
 
