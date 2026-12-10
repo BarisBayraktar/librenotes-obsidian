@@ -5893,3 +5893,26 @@
   opacity: 0;
   pointer-events: none;
 }
+
+.ln-create-spine-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.ln-create-spine-row input[type="color"] {
+  width: 44px;
+  height: 32px;
+  padding: 0;
+  border: 1px solid var(--background-modifier-border);
+  border-radius: 8px;
+  background: none;
+  cursor: pointer;
+}
+
+.ln-create button.ln-create-chip.ln-create-chip-xs:not(#librenotes-boost) {
+  height: 28px;
+  padding: 0 10px;
+  font-size: 12px;
+  border-width: 1px;
+}

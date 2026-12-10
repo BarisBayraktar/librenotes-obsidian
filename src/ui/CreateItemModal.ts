@@ -24,9 +24,10 @@ import type {
 } from "../types/notebook";
 import type { FolderIconId, FolderPattern } from "../types/settings";
 import { renderPageTemplate, TEMPLATE_CATALOG } from "../templates/TemplateRenderer";
-import { COVER_CATALOG, generateCoverSvg, getCoverCatalogItem, type CoverCategory } from "./CoverArt";
+import { COVER_CATALOG, generateCoverSvg, getCoverCatalogItem, shadeHex, type CoverCategory } from "./CoverArt";
 import { appendFolderIcon, appendIcon, FOLDER_ICON_OPTIONS } from "./Icons";
 import { ArchiveImporter } from "../import/ArchiveImporter";
+import { PdfImporter } from "../pdf/PdfImporter";
 import { joinVaultPath, sanitizeFilename } from "../utils/sanitize";
 import { createPlannerNotebook, PLANNER_LANGUAGES, type PlannerLanguage } from "../planner/PlannerGenerator";
 
@@ -92,6 +93,7 @@ const COVER_CATEGORIES: CoverCategory[] = [
   "Grids & Gradients",
   "Classic Leather",
   "Botanical & Art",
+  "Custom",
 ];
 
 function mountSvg(container: HTMLElement, svgMarkup: string): void {
@@ -134,6 +136,7 @@ export class CreateItemModal extends Modal {
   private folder: string;
   private coverStyle: CoverStyle = "pattern-graph";
   private coverColor = "#22c55e";
+  private spineColor: string | null = null;
   private coverImageDataUrl?: string;
   private coverImageBytes?: Uint8Array;
   private coverImageName?: string;
@@ -217,6 +220,33 @@ export class CreateItemModal extends Modal {
     return joinVaultPath(this.plugin.settings.notebooksRoot || "Notebooks", "_covers");
   }
 
+  /**
+   * A cover picture from a file: pictures as they are, PDFs as their first page rendered to PNG.
+   * Returns null (after telling the user) when the file cannot be used.
+   */
+  private async coverPicture(f: File): Promise<{ name: string; bytes: Uint8Array } | null> {
+    let bytes: Uint8Array;
+    try {
+      bytes = new Uint8Array(await f.arrayBuffer());
+    } catch {
+      new Notice(`Could not read "${f.name}"; choose it again.`);
+      return null;
+    }
+    if (/\.pdf$/i.test(f.name) || f.type === "application/pdf") {
+      const png = await new PdfImporter().renderPdfToPng(bytes, 900);
+      if (!png) {
+        new Notice(`Could not draw the first page of "${f.name}".`);
+        return null;
+      }
+      return { name: f.name.replace(/\.pdf$/i, ".png"), bytes: png };
+    }
+    if (!/\.(png|jpe?g|webp|gif)$/i.test(f.name)) {
+      new Notice(`"${f.name}" is not a picture or PDF.`);
+      return null;
+    }
+    return { name: f.name, bytes };
+  }
+
   private async loadMyCovers(): Promise<void> {
     const fs = this.plugin.fsAdapter;
     for (const c of this.myCovers) URL.revokeObjectURL(c.url);
@@ -242,13 +272,15 @@ export class CreateItemModal extends Modal {
     await fs.mkdir(this.coversDir);
     const taken = new Set(this.myCovers.map((c) => c.name.toLowerCase()));
     for (const f of files) {
-      if (!/\.(png|jpe?g|webp|gif)$/i.test(f.name) || f.size > 25 * 1024 * 1024) continue;
-      const ext = f.name.slice(f.name.lastIndexOf("."));
-      const stem = sanitizeFilename(f.name.slice(0, -ext.length), "cover");
+      if (f.size > 60 * 1024 * 1024) continue;
+      const pic = await this.coverPicture(f);
+      if (!pic) continue;
+      const ext = pic.name.slice(pic.name.lastIndexOf("."));
+      const stem = sanitizeFilename(pic.name.slice(0, -ext.length), "cover");
       let name = `${stem}${ext}`;
       for (let n = 2; taken.has(name.toLowerCase()); n++) name = `${stem} ${n}${ext}`;
       taken.add(name.toLowerCase());
-      await fs.writeBinary(joinVaultPath(this.coversDir, name), new Uint8Array(await f.arrayBuffer()));
+      await fs.writeBinary(joinVaultPath(this.coversDir, name), pic.bytes);
     }
     await this.loadMyCovers();
   }
@@ -407,7 +439,13 @@ export class CreateItemModal extends Modal {
 
   private currentCover(): NotebookCover {
     if (this.coverStyle === "custom") {
-      return { style: "custom", accentColor: "#ffffff", customColor: this.coverColor, customImageDataUrl: this.coverImageDataUrl };
+      return {
+        style: "custom",
+        accentColor: "#ffffff",
+        customColor: this.coverColor,
+        customSpineColor: this.spineColor ?? shadeHex(this.coverColor, -0.28),
+        customImageDataUrl: this.coverImageDataUrl,
+      };
     }
     if (this.coverStyle.startsWith("pattern-")) {
       return { style: this.coverStyle, accentColor: "#ffffff", customColor: this.coverColor };
@@ -504,24 +542,32 @@ export class CreateItemModal extends Modal {
       if (this.coverStyle === "custom" && !this.coverImageDataUrl) this.coverStyle = "pattern-graph";
     });
 
+    this.renderCustomPictures(panel);
+  }
+
+  /** Own picture (Image…) and the My covers library. */
+  private renderCustomPictures(panel: HTMLElement): void {
     const imgBtn = panel.createEl("label", { cls: "ln-create-btn ln-create-image-btn" });
     appendIcon(imgBtn, "image", 17);
-    imgBtn.createSpan({ text: this.coverImageDataUrl ? "Replace image…" : "Image…" });
-    const file = imgBtn.createEl("input", { attr: { type: "file", accept: "image/png,image/jpeg,image/webp" } });
+    imgBtn.createSpan({ text: this.coverImageDataUrl ? "Replace image or PDF…" : "Image or PDF…" });
+    const file = imgBtn.createEl("input", { attr: { type: "file", accept: "image/png,image/jpeg,image/webp,.pdf,application/pdf" } });
     file.addEventListener("change", () => void (async () => {
       const f = file.files?.[0];
       if (!f) return;
-      if (f.size > 15 * 1024 * 1024) {
-        new Notice("That image is over 15 MB; please pick a smaller one.");
+      if (f.size > 60 * 1024 * 1024) {
+        new Notice("That file is over 60 MB; please pick a smaller one.");
         return;
       }
-      this.coverImageBytes = new Uint8Array(await f.arrayBuffer());
-      this.coverImageName = f.name;
+      const pic = await this.coverPicture(f);
+      if (!pic) return;
+      this.coverImageBytes = pic.bytes;
+      this.coverImageName = pic.name;
+      const blob = new Blob([pic.bytes.slice().buffer], { type: /\.png$/i.test(pic.name) ? "image/png" : /\.webp$/i.test(pic.name) ? "image/webp" : "image/jpeg" });
       this.coverImageDataUrl = await new Promise<string>((resolve) => {
         const reader = new FileReader();
         reader.onload = () => resolve(typeof reader.result === "string" ? reader.result : "");
         reader.onerror = () => resolve("");
-        reader.readAsDataURL(f);
+        reader.readAsDataURL(blob);
       });
       this.coverStyle = this.coverImageDataUrl ? "custom" : this.coverStyle;
       this.render();
@@ -543,16 +589,16 @@ export class CreateItemModal extends Modal {
         void this.plugin.fsAdapter.remove(c.path).then(() => this.loadMyCovers());
       });
     }
-    const add = mine.createEl("label", { cls: "ln-create-pattern ln-create-mycover-add", attr: { title: "Add pictures to My covers (kept in your vault, used as they are)" } });
+    const add = mine.createEl("label", { cls: "ln-create-pattern ln-create-mycover-add", attr: { title: "Add pictures or PDFs to My covers (kept in your vault, used as they are)" } });
     appendIcon(add, "plus", 18);
     add.createSpan({ text: "Add…" });
-    const addInput = add.createEl("input", { attr: { type: "file", multiple: "true", accept: "image/png,image/jpeg,image/webp,image/gif" } });
+    const addInput = add.createEl("input", { attr: { type: "file", multiple: "true", accept: "image/png,image/jpeg,image/webp,image/gif,.pdf,application/pdf" } });
     addInput.addEventListener("change", () => {
       const files = Array.from(addInput.files ?? []);
       if (files.length) void this.addMyCovers(files);
     });
     if (this.myCovers.length === 0) {
-      panel.createDiv({ cls: "ln-create-hint", text: "Add your own cover pictures once and pick them for any notebook. They stay in your vault (Notebooks/_covers)." });
+      panel.createDiv({ cls: "ln-create-hint", text: "Add your own cover pictures or PDFs once (a PDF uses its first page) and pick them for any notebook. They stay in your vault (Notebooks/_covers)." });
     }
   }
 
@@ -569,6 +615,10 @@ export class CreateItemModal extends Modal {
         this.render();
       });
     }
+    if (this.coverCategory === "Custom") {
+      this.renderCustomCover(panel);
+      return;
+    }
     const gridEl = panel.createDiv({ cls: "ln-create-patterns" });
     for (const opt of COVER_CATALOG.filter((c) => c.category === this.coverCategory)) {
       const b = gridEl.createEl("button", {
@@ -582,6 +632,50 @@ export class CreateItemModal extends Modal {
         this.render();
       });
     }
+  }
+
+  /** Custom: a plain cover in any colour, with its own spine colour, or your own picture. */
+  private renderCustomCover(panel: HTMLElement): void {
+    const plain = this.coverStyle === "custom" && !this.coverImageDataUrl;
+    panel.createDiv({ cls: "ln-create-label", text: "Cover colour" });
+    this.colorRow(panel, this.coverColor, (hex) => {
+      this.coverColor = hex;
+      this.coverStyle = "custom";
+      this.coverImageDataUrl = undefined;
+      this.coverImageBytes = undefined;
+      this.coverImageName = undefined;
+    });
+    const spineRow = panel.createDiv({ cls: "ln-create-spine-row" });
+    spineRow.createSpan({ cls: "ln-create-label", text: "Spine" });
+    const spineInput = spineRow.createEl("input", {
+      attr: { type: "color", value: this.spineColor ?? shadeHex(this.coverColor, -0.28), title: "Spine colour" },
+    });
+    spineInput.addEventListener("change", () => {
+      this.spineColor = spineInput.value;
+      this.coverStyle = "custom";
+      this.coverImageDataUrl = undefined;
+      this.coverImageBytes = undefined;
+      this.coverImageName = undefined;
+      this.render();
+    });
+    if (this.spineColor) {
+      const reset = spineRow.createEl("button", { cls: "ln-create-chip ln-create-chip-xs", text: "Match cover", attr: { type: "button" } });
+      reset.addEventListener("click", () => {
+        this.spineColor = null;
+        this.render();
+      });
+    }
+    if (!plain) {
+      const use = panel.createEl("button", { cls: "ln-create-btn", text: "Use a plain cover in this colour", attr: { type: "button" } });
+      use.addEventListener("click", () => {
+        this.coverStyle = "custom";
+        this.coverImageDataUrl = undefined;
+        this.coverImageBytes = undefined;
+        this.coverImageName = undefined;
+        this.render();
+      });
+    }
+    this.renderCustomPictures(panel);
   }
 
   private renderNotebookFields(right: HTMLElement): void {
