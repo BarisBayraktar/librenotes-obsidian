@@ -15,6 +15,16 @@
 
 A free/libre, cross-platform Obsidian plugin inspired by Noteshelf, Notability, and OneNote that stores everything as open, documented files directly inside your vault. No mandatory account. No proprietary cloud. No telemetry. No silent network requests.
 
+I use **Noteshelf** for handwritten lecture notes (and used **OneNote** for the same thing before that), and **Obsidian** for organizing my notes and knowledge, so I built an Obsidian plugin that combines the best of **Noteshelf, Notability, and OneNote**.
+
+**LibreNotes** is a free/libre, local-first handwritten notebook plugin with pressure-sensitive stylus and S Pen writing, paginated notebooks and templates, PDF annotation, synchronized audio, offline handwriting and math recognition, searchable handwriting, and deep Obsidian integration.
+
+It can also import notebooks from **Noteshelf 3, OneNote, Xournal++, Goodnotes, and Notability**, preserving editable handwriting and other notebook content where the source format allows it (see [Importing](#importing)).
+
+Notes remain **local-first and user-controlled**, with no mandatory account or telemetry. LibreNotes is available through the official **[Obsidian Community Plugins](https://obsidian.md/plugins?id=librenotes)** directory.
+
+**Community feedback, help, contributions, and suggestions for additions are welcome.**
+
 - **Canonical Repository:** [https://codefloe.com/BarisBayraktar/librenotes-obsidian](https://codefloe.com/BarisBayraktar/librenotes-obsidian)
 - **GitHub Mirror & Releases:** [https://github.com/BarisBayraktar/librenotes-obsidian](https://github.com/BarisBayraktar/librenotes-obsidian)
 - **Plugin ID:** `librenotes`
