@@ -10,7 +10,7 @@
  * the user's own content colours (covers, folders) are fixed hex values.
  */
 
-import { App, Modal, Notice, Setting } from "obsidian";
+import { App, Modal, Notice } from "obsidian";
 import type LibreNotesPlugin from "../main";
 import type { LoadedNotebook } from "../notebook/NotebookStore";
 import type {
@@ -26,7 +26,7 @@ import type {
   TemplateKind,
 } from "../types/notebook";
 import type { FolderIconId, FolderPattern } from "../types/settings";
-import { renderPageTemplate, TEMPLATE_CATALOG } from "../templates/TemplateRenderer";
+import { PAPER_PALETTES, renderPageTemplate, TEMPLATE_CATALOG } from "../templates/TemplateRenderer";
 import { COVER_CATALOG, generateCoverSvg, getCoverCatalogItem, shadeHex, type CoverCategory } from "./CoverArt";
 import { appendFolderIcon, appendIcon, FOLDER_ICON_OPTIONS } from "./Icons";
 import { ArchiveImporter } from "../import/ArchiveImporter";
@@ -45,6 +45,7 @@ import {
 } from "../lecture/LectureModel";
 import { applySlideLayout } from "../lecture/SlideLayouts";
 import type { TextElement } from "../types/elements";
+import { STANDARD_PAGE_SIZES } from "../types/notebook";
 import { generateId } from "../utils/id";
 import type { IconName } from "./Icons";
 
@@ -113,6 +114,39 @@ const COVER_CATEGORIES: CoverCategory[] = [
   "Custom",
 ];
 
+const PAPER_TINTS: { id: Exclude<PaperTint, "custom">; label: string }[] = [
+  { id: "white", label: "White" },
+  { id: "cream", label: "Cream" },
+  { id: "vintage", label: "Vintage" },
+  { id: "dark", label: "Dark" },
+  { id: "blueprint", label: "Blueprint" },
+];
+
+const PAGE_SIZES: { id: PageSizePreset; label: string }[] = [
+  { id: "a4", label: "A4" },
+  { id: "a5", label: "A5" },
+  { id: "b5", label: "B5" },
+  { id: "letter", label: "Letter" },
+  { id: "legal", label: "Legal" },
+  { id: "presentation-16-9", label: "16:9" },
+];
+
+const CANVAS_MODES: { id: PageMode; label: string; hint: string }[] = [
+  { id: "paginated", label: "Pages", hint: "Separate pages, like a real notebook" },
+  { id: "vertical", label: "Scroll", hint: "Pages joined into one continuous scroll" },
+  { id: "infinite", label: "Infinite", hint: "One endless canvas in every direction" },
+];
+
+type CoverSource = "patterns" | "gallery" | "custom";
+
+const COVER_SOURCES: { id: CoverSource; label: string }[] = [
+  { id: "patterns", label: "Patterns" },
+  { id: "gallery", label: "Gallery" },
+  { id: "custom", label: "Custom" },
+];
+
+const GALLERY_CATEGORIES: CoverCategory[] = COVER_CATEGORIES.filter((c) => c !== "Patterns" && c !== "Custom");
+
 function mountSvg(container: HTMLElement, svgMarkup: string): void {
   container.empty();
   const doc = new DOMParser().parseFromString(svgMarkup, "image/svg+xml");
@@ -126,21 +160,6 @@ function templateLabel(kind: TemplateKind): string {
 
 function pick<T>(items: readonly T[]): T {
   return items[Math.floor(Math.random() * items.length)];
-}
-
-/** Topographic contour art for the folder preview card, in the folder colour. */
-function folderContourSvg(color: string): string {
-  const lines = [
-    "M10 30 C60 10 110 60 160 35 S240 70 300 40",
-    "M0 70 C50 50 100 100 150 75 S230 110 300 85",
-    "M20 115 C70 90 120 140 170 112 S250 150 300 128",
-    "M0 160 C55 138 105 185 158 158 S238 196 300 170",
-    "M30 205 C80 182 128 228 178 202 S256 238 300 214",
-    "M120 60 c25 -18 60 -6 62 18 s-30 40 -55 30 s-30 -30 -7 -48z",
-    "M200 140 c20 -14 48 -4 50 14 s-24 32 -44 24 s-24 -24 -6 -38z",
-  ];
-  const paths = lines.map((d) => `<path d="${d}"/>`).join("");
-  return `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 300 240" preserveAspectRatio="xMidYMid slice"><g fill="none" stroke="${color}" stroke-opacity="0.55" stroke-width="1.6">${paths}</g></svg>`;
 }
 
 export class CreateItemModal extends Modal {
@@ -157,7 +176,11 @@ export class CreateItemModal extends Modal {
   private coverImageDataUrl?: string;
   private coverImageBytes?: Uint8Array;
   private coverImageName?: string;
-  private showCoverCatalog = false;
+  /** Notebook tab: which cover source is open, and which side of the specimen is in front */
+  private coverSource: CoverSource = "patterns";
+  private specimenFront: "cover" | "paper" = "cover";
+  /** The name field takes focus once per tab, not on every re-render */
+  private nameFocusedForTab: CreateTab | null = null;
   private coverCategory: CoverCategory = "Patterns";
 
   // Notebook
@@ -375,7 +398,7 @@ export class CreateItemModal extends Modal {
     const body = contentEl.createDiv({ cls: "ln-create-body" });
     if (this.tab === "folder") this.renderFolder(body);
     else if (this.tab === "lecture") this.renderLecture(body);
-    else this.renderNotebookOrPlanner(body);
+    else this.renderNotebook(body, this.tab === "planner");
 
     const footer = contentEl.createDiv({ cls: "ln-create-footer" });
     footer.createEl("button", { cls: "ln-create-btn", text: "Cancel", attr: { type: "button" } }).addEventListener("click", () => this.close());
@@ -479,6 +502,511 @@ export class CreateItemModal extends Modal {
     });
   }
 
+  // ─── Notebook ────────────────────────────────────────────────────────────
+
+  /** Notebook and planner share one layout; the planner swaps the Paper step for its Schedule. */
+  private renderNotebook(body: HTMLElement, isPlanner = false): void {
+    const split = body.createDiv({ cls: "ln-create-split ln-nb" });
+    const left = split.createDiv({ cls: "ln-create-left ln-nb-left" });
+    const right = split.createDiv({ cls: "ln-create-right ln-nb-right" });
+    const titleOf = (v: string) => v.trim() || (isPlanner ? `Planner ${this.year}` : "Untitled notebook");
+
+    // ── Specimen: the cover resting on a sheet of the chosen paper (or the first month) ──
+    const size = isPlanner || this.pageSize === "custom" ? STANDARD_PAGE_SIZES.a4 : STANDARD_PAGE_SIZES[this.pageSize];
+    const landscape = !isPlanner && (this.orientation === "landscape" || this.pageSize === "presentation-16-9");
+    let spec: string;
+    if (isPlanner) {
+      const lang = PLANNER_LANGUAGES.find((l) => l.id === this.language)?.label ?? this.language;
+      spec = [this.plannerRange(true), lang, `Weeks start ${this.weekStart === "monday" ? "Monday" : "Sunday"}`].join(" · ");
+    } else {
+      const sizeLabel = PAGE_SIZES.find((o) => o.id === this.pageSize)?.label ?? this.pageSize;
+      const tintLabel = PAPER_TINTS.find((o) => o.id === this.paperTint)?.label ?? "Custom";
+      const modeLabel = CANVAS_MODES.find((o) => o.id === this.pageMode)?.label ?? this.pageMode;
+      spec = [templateLabel(this.templateKind), `${sizeLabel} ${landscape ? "landscape" : "portrait"}`, `${tintLabel} paper`, modeLabel].join(" · ");
+    }
+    const accent = this.coverAccent(this.currentCover());
+    const { cover, capName } = this.renderSpecimen(left, {
+      cover: this.currentCover(),
+      coverTitle: titleOf(this.name),
+      name: titleOf(this.name),
+      namePlaceholder: !this.name.trim(),
+      spec,
+      size,
+      landscape,
+      sheetLabel: isPlanner ? "Show the first month" : "Show the paper",
+      drawSheet: (ctx, w, h) => {
+        if (isPlanner) this.drawPlannerMonth(ctx, w, h, accent);
+        else renderPageTemplate(ctx, w, h, { kind: this.templateKind, paperTint: this.paperTint });
+      },
+    });
+
+    // ── 1 · Name ──
+    const s1 = this.nbSection(right, 1, "Name");
+    const nameInput = this.textInput(s1, this.name, isPlanner ? `Planner ${this.year}` : "e.g. Anatomy – lectures", (v) => {
+      this.name = v;
+      capName.textContent = titleOf(v);
+      capName.toggleClass("is-placeholder", !v.trim());
+      const t = cover.querySelector("text, .ln-create-cover-title");
+      if (t) t.textContent = titleOf(v).slice(0, 20);
+    }, this.nameFocusedForTab !== this.tab);
+    nameInput.addClass("ln-nb-name");
+    this.nameFocusedForTab = this.tab;
+    if (isPlanner) {
+      this.folderSelect(this.field(s1, "Folder"), this.folder, (v) => (this.folder = v));
+    } else {
+      const pair = s1.createDiv({ cls: "ln-nb-pair" });
+      this.folderSelect(this.field(pair, "Folder"), this.folder, (v) => (this.folder = v));
+      const tags = this.field(pair, "Tags").createEl("input", {
+        cls: "ln-create-input",
+        attr: { type: "text", placeholder: "physics, lecture", spellcheck: "false" },
+      });
+      tags.value = this.tagsInput;
+      tags.addEventListener("input", () => (this.tagsInput = tags.value));
+    }
+    this.textArea(this.field(s1, "Description (optional)"), this.description, (v) => (this.description = v)).rows = 2;
+
+    // ── 2 · Paper (notebook) or Schedule (planner) ──
+    if (isPlanner) this.renderScheduleStep(right);
+    else this.renderPaperStep(right);
+    this.renderCoverStep(right, 3);
+  }
+
+  private renderPaperStep(right: HTMLElement): void {
+    const s2 = this.nbSection(right, 2, "Paper");
+    this.renderTemplateGrid(s2);
+    const paperRow = s2.createDiv({ cls: "ln-nb-options" });
+
+    const tintField = this.field(paperRow, "Colour");
+    const tints = tintField.createDiv({ cls: "ln-nb-tints" });
+    for (const t of PAPER_TINTS) {
+      const pal = PAPER_PALETTES[t.id];
+      const b = tints.createEl("button", {
+        cls: `ln-nb-tint ${this.paperTint === t.id ? "is-selected" : ""}`,
+        attr: { type: "button", title: t.label, "aria-label": `${t.label} paper`, "aria-pressed": String(this.paperTint === t.id) },
+      });
+      b.style.setProperty("--ln-tint-bg", pal.background);
+      b.style.setProperty("--ln-tint-line", pal.line);
+      b.addEventListener("click", () => {
+        this.paperTint = t.id;
+        this.specimenFront = "paper";
+        this.render();
+      });
+    }
+
+    this.segmented(this.field(paperRow, "Size"), PAGE_SIZES, this.pageSize, (v) => {
+      this.pageSize = v;
+      this.specimenFront = "paper";
+    });
+    this.segmented(
+      this.field(paperRow, "Orientation"),
+      [
+        { id: "portrait", label: "Portrait" },
+        { id: "landscape", label: "Landscape" },
+      ] as { id: PageOrientation; label: string }[],
+      this.orientation,
+      (v) => {
+        this.orientation = v;
+        this.specimenFront = "paper";
+      },
+      this.pageSize === "presentation-16-9",
+    );
+    const modeField = this.field(paperRow, "Canvas");
+    this.segmented(modeField, CANVAS_MODES, this.pageMode, (v) => (this.pageMode = v));
+    modeField.createDiv({ cls: "ln-create-hint", text: CANVAS_MODES.find((m) => m.id === this.pageMode)?.hint ?? "" });
+
+  }
+
+  /** Cover step; for a lecture, pattern covers are tinted with the course colour. */
+  private renderCoverStep(right: HTMLElement, step: number): void {
+    const forLecture = this.tab === "lecture";
+    const tint = forLecture ? this.courseColor : this.coverColor;
+    const s3 = this.nbSection(right, step, "Cover");
+    this.segmented(s3, COVER_SOURCES, this.coverSource, (v) => {
+      this.coverSource = v;
+      this.specimenFront = "cover";
+    });
+    const pane = s3.createDiv({ cls: "ln-nb-cover-pane" });
+    if (this.coverSource === "patterns") {
+      const grid = pane.createDiv({ cls: "ln-create-patterns ln-nb-covers" });
+      for (const style of PATTERN_STYLES) {
+        const item = getCoverCatalogItem(style);
+        const b = grid.createEl("button", {
+          cls: `ln-create-pattern ${this.coverStyle === style ? "is-selected" : ""}`,
+          attr: { type: "button", title: item.label, "aria-label": item.label },
+        });
+        mountSvg(b, generateCoverSvg({ style, accentColor: "#ffffff", customColor: tint }));
+        b.addEventListener("click", () => this.pickCover(style));
+      }
+      if (forLecture) {
+        const f = this.field(pane, "Course colour");
+        this.colorRowFrom(f, COURSE_COLORS, this.courseColor, (hex) => {
+          this.courseColor = hex;
+          this.colorTouched = true;
+          if (!this.coverStyle.startsWith("pattern-")) this.coverStyle = "pattern-graph";
+          this.specimenFront = "cover";
+        });
+        const existing = findCourse(this.courses, this.course);
+        f.createDiv({
+          cls: "ln-create-hint",
+          text: existing
+            ? `Every lecture of ${existing.name} shares this colour. ${existing.lectureCount} lecture${existing.lectureCount === 1 ? "" : "s"} so far.`
+            : "Lectures of the same course share one colour, so they read as a set on the shelf.",
+        });
+      } else {
+        this.colorRow(this.field(pane, "Colour"), this.coverColor, (hex) => {
+          this.coverColor = hex;
+          if (!this.coverStyle.startsWith("pattern-")) this.coverStyle = "pattern-graph";
+          this.specimenFront = "cover";
+        });
+      }
+    } else if (this.coverSource === "gallery") {
+      if (!GALLERY_CATEGORIES.includes(this.coverCategory)) this.coverCategory = GALLERY_CATEGORIES[0];
+      this.chips(pane, GALLERY_CATEGORIES.map((c) => ({ id: c, label: c })), this.coverCategory, (c) => (this.coverCategory = c));
+      pane.lastElementChild?.addClass("ln-create-chips-sm");
+      const grid = pane.createDiv({ cls: "ln-create-patterns ln-nb-covers" });
+      for (const opt of COVER_CATALOG.filter((c) => c.category === this.coverCategory)) {
+        const b = grid.createEl("button", {
+          cls: `ln-create-pattern ${this.coverStyle === opt.style ? "is-selected" : ""}`,
+          attr: { type: "button", title: opt.label, "aria-label": opt.label },
+        });
+        mountSvg(b, generateCoverSvg({ style: opt.style, accentColor: opt.accent }));
+        b.addEventListener("click", () => this.pickCover(opt.style));
+      }
+    } else {
+      // Custom: a plain cover in any colour (with its own spine), or your own picture
+      const plainPick = () => {
+        this.coverStyle = "custom";
+        this.coverImageDataUrl = undefined;
+        this.coverImageBytes = undefined;
+        this.coverImageName = undefined;
+        this.specimenFront = "cover";
+      };
+      this.colorRow(this.field(pane, "Colour"), this.coverColor, (hex) => {
+        this.coverColor = hex;
+        plainPick();
+      });
+      const spineRow = pane.createDiv({ cls: "ln-create-spine-row" });
+      spineRow.createSpan({ cls: "ln-create-label", text: "Spine" });
+      const spineInput = spineRow.createEl("input", {
+        attr: { type: "color", value: this.spineColor ?? shadeHex(this.coverColor, -0.28), title: "Spine colour" },
+      });
+      spineInput.addEventListener("change", () => {
+        this.spineColor = spineInput.value;
+        plainPick();
+        this.render();
+      });
+      if (this.spineColor) {
+        const reset = spineRow.createEl("button", { cls: "ln-create-chip ln-create-chip-xs", text: "Match cover", attr: { type: "button" } });
+        reset.addEventListener("click", () => {
+          this.spineColor = null;
+          this.render();
+        });
+      }
+      if (this.coverStyle !== "custom" || this.coverImageDataUrl) {
+        const use = pane.createEl("button", { cls: "ln-create-btn", text: "Use a plain cover", attr: { type: "button" } });
+        use.addEventListener("click", () => {
+          plainPick();
+          this.render();
+        });
+      }
+      this.renderCustomPictures(pane);
+    }
+  }
+
+  private coverAccent(cover: NotebookCover): string {
+    return cover.style.startsWith("pattern-") || cover.style === "custom"
+      ? (cover.customColor ?? this.coverColor)
+      : getCoverCatalogItem(cover.style).bg;
+  }
+
+  /**
+   * The live specimen: a cover resting on a sheet of its paper, the name and a one-line spec, and
+   * "Surprise me". Whichever side was last edited is in front; clicking the other brings it forward.
+   */
+  private renderSpecimen(
+    left: HTMLElement,
+    o: {
+      cover: NotebookCover;
+      coverTitle: string;
+      name: string;
+      namePlaceholder: boolean;
+      spec: string;
+      size: { width: number; height: number };
+      landscape: boolean;
+      sheetLabel: string;
+      drawSheet: (ctx: CanvasRenderingContext2D, w: number, h: number) => void;
+    },
+  ): { cover: HTMLElement; capName: HTMLElement } {
+    const stage = left.createDiv({ cls: `ln-nb-stage is-${this.specimenFront}-front` });
+    stage.style.setProperty("--ln-nb-accent", this.coverAccent(o.cover));
+
+    const pw = o.landscape ? Math.max(o.size.width, o.size.height) : Math.min(o.size.width, o.size.height);
+    const ph = o.landscape ? Math.min(o.size.width, o.size.height) : Math.max(o.size.width, o.size.height);
+    const sheet = stage.createEl("button", { cls: "ln-nb-sheet", attr: { type: "button", title: o.sheetLabel, "aria-label": o.sheetLabel } });
+    sheet.style.setProperty("--ln-nb-ratio", `${pw} / ${ph}`);
+    sheet.toggleClass("is-landscape", o.landscape);
+    const canvas = sheet.createEl("canvas");
+    const cw = 360;
+    canvas.width = cw;
+    canvas.height = Math.round((cw * ph) / pw);
+    const ctx = canvas.getContext("2d");
+    if (ctx) {
+      // Draw at the page's own scale (pt), so rule spacing reads true to size
+      ctx.scale(cw / pw, cw / pw);
+      o.drawSheet(ctx, pw, ph);
+    }
+    sheet.addEventListener("click", () => this.setSpecimenFront("paper"));
+
+    const cover = stage.createEl("button", { cls: "ln-nb-cover", attr: { type: "button", title: "Show the cover", "aria-label": "Show the cover" } });
+    if (o.cover.style === "custom" && o.cover.customImageDataUrl) {
+      cover.createEl("img", { cls: "ln-create-cover-img", attr: { src: o.cover.customImageDataUrl, alt: "" } });
+      cover.createDiv({ cls: "ln-create-cover-title", text: o.coverTitle.slice(0, 20) });
+    } else {
+      mountSvg(cover, generateCoverSvg(o.cover, o.coverTitle));
+    }
+    cover.addEventListener("click", () => this.setSpecimenFront("cover"));
+
+    const caption = left.createDiv({ cls: "ln-nb-caption" });
+    const capName = caption.createDiv({ cls: "ln-nb-caption-name", text: o.name });
+    capName.toggleClass("is-placeholder", o.namePlaceholder);
+    caption.createDiv({ cls: "ln-nb-caption-spec", text: o.spec });
+
+    const shuffle = left.createEl("button", { cls: "ln-create-btn", attr: { type: "button", title: "Random cover pattern and colour" } });
+    appendIcon(shuffle, "shuffle", 16);
+    shuffle.createSpan({ text: "Surprise me" });
+    shuffle.addEventListener("click", () => {
+      this.coverStyle = pick(PATTERN_STYLES);
+      if (this.tab === "lecture") {
+        this.courseColor = pick(COURSE_COLORS);
+        this.colorTouched = true;
+      } else {
+        this.coverColor = pick(CREATE_COLOR_PALETTE).hex;
+      }
+      this.coverSource = "patterns";
+      this.specimenFront = "cover";
+      this.render();
+    });
+    return { cover, capName };
+  }
+
+  private renderScheduleStep(right: HTMLElement): void {
+    const s2 = this.nbSection(right, 2, "Schedule");
+    const row = s2.createDiv({ cls: "ln-nb-options" });
+
+    // Year stepper
+    const yearWrap = this.field(row, "Year").createDiv({ cls: "ln-nb-stepper" });
+    const setYear = (y: number) => {
+      if (!Number.isFinite(y) || y < 1900 || y > 2200) return false;
+      const oldDefault = `Planner ${this.year}`;
+      this.year = y;
+      if (!this.name || this.name === oldDefault) this.name = `Planner ${y}`;
+      this.specimenFront = "paper";
+      this.render();
+      return true;
+    };
+    const minus = yearWrap.createEl("button", { cls: "ln-nb-stepper-btn", attr: { type: "button", "aria-label": "Previous year" } });
+    appendIcon(minus, "minus", 16);
+    minus.addEventListener("click", () => setYear(this.year - 1));
+    const yearInput = yearWrap.createEl("input", {
+      cls: "ln-nb-stepper-input",
+      attr: { type: "number", min: "1900", max: "2200", step: "1", "aria-label": "Year" },
+    });
+    yearInput.value = String(this.year);
+    yearInput.addEventListener("change", () => {
+      if (!setYear(Math.round(Number(yearInput.value)))) yearInput.value = String(this.year);
+    });
+    const plus = yearWrap.createEl("button", { cls: "ln-nb-stepper-btn", attr: { type: "button", "aria-label": "Next year" } });
+    appendIcon(plus, "plus", 16);
+    plus.addEventListener("click", () => setYear(this.year + 1));
+
+    this.segmented(this.field(row, "Covers"), [
+      { id: "calendar", label: "Calendar year" },
+      { id: "academic", label: "Academic year" },
+    ] as const, this.span, (v) => {
+      this.span = v;
+      this.startMonth = v === "academic" ? 8 : 0;
+      this.specimenFront = "paper";
+    });
+
+    const monthSel = this.field(row, "Starts in").createEl("select", { cls: "ln-create-select dropdown" });
+    MONTHS.forEach((m, i) => monthSel.createEl("option", { text: m, value: String(i) }));
+    monthSel.value = String(this.startMonth);
+    monthSel.addEventListener("change", () => {
+      this.startMonth = Number(monthSel.value);
+      this.specimenFront = "paper";
+      this.render();
+    });
+
+    this.segmented(this.field(row, "Week starts on"), [
+      { id: "monday", label: "Monday" },
+      { id: "sunday", label: "Sunday" },
+    ] as const, this.weekStart, (v) => {
+      this.weekStart = v;
+      this.specimenFront = "paper";
+    });
+
+    this.segmented(this.field(s2, "Language"), PLANNER_LANGUAGES.map((l) => ({ id: l.id, label: l.label })), this.language, (v) => {
+      this.language = v;
+      this.specimenFront = "paper";
+    });
+
+    s2.createDiv({
+      cls: "ln-create-hint",
+      text: `${this.plannerRange(false)}. A year of linked pages (year, months, weeks and days) with dates printed as text and rules as paper, so you write straight on them.`,
+    });
+  }
+
+  /** "Jan 2027 – Dec 2027" (short) or "Covers January 2027 – December 2027". */
+  private plannerRange(short: boolean): string {
+    const endMonth = (this.startMonth + 11) % 12;
+    const endYear = this.year + (this.startMonth + 11 >= 12 ? 1 : 0);
+    const m = (i: number) => (short ? MONTHS[i].slice(0, 3) : MONTHS[i]);
+    return `${short ? "" : "Covers "}${m(this.startMonth)} ${this.year} – ${m(endMonth)} ${endYear}`;
+  }
+
+  /** The planner's first month page in miniature, in its language and week start. */
+  private drawPlannerMonth(ctx: CanvasRenderingContext2D, w: number, h: number, accent: string): void {
+    const locale = PLANNER_LANGUAGES.find((l) => l.id === this.language)?.locale ?? "en-GB";
+    const pal = PAPER_PALETTES.white;
+    ctx.fillStyle = pal.background;
+    ctx.fillRect(0, 0, w, h);
+    const pad = w * 0.08;
+    const month = new Intl.DateTimeFormat(locale, { month: "long", timeZone: "UTC" }).format(Date.UTC(this.year, this.startMonth, 1));
+    ctx.fillStyle = accent;
+    ctx.fillRect(pad, pad, w * 0.12, 6);
+    ctx.fillStyle = "#1f2937";
+    ctx.font = `700 ${w * 0.075}px sans-serif`;
+    ctx.textBaseline = "alphabetic";
+    ctx.fillText(month.charAt(0).toLocaleUpperCase(locale) + month.slice(1), pad, pad + w * 0.12);
+    ctx.fillStyle = pal.subtleText;
+    ctx.font = `600 ${w * 0.04}px sans-serif`;
+    ctx.fillText(String(this.year), pad, pad + w * 0.18);
+
+    const top = pad + w * 0.26;
+    const cols = 7;
+    const cell = (w - pad * 2) / cols;
+    const rows = 6;
+    const rowH = (h - top - pad) / (rows + 0.6);
+    const first = this.weekStart === "monday" ? 1 : 0;
+    const dayFmt = new Intl.DateTimeFormat(locale, { weekday: "narrow", timeZone: "UTC" });
+    ctx.font = `700 ${w * 0.03}px sans-serif`;
+    ctx.textAlign = "center";
+    for (let c = 0; c < cols; c++) {
+      // 2023-01-01 was a Sunday
+      const dow = (first + c) % 7;
+      ctx.fillStyle = dow === 0 || dow === 6 ? accent : pal.subtleText;
+      ctx.fillText(dayFmt.format(Date.UTC(2023, 0, 1 + dow)), pad + cell * (c + 0.5), top);
+    }
+    const gridTop = top + rowH * 0.4;
+    ctx.strokeStyle = pal.line;
+    ctx.lineWidth = 1;
+    for (let r = 0; r <= rows; r++) {
+      ctx.beginPath();
+      ctx.moveTo(pad, gridTop + r * rowH);
+      ctx.lineTo(w - pad, gridTop + r * rowH);
+      ctx.stroke();
+    }
+    const startDow = new Date(Date.UTC(this.year, this.startMonth, 1)).getUTCDay();
+    const offset = (startDow - first + 7) % 7;
+    const days = new Date(Date.UTC(this.year, this.startMonth + 1, 0)).getUTCDate();
+    ctx.font = `500 ${w * 0.032}px sans-serif`;
+    ctx.fillStyle = "#374151";
+    for (let d = 1; d <= days; d++) {
+      const i = offset + d - 1;
+      const r = Math.floor(i / cols);
+      const c = i % cols;
+      ctx.fillText(String(d), pad + cell * (c + 0.5), gridTop + r * rowH + rowH * 0.42);
+    }
+    ctx.textAlign = "start";
+  }
+
+  private nbSection(parent: HTMLElement, n: number, title: string): HTMLElement {
+    const sec = parent.createDiv({ cls: "ln-nb-section" });
+    const head = sec.createDiv({ cls: "ln-nb-section-head" });
+    head.createSpan({ cls: "ln-nb-step", text: String(n) });
+    head.createSpan({ cls: "ln-nb-section-title", text: title });
+    return sec.createDiv({ cls: "ln-nb-section-body" });
+  }
+
+  private setSpecimenFront(side: "cover" | "paper"): void {
+    if (this.specimenFront === side) return;
+    this.specimenFront = side;
+    this.render();
+  }
+
+  private pickCover(style: CoverStyle): void {
+    this.coverStyle = style;
+    this.specimenFront = "cover";
+    this.render();
+  }
+
+  /** A row of joined buttons for picking one of a few values. */
+  private segmented<T extends string>(
+    parent: HTMLElement,
+    items: readonly { id: T; label: string }[],
+    current: T,
+    onPick: (v: T) => void,
+    disabled = false,
+  ): void {
+    const row = parent.createDiv({ cls: "ln-nb-seg", attr: { role: "radiogroup" } });
+    for (const it of items) {
+      const b = row.createEl("button", {
+        cls: `ln-nb-seg-btn ${current === it.id ? "is-selected" : ""}`,
+        text: it.label,
+        attr: { type: "button", role: "radio", "aria-checked": String(current === it.id) },
+      });
+      b.disabled = disabled;
+      b.addEventListener("click", () => {
+        if (current === it.id) return;
+        onPick(it.id);
+        this.render();
+      });
+    }
+  }
+
+  /** Paper template cards; the rest of the catalogue is behind "More". */
+  private renderTemplateGrid(parent: HTMLElement): void {
+    const tplGrid = parent.createDiv({ cls: "ln-create-templates ln-nb-templates" });
+    const featured = new Set(FEATURED_TEMPLATES.map((t) => t.kind));
+    const kinds: TemplateKind[] = FEATURED_TEMPLATES.map((t) => t.kind);
+    if (this.showAllTemplates || !featured.has(this.templateKind)) {
+      for (const t of TEMPLATE_CATALOG) if (!featured.has(t.kind) && t.kind !== "cover") kinds.push(t.kind);
+    }
+    for (const kind of kinds) {
+      const card = tplGrid.createEl("button", {
+        cls: `ln-create-template ${this.templateKind === kind ? "is-selected" : ""}`,
+        attr: { type: "button", title: TEMPLATE_CATALOG.find((t) => t.kind === kind)?.description ?? "" },
+      });
+      const thumb = card.createDiv({ cls: "ln-create-template-thumb" });
+      const canvas = thumb.createEl("canvas");
+      const tw = 64 * 2;
+      const th = 84 * 2;
+      canvas.width = tw;
+      canvas.height = th;
+      const ctx = canvas.getContext("2d");
+      if (ctx) {
+        const zoom = tw / 300;
+        ctx.scale(zoom, zoom);
+        renderPageTemplate(ctx, 300, th / zoom, { kind, paperTint: this.paperTint });
+      }
+      card.createDiv({ cls: "ln-create-template-name", text: templateLabel(kind) });
+      card.addEventListener("click", () => {
+        this.templateKind = kind;
+        this.specimenFront = "paper";
+        this.render();
+      });
+    }
+    if (!this.showAllTemplates) {
+      const more = tplGrid.createEl("button", { cls: "ln-create-template ln-create-template-more", attr: { type: "button" } });
+      more.createDiv({ cls: "ln-create-template-thumb", text: "…" });
+      more.createDiv({ cls: "ln-create-template-name", text: "More" });
+      more.addEventListener("click", () => {
+        this.showAllTemplates = true;
+        this.render();
+      });
+    }
+  }
+
   // ─── Notebook & planner ──────────────────────────────────────────────────
 
   private currentCover(): NotebookCover {
@@ -495,92 +1023,6 @@ export class CreateItemModal extends Modal {
       return { style: this.coverStyle, accentColor: "#ffffff", customColor: this.coverColor };
     }
     return { style: this.coverStyle, accentColor: getCoverCatalogItem(this.coverStyle).accent };
-  }
-
-  private renderNotebookOrPlanner(body: HTMLElement): void {
-    const isPlanner = this.tab === "planner";
-    const grid = body.createDiv({ cls: "ln-create-split" });
-    const left = grid.createDiv({ cls: "ln-create-left" });
-    const right = grid.createDiv({ cls: "ln-create-right" });
-
-    // Cover preview
-    const preview = left.createDiv({ cls: "ln-create-cover" });
-    const coverTitle = this.name.trim() || (isPlanner ? `Planner ${this.year}` : "Notebook");
-    if (this.coverStyle === "custom" && this.coverImageDataUrl) {
-      preview.createEl("img", { cls: "ln-create-cover-img", attr: { src: this.coverImageDataUrl, alt: "Cover image" } });
-      preview.createDiv({ cls: "ln-create-cover-title", text: coverTitle });
-    } else {
-      mountSvg(preview, generateCoverSvg(this.currentCover(), coverTitle));
-    }
-    preview.createDiv({
-      cls: "ln-create-cover-badge",
-      text: isPlanner ? "Planner" : templateLabel(this.templateKind),
-    });
-
-    const actions = left.createDiv({ cls: "ln-create-cover-actions" });
-    const change = actions.createEl("button", {
-      cls: `ln-create-btn ${this.showCoverCatalog ? "is-active" : ""}`,
-      attr: { type: "button", "aria-expanded": String(this.showCoverCatalog) },
-    });
-    appendIcon(change, "palette", 17);
-    change.createSpan({ text: this.showCoverCatalog ? "Pattern & colour" : "Change cover" });
-    change.addEventListener("click", () => {
-      this.showCoverCatalog = !this.showCoverCatalog;
-      this.render();
-    });
-    const shuffle = actions.createEl("button", {
-      cls: "ln-create-btn ln-create-icon-btn",
-      attr: { type: "button", title: "Surprise me", "aria-label": "Random cover" },
-    });
-    appendIcon(shuffle, "shuffle", 17);
-    shuffle.addEventListener("click", () => {
-      this.coverStyle = pick(PATTERN_STYLES);
-      this.coverColor = pick(CREATE_COLOR_PALETTE).hex;
-      this.showCoverCatalog = false;
-      this.render();
-    });
-
-    const panel = left.createDiv({ cls: "ln-create-panel" });
-    if (this.showCoverCatalog) this.renderCoverCatalog(panel);
-    else this.renderPatternPanel(panel);
-
-    // Fields
-    this.textInput(this.field(right, "Name"), this.name, isPlanner ? `Planner ${this.year}` : "e.g. Anatomy – lectures", (v) => {
-      this.name = v;
-      const t = preview.querySelector("text, .ln-create-cover-title");
-      if (t) t.textContent = (v.trim() || (isPlanner ? `Planner ${this.year}` : "Notebook")).slice(0, 20);
-    }, true);
-    this.textArea(this.field(right, "Description (optional)"), this.description, (v) => (this.description = v));
-    this.folderSelect(this.field(right, "Folder"), this.folder, (v) => (this.folder = v));
-
-    if (isPlanner) this.renderPlannerFields(right);
-    else this.renderNotebookFields(right);
-  }
-
-  private renderPatternPanel(panel: HTMLElement): void {
-    panel.createDiv({ cls: "ln-create-label", text: "Pattern" });
-    const patterns = panel.createDiv({ cls: "ln-create-patterns" });
-    for (const style of PATTERN_STYLES) {
-      const item = getCoverCatalogItem(style);
-      const b = patterns.createEl("button", {
-        cls: `ln-create-pattern ${this.coverStyle === style ? "is-selected" : ""}`,
-        attr: { type: "button", title: item.label, "aria-label": item.label },
-      });
-      mountSvg(b, generateCoverSvg({ style, accentColor: "#ffffff", customColor: this.coverColor }));
-      b.addEventListener("click", () => {
-        this.coverStyle = style;
-        this.render();
-      });
-    }
-
-    panel.createDiv({ cls: "ln-create-label", text: "Colour" });
-    this.colorRow(panel, this.coverColor, (hex) => {
-      this.coverColor = hex;
-      if (!this.coverStyle.startsWith("pattern-") && this.coverStyle !== "custom") this.coverStyle = "pattern-graph";
-      if (this.coverStyle === "custom" && !this.coverImageDataUrl) this.coverStyle = "pattern-graph";
-    });
-
-    this.renderCustomPictures(panel);
   }
 
   /** Own picture (Image…) and the My covers library. */
@@ -640,166 +1082,6 @@ export class CreateItemModal extends Modal {
     }
   }
 
-  private renderCoverCatalog(panel: HTMLElement): void {
-    const cats = panel.createDiv({ cls: "ln-create-chips ln-create-chips-sm" });
-    for (const cat of COVER_CATEGORIES) {
-      const b = cats.createEl("button", {
-        cls: `ln-create-chip ${this.coverCategory === cat ? "is-selected" : ""}`,
-        text: cat,
-        attr: { type: "button" },
-      });
-      b.addEventListener("click", () => {
-        this.coverCategory = cat;
-        this.render();
-      });
-    }
-    if (this.coverCategory === "Custom") {
-      this.renderCustomCover(panel);
-      return;
-    }
-    const gridEl = panel.createDiv({ cls: "ln-create-patterns" });
-    for (const opt of COVER_CATALOG.filter((c) => c.category === this.coverCategory)) {
-      const b = gridEl.createEl("button", {
-        cls: `ln-create-pattern ${this.coverStyle === opt.style ? "is-selected" : ""}`,
-        attr: { type: "button", title: opt.label, "aria-label": opt.label },
-      });
-      const isPattern = opt.style.startsWith("pattern-");
-      mountSvg(b, generateCoverSvg({ style: opt.style, accentColor: opt.accent, customColor: isPattern ? this.coverColor : undefined }));
-      b.addEventListener("click", () => {
-        this.coverStyle = opt.style;
-        this.render();
-      });
-    }
-  }
-
-  /** Custom: a plain cover in any colour, with its own spine colour, or your own picture. */
-  private renderCustomCover(panel: HTMLElement): void {
-    const plain = this.coverStyle === "custom" && !this.coverImageDataUrl;
-    panel.createDiv({ cls: "ln-create-label", text: "Cover colour" });
-    this.colorRow(panel, this.coverColor, (hex) => {
-      this.coverColor = hex;
-      this.coverStyle = "custom";
-      this.coverImageDataUrl = undefined;
-      this.coverImageBytes = undefined;
-      this.coverImageName = undefined;
-    });
-    const spineRow = panel.createDiv({ cls: "ln-create-spine-row" });
-    spineRow.createSpan({ cls: "ln-create-label", text: "Spine" });
-    const spineInput = spineRow.createEl("input", {
-      attr: { type: "color", value: this.spineColor ?? shadeHex(this.coverColor, -0.28), title: "Spine colour" },
-    });
-    spineInput.addEventListener("change", () => {
-      this.spineColor = spineInput.value;
-      this.coverStyle = "custom";
-      this.coverImageDataUrl = undefined;
-      this.coverImageBytes = undefined;
-      this.coverImageName = undefined;
-      this.render();
-    });
-    if (this.spineColor) {
-      const reset = spineRow.createEl("button", { cls: "ln-create-chip ln-create-chip-xs", text: "Match cover", attr: { type: "button" } });
-      reset.addEventListener("click", () => {
-        this.spineColor = null;
-        this.render();
-      });
-    }
-    if (!plain) {
-      const use = panel.createEl("button", { cls: "ln-create-btn", text: "Use a plain cover in this colour", attr: { type: "button" } });
-      use.addEventListener("click", () => {
-        this.coverStyle = "custom";
-        this.coverImageDataUrl = undefined;
-        this.coverImageBytes = undefined;
-        this.coverImageName = undefined;
-        this.render();
-      });
-    }
-    this.renderCustomPictures(panel);
-  }
-
-  private renderNotebookFields(right: HTMLElement): void {
-    const tplField = this.field(right, "Page template");
-    const tplGrid = tplField.createDiv({ cls: "ln-create-templates" });
-    const featured = new Set(FEATURED_TEMPLATES.map((t) => t.kind));
-    const kinds: TemplateKind[] = FEATURED_TEMPLATES.map((t) => t.kind);
-    if (this.showAllTemplates || !featured.has(this.templateKind)) {
-      for (const t of TEMPLATE_CATALOG) if (!featured.has(t.kind) && t.kind !== "cover") kinds.push(t.kind);
-    }
-    for (const kind of kinds) {
-      const card = tplGrid.createEl("button", {
-        cls: `ln-create-template ${this.templateKind === kind ? "is-selected" : ""}`,
-        attr: { type: "button", title: TEMPLATE_CATALOG.find((t) => t.kind === kind)?.description ?? "" },
-      });
-      const thumb = card.createDiv({ cls: "ln-create-template-thumb" });
-      const canvas = thumb.createEl("canvas");
-      const cw = 80;
-      const ch = 108;
-      const dpr = 2;
-      canvas.width = cw * dpr;
-      canvas.height = ch * dpr;
-      const ctx = canvas.getContext("2d");
-      if (ctx) {
-        // Draw the real page at a readable zoom (top-left of an A4 page), like a paper swatch
-        const zoom = (cw * dpr) / 300;
-        ctx.scale(zoom, zoom);
-        renderPageTemplate(ctx, 300, (ch * dpr) / zoom, { kind, paperTint: this.paperTint });
-      }
-      card.createDiv({ cls: "ln-create-template-name", text: templateLabel(kind) });
-      card.addEventListener("click", () => {
-        this.templateKind = kind;
-        this.render();
-      });
-    }
-    if (!this.showAllTemplates) {
-      const more = tplGrid.createEl("button", { cls: "ln-create-template ln-create-template-more", attr: { type: "button" } });
-      more.createDiv({ cls: "ln-create-template-thumb", text: "…" });
-      more.createDiv({ cls: "ln-create-template-name", text: "More" });
-      more.addEventListener("click", () => {
-        this.showAllTemplates = true;
-        this.render();
-      });
-    }
-
-    // Less common options stay available, folded away
-    const details = right.createEl("details", { cls: "ln-create-more" });
-    details.createEl("summary", { text: "Page size, canvas and paper" });
-    new Setting(details).setName("Canvas").addDropdown((dd) => {
-      dd.addOption("paginated", "Pages");
-      dd.addOption("vertical", "Continuous scroll");
-      dd.addOption("infinite", "Infinite canvas");
-      dd.setValue(this.pageMode).onChange((v) => (this.pageMode = v as PageMode));
-    });
-    new Setting(details)
-      .setName("Page size")
-      .addDropdown((dd) => {
-        dd.addOption("a4", "A4");
-        dd.addOption("letter", "US Letter");
-        dd.addOption("legal", "US Legal");
-        dd.addOption("a5", "A5");
-        dd.addOption("b5", "B5");
-        dd.addOption("presentation-16-9", "16:9 Presentation");
-        dd.setValue(this.pageSize).onChange((v) => (this.pageSize = v as PageSizePreset));
-      })
-      .addDropdown((dd) => {
-        dd.addOption("portrait", "Portrait");
-        dd.addOption("landscape", "Landscape");
-        dd.setValue(this.orientation).onChange((v) => (this.orientation = v as PageOrientation));
-      });
-    new Setting(details).setName("Paper colour").addDropdown((dd) => {
-      dd.addOption("white", "White");
-      dd.addOption("cream", "Cream");
-      dd.addOption("vintage", "Vintage yellow");
-      dd.addOption("dark", "Dark");
-      dd.addOption("blueprint", "Blueprint");
-      dd.setValue(this.paperTint === "custom" ? "white" : this.paperTint).onChange((v) => {
-        this.paperTint = v as PaperTint;
-        this.render();
-      });
-    });
-    new Setting(details).setName("Tags").addText((t) =>
-      t.setPlaceholder("physics, lecture").setValue(this.tagsInput).onChange((v) => (this.tagsInput = v)),
-    );
-  }
-
   private lectureInfo(): LectureInfo {
     return {
       course: this.course.trim(),
@@ -813,13 +1095,11 @@ export class CreateItemModal extends Modal {
     };
   }
 
+  /** The chosen cover; pattern covers take the course colour so a course's lectures match. */
   private lectureCover(): NotebookCover {
-    return {
-      style: "pattern-graph",
-      accentColor: "#ffffff",
-      customColor: this.courseColor,
-      ...(this.lectureNumber ? { subtitle: `Lecture ${this.lectureNumber}` } : {}),
-    };
+    const cover = this.currentCover();
+    if (cover.style.startsWith("pattern-")) cover.customColor = this.courseColor;
+    return { ...cover, ...(this.lectureNumber ? { subtitle: `Lecture ${this.lectureNumber}` } : {}) };
   }
 
   /** Course picked or typed: inherit its colour, folder and next lecture number. */
@@ -836,35 +1116,42 @@ export class CreateItemModal extends Modal {
   }
 
   private renderLecture(body: HTMLElement): void {
-    const grid = body.createDiv({ cls: "ln-create-split ln-lecture-create" });
-    const left = grid.createDiv({ cls: "ln-create-left" });
-    const right = grid.createDiv({ cls: "ln-create-right" });
+    const grid = body.createDiv({ cls: "ln-create-split ln-nb ln-lecture-create" });
+    const left = grid.createDiv({ cls: "ln-create-left ln-nb-left" });
+    const right = grid.createDiv({ cls: "ln-create-right ln-nb-right" });
+    const s1 = this.nbSection(right, 1, "Course");
+    const s2 = this.nbSection(right, 2, "How you'll use it");
     const firstRender = !this.lectureFocused;
     this.lectureFocused = true;
 
-    // Course identity instead of a per-lecture cover designer (redrawn in place while typing the course)
+    // Specimen: the lecture's cover on its paper (redrawn in place while typing the course)
     const drawIdentity = (): void => {
       left.empty();
-      const existing = findCourse(this.courses, this.course);
-      const preview = left.createDiv({ cls: "ln-create-cover" });
-      mountSvg(preview, generateCoverSvg(this.lectureCover(), this.course.trim() || "Course"));
-      preview.createDiv({ cls: "ln-create-cover-badge", text: this.lectureNumber ? `Lecture ${this.lectureNumber}` : "Lecture" });
-      left.createDiv({ cls: "ln-create-label", text: "Course colour" });
-      this.colorRowFrom(left, COURSE_COLORS, this.courseColor, (hex) => {
-        this.courseColor = hex;
-        this.colorTouched = true;
-      });
-      left.createDiv({
-        cls: "ln-create-hint",
-        text: existing
-          ? `Every lecture of ${existing.name} shares this colour. ${existing.lectureCount} lecture${existing.lectureCount === 1 ? "" : "s"} so far.`
-          : "Lectures of the same course share one colour, so they read as a set on the shelf.",
+      const info = this.lectureInfo();
+      const instructor = this.lectureMode === "instructor";
+      const modeTitle = LECTURE_MODES.find((m) => m.mode === this.lectureMode)?.title ?? "";
+      const annotatesSlides = Boolean(this.lectureFile) && (instructor || (this.lectureMode === "slides" && this.slideLayout === "annotate"));
+      const paperKind: TemplateKind = annotatesSlides ? "blank" : this.lecturePaper;
+      this.renderSpecimen(left, {
+        cover: this.lectureCover(),
+        coverTitle: this.course.trim() || "Course",
+        name: lectureTitle(info),
+        namePlaceholder: !this.course.trim() && !this.topic.trim(),
+        spec: [modeTitle, annotatesSlides ? "On the slides" : `${templateLabel(paperKind)} paper`, this.lectureNumber ? `Lecture ${this.lectureNumber}` : ""].filter(Boolean).join(" · "),
+        size: instructor ? STANDARD_PAGE_SIZES["presentation-16-9"] : STANDARD_PAGE_SIZES.a4,
+        landscape: instructor,
+        sheetLabel: "Show the paper",
+        drawSheet: (ctx, w, h) =>
+          renderPageTemplate(ctx, w, h, {
+            kind: paperKind,
+            paperTint: this.paperTint === "dark" || this.paperTint === "blueprint" ? this.paperTint : "white",
+          }),
       });
     };
     drawIdentity();
 
     // Course (with existing courses offered) + number + date
-    const courseField = this.field(right, "Course");
+    const courseField = this.field(s1, "Course");
     const listId = "ln-course-list";
     // Typing (or picking from the list) updates number, colour, folder and "Previous" in place, so
     // a tap on another control right after typing is never lost to a re-render.
@@ -897,7 +1184,7 @@ export class CreateItemModal extends Modal {
       }
     }
 
-    const row = right.createDiv({ cls: "ln-create-row" });
+    const row = s1.createDiv({ cls: "ln-create-row" });
     const numInput = this.field(row, "Lecture").createEl("input", {
       cls: "ln-create-input ln-create-input-short",
       attr: { type: "number", min: "1", max: "999", step: "1", placeholder: "—" },
@@ -920,7 +1207,7 @@ export class CreateItemModal extends Modal {
       titleHint.setText(lectureTitle(this.lectureInfo()));
     });
 
-    const prevEl = right.createDiv({ cls: "ln-lecture-prev" });
+    const prevEl = s1.createDiv({ cls: "ln-lecture-prev" });
     const drawPrevious = (): void => {
       prevEl.empty();
       const last = findCourse(this.courses, this.course)?.last;
@@ -931,14 +1218,15 @@ export class CreateItemModal extends Modal {
     };
     drawPrevious();
 
-    this.textInput(this.field(right, "Topic"), this.topic, "e.g. Central forces", (v) => {
+    this.textInput(this.field(s1, "Topic"), this.topic, "e.g. Central forces", (v) => {
       this.topic = v;
       titleHint.setText(lectureTitle(this.lectureInfo()));
+      drawIdentity();
     }, firstRender && Boolean(this.course));
-    const titleHint = right.createDiv({ cls: "ln-create-hint", text: lectureTitle(this.lectureInfo()) });
+    const titleHint = s1.createDiv({ cls: "ln-create-hint", text: lectureTitle(this.lectureInfo()) });
 
     // How will you use it?
-    const modeField = this.field(right, "How will you use this lecture?");
+    const modeField = s2.createDiv({ cls: "ln-create-field" });
     const modes = modeField.createDiv({ cls: "ln-lecture-modes" });
     const modeIcons: Record<LectureMode, IconName> = { live: "pen", slides: "pages", study: "headphones", instructor: "presentation" };
     for (const m of LECTURE_MODES) {
@@ -957,11 +1245,11 @@ export class CreateItemModal extends Modal {
       });
     }
 
-    if (this.lectureMode === "slides" || this.lectureMode === "instructor") this.renderSlidesPicker(right);
-    if (this.lectureMode === "study") this.renderStudyMediaPicker(right);
+    if (this.lectureMode === "slides" || this.lectureMode === "instructor") this.renderSlidesPicker(s2);
+    if (this.lectureMode === "study") this.renderStudyMediaPicker(s2);
 
     if (this.lectureMode === "live" || this.lectureMode === "study") {
-      const rec = this.field(right, "Recording");
+      const rec = this.field(s2, "Recording");
       if (this.lectureMode === "live") {
         this.checkbox(rec, "Start recording audio when the lecture opens", this.autoRecord, (v) => (this.autoRecord = v));
       }
@@ -1000,8 +1288,11 @@ export class CreateItemModal extends Modal {
                 { id: "blank", label: "Blank" },
               ];
       if (!papers.some((p) => p.id === this.lecturePaper)) this.lecturePaper = papers[0].id;
-      const paperField = this.field(right, this.lectureMode === "slides" ? "Notes paper" : this.lectureMode === "instructor" ? "Board" : "Paper");
-      this.chips(paperField, papers, this.lecturePaper, (v) => (this.lecturePaper = v));
+      const paperField = this.field(s2, this.lectureMode === "slides" ? "Notes paper" : this.lectureMode === "instructor" ? "Board" : "Paper");
+      this.chips(paperField, papers, this.lecturePaper, (v) => {
+        this.lecturePaper = v;
+        this.specimenFront = "paper";
+      });
       if (this.lecturePaper === "lecture") {
         paperField.createDiv({
           cls: "ln-create-hint",
@@ -1010,13 +1301,15 @@ export class CreateItemModal extends Modal {
       }
     }
 
-    const details = right.createEl("details", { cls: "ln-create-more" });
+    const details = s1.createEl("details", { cls: "ln-create-more" });
     details.createEl("summary", { text: "Folder and description" });
     this.folderSelect(this.field(details, "Folder"), this.folder, (v) => {
       this.folder = v;
       this.folderTouched = true;
     });
     this.textArea(this.field(details, "Description (optional)"), this.description, (v) => (this.description = v));
+  
+    this.renderCoverStep(right, 3);
   }
 
   private renderSlidesPicker(right: HTMLElement): void {
@@ -1134,56 +1427,6 @@ export class CreateItemModal extends Modal {
     });
   }
 
-  private renderPlannerFields(right: HTMLElement): void {
-    right.createDiv({
-      cls: "ln-create-hint",
-      text: "A year of pages that link to each other: year, months, weeks and days. Dates are typed text and the rules are paper, so you write straight on them.",
-    });
-
-    const yearInput = this.field(right, "Year").createEl("input", {
-      cls: "ln-create-input ln-create-input-short",
-      attr: { type: "number", min: "1900", max: "2200", step: "1" },
-    });
-    yearInput.value = String(this.year);
-    yearInput.addEventListener("change", () => {
-      const y = Math.round(Number(yearInput.value));
-      if (Number.isFinite(y) && y >= 1900 && y <= 2200) {
-        const oldDefault = `Planner ${this.year}`;
-        this.year = y;
-        if (!this.name || this.name === oldDefault) this.name = `Planner ${y}`;
-        this.render();
-      } else {
-        yearInput.value = String(this.year);
-      }
-    });
-
-    this.chips(this.field(right, "Covers"), [
-      { id: "calendar", label: "Calendar year" },
-      { id: "academic", label: "Academic year" },
-    ] as const, this.span, (v) => {
-      this.span = v;
-      this.startMonth = v === "academic" ? 8 : 0;
-    });
-
-    const monthSel = this.field(right, "Starts in").createEl("select", { cls: "ln-create-select ln-create-input-short dropdown" });
-    MONTHS.forEach((m, i) => monthSel.createEl("option", { text: m, value: String(i) }));
-    monthSel.value = String(this.startMonth);
-    monthSel.addEventListener("change", () => (this.startMonth = Number(monthSel.value)));
-
-    this.chips(this.field(right, "Language"), PLANNER_LANGUAGES.map((l) => ({ id: l.id, label: l.label })), this.language, (v) => (this.language = v));
-    this.chips(this.field(right, "Week starts on"), [
-      { id: "monday", label: "Monday" },
-      { id: "sunday", label: "Sunday" },
-    ] as const, this.weekStart, (v) => (this.weekStart = v));
-
-    const endMonth = (this.startMonth + 11) % 12;
-    const endYear = this.year + (this.startMonth + 11 >= 12 ? 1 : 0);
-    right.createDiv({
-      cls: "ln-create-hint",
-      text: `Covers ${MONTHS[this.startMonth]} ${this.year} – ${MONTHS[endMonth]} ${endYear}.`,
-    });
-  }
-
   // ─── Folder ──────────────────────────────────────────────────────────────
 
   private renderFolder(body: HTMLElement): void {
@@ -1194,7 +1437,6 @@ export class CreateItemModal extends Modal {
     // Live preview: the folder as it will appear in the library.
     const card = left.createDiv({ cls: "ln-create-folder-card" });
     card.style.setProperty("--ln-folder-color", this.folderColor);
-    mountSvg(card.createDiv({ cls: "ln-create-folder-art" }), folderContourSvg(this.folderColor));
     const visual = card.createDiv({ cls: `ln-folder-visual ln-create-folder-visual ln-folder-pat-${this.folderPattern}` });
     visual.style.setProperty("--ln-folder-color", this.folderColor);
     visual.createDiv({ cls: "ln-folder-tab" });
@@ -1362,7 +1604,11 @@ export class CreateItemModal extends Modal {
     meta.title = title;
     meta.tags = [...new Set([...(meta.tags ?? []), ...tags])];
     if (this.description.trim()) meta.description = this.description.trim().slice(0, 2000);
-    meta.cover = { ...meta.cover, ...this.lectureCover() };
+    const lectureCover = this.lectureCover();
+    meta.cover = { ...meta.cover, ...lectureCover };
+    if (lectureCover.style === "custom" && this.coverImageBytes && this.coverImageName) {
+      meta.cover.customImagePath = await store.saveAttachment(loaded.handle.dirPath, `cover-${this.coverImageName}`, this.coverImageBytes);
+    }
     meta.lecture = info;
 
     if (this.lectureMode === "study" && this.studyMedia) {
