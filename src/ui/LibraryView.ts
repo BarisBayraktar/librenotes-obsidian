@@ -414,7 +414,7 @@ export class LibraryView extends ItemView {
       ).open();
     });
 
-    // Sleek accent "+ New" pill CTA with FineNotes-style dropdown menu
+    // Sleek accent "+ New" pill CTA with dropdown menu
     const newMenuWrap = controls.createDiv({ cls: "ln-new-menu-wrap" });
     const newBtn = newMenuWrap.createEl("button", {
       cls: "ln-cta-pill",
@@ -589,7 +589,7 @@ export class LibraryView extends ItemView {
         text: this.filterMode === "folder" ? `Folder "${this.activeFolder}" is empty` : "No notebooks here yet",
       });
       empty.createEl("p", {
-        text: "Create a handwritten notebook or import a PDF, Noteshelf, Goodnotes, Notability, or FineNotes file.",
+        text: "Create a handwritten notebook or import a PDF, Noteshelf, OneNote, Goodnotes, or Notability file.",
       });
       const emptyBtns = empty.createDiv({ cls: "ln-empty-actions" });
       const createBtn = emptyBtns.createEl("button", { cls: "ln-cta-pill", attr: { type: "button" } });

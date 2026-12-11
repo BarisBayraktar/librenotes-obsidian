@@ -334,7 +334,6 @@ export class ImportFileModal extends Modal {
       ul.createEl("li", { text: "Xournal++: import .xopp directly; vector strokes remain editable." });
       ul.createEl("li", { text: "OneNote: download a section as .one from OneNote for the web / OneDrive; ink and text stay editable." });
       ul.createEl("li", { text: "Samsung Notes: share as PDF; proprietary ink is flattened." });
-      ul.createEl("li", { text: "FineNotes / Freenotes: Export as .finenote, JSON, or PDF." });
     }
 
     // ─── Footer Bar: Save to [Folder] + How do I export? ─────────────────────

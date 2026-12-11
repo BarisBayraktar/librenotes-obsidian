@@ -113,7 +113,7 @@ It is disabled by default and requires explicit user action. See [PRIVACY.md](PR
   ```
   ````
 - **PDF Import, Interactive Navigation Macros, Annotation & Vector Export:** Import multi-page PDFs losslessly (batched for rapid 800+ page coursepacks & hyperlinked planners), automatically recognizing embedded **PDF navigation macros, divider tabs, TOC links, interactive button widgets, named destinations, `/Named` actions (`NextPage`/`PrevPage`/`FirstPage`/`LastPage`/`GoBack`/`GoForward`), `/URI` links, and hierarchical `/Outlines`**. Tap PDF tabs/links directly with a finger while S Pen Palm Rejection is ON, click in Pan mode, or `Ctrl+Click` from any tool — with Jump Back/Forward history (`Alt+←`/`Alt+→`), Quick Page Jump, and Outline & Links sidebar! Annotate with ink/highlighter/underline/strikeout/bookmarks/page rotation & reordering, and export back to **multi-page vector PDFs preserving interactive links plus an invisible searchable text layer**, standalone **SVG**, **PNG**, **Markdown + SVGs**, or portable **`.librenote`** ZIP archives.
-- **Migration & Import (0.2):** PDF, `.librenote`, FineNotes JSON, Xournal++ (`.xopp`, editable vector strokes), Noteshelf (`.noteshelf`), Goodnotes (`.goodnotes`), Notability (`.note`), Samsung Notes portable archives, OneNote sections (`.one`, editable ink and text), images, and Markdown. Proprietary formats are imported locally with an explicit preservation report; embedded PDFs/images are flattened rather than falsely presented as editable ink. See [Importing](#importing) for step-by-step instructions per app.
+- **Migration & Import (0.2):** PDF, `.librenote`, Xournal++ (`.xopp`, editable vector strokes), Noteshelf (`.noteshelf`), Goodnotes (`.goodnotes`), Notability (`.note`), Samsung Notes portable archives, OneNote sections (`.one`, editable ink and text), images, and Markdown. Proprietary formats are imported locally with an explicit preservation report; embedded PDFs/images are flattened rather than falsely presented as editable ink. See [Importing](#importing) for step-by-step instructions per app.
 - **Crash Safety & Recovery:** Write-ahead `.recovery/` journal, `.ink` checksums, v0→v1 schema migration, malformed-JSON stroke salvage, per-page `.history/` snapshots, and recoverable `.trash/`.
 
 ## Importing
@@ -151,7 +151,6 @@ Each format below has one of three statuses:
 | **Samsung Notes** | Automated tests (PDF import) | PDF | Share the note as PDF | Pages as backgrounds you can write on (the handwriting is flattened). |
 | **Goodnotes** | Not tested yet | `.goodnotes` or PDF | Share → Export All → Goodnotes or PDF | PDF pages, pictures and audio. The handwriting is **not editable**; export as PDF to keep it (flattened). |
 | **Notability** | Not tested yet | `.note` or PDF | Share → Other Apps → Format: Note or PDF | PDF pages, pictures and **audio recordings**. The handwriting is **not editable**; export as PDF to keep it (flattened). |
-| **FineNotes / Freenotes** | Not tested yet | `.finenote` or JSON | Export as `.finenote`, JSON or PDF | **Editable ink**. |
 
 ### Documents, PDFs and pictures
 
