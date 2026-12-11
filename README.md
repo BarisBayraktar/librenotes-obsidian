@@ -132,32 +132,44 @@ Moving from another app, or bringing in coursepacks and documents? LibreNotes re
 - **As a lecture:** *New → Lecture → Slides + notes* imports slides or a handout (PDF, `.odp`, `.odt`, `.docx`, Markdown, LaTeX or a picture) and lays them out for annotating, with notes beside each slide or a notes page after each one.
 - **The dialog's own guide:** **How do I export?** in the import dialog shows the export steps below for each app.
 
+### Test status
+
+Each format below has one of three statuses:
+
+- **Tested on real notebooks:** imported from real notebooks made in that app, and covered by automated tests.
+- **Automated tests:** covered by the test suite with sample files, but not yet tried on real notebooks. Check the result after importing.
+- **Not tested yet:** supported by the importer, but neither tried on real notebooks nor covered by tests. Expect surprises, and please report what you find.
+
 ### Getting your notes out of other apps
 
-| App | What to export | How | What you get in LibreNotes |
-| --- | --- | --- | --- |
-| **Noteshelf 3** | `.noteshelf` | Share → Export → Noteshelf | Every page in order, with **editable handwriting and shapes**, text boxes, pictures and stickers. PDF tabs and links keep working. *Tested on real notebooks.* |
-| **OneNote** | Sections as `.one` | OneNote for the web / OneDrive: download each section | Every page in order, with **editable handwriting**, typed text as **editable text boxes** (bold, italic, colours, highlights, lists, headings), pictures, and attached files (such as PDF printouts) saved and linked on the page. *Tested on real notebooks.* |
-| **Xournal++** | `.xopp` | Open the file directly | **Editable strokes** with colours, widths and highlighters, plus page sizes and lined/graph/dotted backgrounds. |
-| **Goodnotes** | `.goodnotes` or PDF | Share → Export All → Goodnotes or PDF | PDF pages, pictures and audio. The handwriting is **not editable**; export as PDF to keep it (flattened). |
-| **Notability** | `.note` or PDF | Share → Other Apps → Format: Note or PDF | PDF pages, pictures and **audio recordings**. The handwriting is **not editable**; export as PDF to keep it (flattened). |
-| **Samsung Notes** | PDF | Share the note as PDF | Pages as backgrounds you can write on (the handwriting is flattened). |
-| **FineNotes / Freenotes** | `.finenote` or JSON | Export as `.finenote`, JSON or PDF | **Editable ink**. |
-| **LibreNotes** | `.librenote` | Export → `.librenote` in another LibreNotes | **Everything, losslessly**: pages, ink, text, audio and attachments. |
+| App | Status | What to export | How | What you get in LibreNotes |
+| --- | --- | --- | --- | --- |
+| **Noteshelf 3** | Tested on real notebooks | `.noteshelf` | Share → Export → Noteshelf | Every page in order, with **editable handwriting and shapes**, text boxes, pictures and stickers. PDF tabs and links keep working. |
+| **OneNote** | Tested on real notebooks | Sections as `.one`, downloaded from the web | OneNote for the web / OneDrive: download each section | Every page in order, with **editable handwriting**, typed text as **editable text boxes** (bold, italic, colours, highlights, lists, headings), pictures, and attached files (such as PDF printouts) saved and linked on the page. |
+| **Xournal++** | Automated tests | `.xopp` | Open the file directly | **Editable strokes** with colours, widths and highlighters, plus page sizes and lined/graph/dotted backgrounds. |
+| **LibreNotes** | Automated tests | `.librenote` | Export → `.librenote` in another LibreNotes | **Everything, losslessly**: pages, ink, text, audio and attachments. |
+| **Samsung Notes** | Automated tests (PDF import) | PDF | Share the note as PDF | Pages as backgrounds you can write on (the handwriting is flattened). |
+| **Goodnotes** | Not tested yet | `.goodnotes` or PDF | Share → Export All → Goodnotes or PDF | PDF pages, pictures and audio. The handwriting is **not editable**; export as PDF to keep it (flattened). |
+| **Notability** | Not tested yet | `.note` or PDF | Share → Other Apps → Format: Note or PDF | PDF pages, pictures and **audio recordings**. The handwriting is **not editable**; export as PDF to keep it (flattened). |
+| **FineNotes / Freenotes** | Not tested yet | `.finenote` or JSON | Export as `.finenote`, JSON or PDF | **Editable ink**. |
 
 ### Documents, PDFs and pictures
 
-| File | What you get |
-| --- | --- |
-| **PDF** (even 800+ pages) | Each page becomes a page you can write on. Outlines, table-of-contents links, tabs and buttons keep working. What is already printed on the pages stays as it is (not editable). |
-| **LibreOffice** text and spreadsheets (`.odt`, `.ods`), **Word** (`.docx`), **EPUB** books | Editable text and equations, laid out on pages. |
-| **LibreOffice** slides and drawings (`.odp`, `.odg`) | One page per slide, with text boxes, pictures and shapes in place. |
-| **Markdown** (`.md`) and **LaTeX** (`.tex`) | Editable formatted text and equations, laid out on pages. |
-| **Pictures** (`.png`, `.jpg`, `.webp`, `.svg`) | A page with the picture on it, ready to annotate. |
+| File | Status | What you get |
+| --- | --- | --- |
+| **PDF** (even 800+ pages) | Automated tests | Each page becomes a page you can write on. Outlines, table-of-contents links, tabs and buttons keep working. What is already printed on the pages stays as it is (not editable). |
+| **LibreOffice** text (`.odt`) and spreadsheets (`.ods`) | Automated tests | Editable text and tables, laid out on pages; each sheet becomes a table. |
+| **LibreOffice** slides (`.odp`) | Automated tests | One page per slide, with text boxes, pictures and shapes in place. |
+| **LibreOffice** drawings (`.odg`) | Not tested yet | One page per drawing page, with text boxes, pictures and shapes in place. |
+| **Word** (`.docx`) | Automated tests | Editable headings, lists, formatting and pictures, with page breaks kept. |
+| **EPUB** books | Automated tests | Each chapter on its own pages, in reading order. |
+| **Markdown** (`.md`) and **LaTeX** (`.tex`) | Automated tests | Editable formatted text, tables and equations, laid out on pages. |
+| **Pictures** (`.png`, `.jpg`, `.webp`, `.svg`) | Not tested yet | A page with the picture on it, ready to annotate. |
 
 ### Not supported yet
 
-- **OneNote notebook packages** (`.onepkg`) and **desktop OneNote files**: import the sections downloaded from OneNote for the web one at a time, or export them as PDF.
+- **OneNote sections saved by the desktop app** (OneNote for Windows or Mac): they are `.one` files too, but use a different internal format that LibreNotes cannot read yet, and the import stops with a message saying so. Open the notebook in OneNote for the web (it syncs through OneDrive) and download the section there, or export it as PDF.
+- **OneNote notebook packages** (`.onepkg`): import the notebook's sections one at a time instead.
 - **Samsung Notes** native files (`.sdoc`, `.sdocx`, `.snb`): share the note as PDF instead.
 - **Goodnotes and Notability handwriting** as editable strokes: their pages, pictures and audio come in, but the ink is flattened.
 - **Xournal++ text, LaTeX and pictures**: listed in the import summary, not converted yet.
@@ -165,7 +177,7 @@ Moving from another app, or bringing in coursepacks and documents? LibreNotes re
 
 ### Tips
 
-- **Check after importing.** Only **Noteshelf** and **OneNote** have been tested on real notebooks so far. Look through the result and report anything that is missing.
+- **Check after importing,** especially for formats marked *Automated tests* or *Not tested yet* above, and report anything that is missing.
 - **Several files at once:** select them together, or zip them and import the `.zip`.
 - **Imported documents are tagged** (`imported` plus `word`, `libreoffice`, `markdown`, `latex` or `epub`), so you can find them with the Library's tag filter.
 - **Your original files are never changed.** PDFs and attachments are copied into the notebook's `attachments/` folder.
