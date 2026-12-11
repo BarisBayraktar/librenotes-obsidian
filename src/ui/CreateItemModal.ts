@@ -414,10 +414,11 @@ export class CreateItemModal extends Modal {
     return input;
   }
 
-  private textArea(parent: HTMLElement, value: string, onInput: (v: string) => void): void {
+  private textArea(parent: HTMLElement, value: string, onInput: (v: string) => void): HTMLTextAreaElement {
     const ta = parent.createEl("textarea", { cls: "ln-create-input ln-create-textarea", attr: { placeholder: "What is it for?", rows: "3" } });
     ta.value = value;
     ta.addEventListener("input", () => onInput(ta.value));
+    return ta;
   }
 
   private folderSelect(parent: HTMLElement, value: string, onChange: (v: string) => void): void {
@@ -1186,59 +1187,72 @@ export class CreateItemModal extends Modal {
   // ─── Folder ──────────────────────────────────────────────────────────────
 
   private renderFolder(body: HTMLElement): void {
-    const stage = body.createDiv({ cls: "ln-create-folder-stage" });
-    stage.style.setProperty("--ln-folder-color", this.folderColor);
-    const card = stage.createDiv({ cls: "ln-create-folder-card" });
-    const art = card.createDiv({ cls: "ln-create-folder-art" });
-    mountSvg(art, folderContourSvg(this.folderColor));
-    const info = card.createDiv({ cls: "ln-create-folder-info" });
-    const visual = info.createDiv({ cls: `ln-folder-visual ln-create-folder-visual ln-folder-pat-${this.folderPattern}` });
+    const split = body.createDiv({ cls: "ln-create-split ln-create-folder-split" });
+    const left = split.createDiv({ cls: "ln-create-left" });
+    const right = split.createDiv({ cls: "ln-create-right" });
+
+    // Live preview: the folder as it will appear in the library.
+    const card = left.createDiv({ cls: "ln-create-folder-card" });
+    card.style.setProperty("--ln-folder-color", this.folderColor);
+    mountSvg(card.createDiv({ cls: "ln-create-folder-art" }), folderContourSvg(this.folderColor));
+    const visual = card.createDiv({ cls: `ln-folder-visual ln-create-folder-visual ln-folder-pat-${this.folderPattern}` });
     visual.style.setProperty("--ln-folder-color", this.folderColor);
     visual.createDiv({ cls: "ln-folder-tab" });
     visual.createDiv({ cls: "ln-folder-paper-peek" });
     const vbody = visual.createDiv({ cls: "ln-folder-body" });
-    if (this.folderIcon !== "none") appendFolderIcon(vbody.createDiv({ cls: "ln-folder-emblem-center" }), this.folderIcon, 18);
-    const nameEl = info.createDiv({ cls: "ln-create-folder-name", text: this.folderName.trim().split("/").pop() || "Folder" });
-    info.createDiv({ cls: "ln-create-folder-count", text: "0 notebooks" });
+    if (this.folderIcon !== "none") appendFolderIcon(vbody.createDiv({ cls: "ln-folder-emblem-center" }), this.folderIcon, 22);
+    const info = card.createDiv({ cls: "ln-create-folder-info" });
+    const displayName = (v: string) => v.trim().split("/").pop() || "New folder";
+    const nameEl = info.createDiv({ cls: "ln-create-folder-name", text: displayName(this.folderName) });
+    nameEl.toggleClass("is-placeholder", !this.folderName.trim());
+    const descEl = info.createDiv({ cls: "ln-create-folder-desc", text: this.folderDescription.trim() });
+    const meta = info.createDiv({ cls: "ln-create-folder-count" });
+    const rootName = this.plugin.settings.notebooksRoot.split("/").pop() || "Notebooks";
+    const pathText = (parent: string) => [rootName, ...(parent ? parent.split("/") : [])].join(" › ");
+    meta.createSpan({ text: "0 notebooks · " });
+    const pathEl = meta.createSpan({ cls: "ln-create-folder-path", text: pathText(this.parentFolder) });
 
-    const actions = body.createDiv({ cls: "ln-create-cover-actions" });
-    const change = actions.createEl("label", { cls: "ln-create-btn" });
-    appendIcon(change, "palette", 17);
-    change.createSpan({ text: "Change colour" });
-    const colorInput = change.createEl("input", { cls: "ln-create-hidden-input", attr: { type: "color", value: this.folderColor } });
-    colorInput.addEventListener("change", () => {
-      this.folderColor = colorInput.value;
-      this.render();
+    const shuffle = left.createEl("button", {
+      cls: "ln-create-btn",
+      attr: { type: "button", title: "Random colour and icon", "aria-label": "Random colour and icon" },
     });
-    const shuffle = actions.createEl("button", {
-      cls: "ln-create-btn ln-create-icon-btn",
-      attr: { type: "button", title: "Surprise me", "aria-label": "Random folder style" },
-    });
-    appendIcon(shuffle, "shuffle", 17);
+    appendIcon(shuffle, "shuffle", 16);
+    shuffle.createSpan({ text: "Surprise me" });
     shuffle.addEventListener("click", () => {
       this.folderColor = pick(CREATE_COLOR_PALETTE).hex;
       this.folderIcon = pick(FOLDER_ICON_OPTIONS.map((o) => o.id));
       this.render();
     });
 
-    this.textInput(this.field(body, "Name"), this.folderName, "e.g. Physiology", (v) => {
+    // Details
+    this.textInput(this.field(right, "Name"), this.folderName, "e.g. Physiology", (v) => {
       this.folderName = v;
-      nameEl.textContent = v.trim().split("/").pop() || "Folder";
+      nameEl.textContent = displayName(v);
+      nameEl.toggleClass("is-placeholder", !v.trim());
     }, true);
-    this.textArea(this.field(body, "Description (optional)"), this.folderDescription, (v) => (this.folderDescription = v));
-    this.folderSelect(this.field(body, "Location"), this.parentFolder, (v) => (this.parentFolder = v));
+    this.folderSelect(this.field(right, "Inside"), this.parentFolder, (v) => {
+      this.parentFolder = v;
+      pathEl.textContent = pathText(v);
+    });
+    this.textArea(this.field(right, "Description (optional)"), this.folderDescription, (v) => {
+      this.folderDescription = v;
+      descEl.textContent = v.trim();
+    });
 
-    const iconRow = this.field(body, "Icon").createDiv({ cls: "ln-create-icons" });
-    const ids = this.showAllIcons ? FOLDER_ICON_OPTIONS.map((o) => o.id) : FEATURED_FOLDER_ICONS;
+    // Appearance
+    const look = right.createDiv({ cls: "ln-create-panel ln-create-folder-look" });
+    this.colorRow(this.field(look, "Colour"), this.folderColor, (hex) => (this.folderColor = hex));
+    const iconRow = this.field(look, "Icon").createDiv({ cls: "ln-create-icons" });
+    const ids = this.showAllIcons ? FOLDER_ICON_OPTIONS.map((o) => o.id) : [...FEATURED_FOLDER_ICONS];
     if (!ids.includes(this.folderIcon)) ids.push(this.folderIcon);
     for (const id of ids) {
-      const label = FOLDER_ICON_OPTIONS.find((o) => o.id === id)?.label ?? id;
+      const label = id === "none" ? "Plain folder" : (FOLDER_ICON_OPTIONS.find((o) => o.id === id)?.label ?? id);
       const b = iconRow.createEl("button", {
         cls: `ln-create-icon ${this.folderIcon === id ? "is-selected" : ""}`,
-        attr: { type: "button", title: id === "none" ? "Plain folder" : label, "aria-label": id === "none" ? "Plain folder" : label },
+        attr: { type: "button", title: label, "aria-label": label, "aria-pressed": String(this.folderIcon === id) },
       });
-      if (id === "none") appendIcon(b, "folder", 20);
-      else appendFolderIcon(b, id, 20);
+      if (id === "none") appendIcon(b, "folder", 18);
+      else appendFolderIcon(b, id, 18);
       b.addEventListener("click", () => {
         this.folderIcon = id;
         this.render();
@@ -1246,8 +1260,8 @@ export class CreateItemModal extends Modal {
     }
     if (!this.showAllIcons) {
       const more = iconRow.createEl("button", {
-        cls: "ln-create-icon",
-        text: "…",
+        cls: "ln-create-icon ln-create-icon-more",
+        text: "More",
         attr: { type: "button", title: "More icons", "aria-label": "More icons" },
       });
       more.addEventListener("click", () => {
@@ -1255,8 +1269,6 @@ export class CreateItemModal extends Modal {
         this.render();
       });
     }
-
-    this.colorRow(this.field(body, "Colour"), this.folderColor, (hex) => (this.folderColor = hex));
   }
 
   // ─── Create ──────────────────────────────────────────────────────────────
