@@ -231,7 +231,7 @@ This project started from genuine problems I personally encountered and wanted t
 
 For transparency, I host my AI-assisted software projects on CodeFloe, with a GitHub mirror where applicable, rather than on Codeberg. I reserve my Codeberg account for research and software that is non-AI-assisted or only lightly AI-assisted.
 
-LibreNotes for Obsidian remains free/libre software: its source code is public, its use of AI assistance is openly disclosed, and community review and contributions are welcome.
+LibreNotes for Obsidian remains free/libre software: its source code is public, its use of AI assistance is openly disclosed, and **community review and contributions are welcome.**
 
 ---
 
