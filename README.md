@@ -113,23 +113,62 @@ It is disabled by default and requires explicit user action. See [PRIVACY.md](PR
   ```
   ````
 - **PDF Import, Interactive Navigation Macros, Annotation & Vector Export:** Import multi-page PDFs losslessly (batched for rapid 800+ page coursepacks & hyperlinked planners), automatically recognizing embedded **PDF navigation macros, divider tabs, TOC links, interactive button widgets, named destinations, `/Named` actions (`NextPage`/`PrevPage`/`FirstPage`/`LastPage`/`GoBack`/`GoForward`), `/URI` links, and hierarchical `/Outlines`**. Tap PDF tabs/links directly with a finger while S Pen Palm Rejection is ON, click in Pan mode, or `Ctrl+Click` from any tool — with Jump Back/Forward history (`Alt+←`/`Alt+→`), Quick Page Jump, and Outline & Links sidebar! Annotate with ink/highlighter/underline/strikeout/bookmarks/page rotation & reordering, and export back to **multi-page vector PDFs preserving interactive links plus an invisible searchable text layer**, standalone **SVG**, **PNG**, **Markdown + SVGs**, or portable **`.librenote`** ZIP archives.
-- **Migration & Import (0.2):** PDF, `.librenote`, FineNotes JSON, Xournal++ (`.xopp`, editable vector strokes), Noteshelf (`.noteshelf`), Goodnotes (`.goodnotes`), Notability (`.note`), Samsung Notes portable archives, OneNote sections (`.one`, editable ink and text), images, and Markdown. Proprietary formats are imported locally with an explicit preservation report; embedded PDFs/images are flattened rather than falsely presented as editable ink.
+- **Migration & Import (0.2):** PDF, `.librenote`, FineNotes JSON, Xournal++ (`.xopp`, editable vector strokes), Noteshelf (`.noteshelf`), Goodnotes (`.goodnotes`), Notability (`.note`), Samsung Notes portable archives, OneNote sections (`.one`, editable ink and text), images, and Markdown. Proprietary formats are imported locally with an explicit preservation report; embedded PDFs/images are flattened rather than falsely presented as editable ink. See [Importing](#importing) for step-by-step instructions per app.
 - **Crash Safety & Recovery:** Write-ahead `.recovery/` journal, `.ink` checksums, v0→v1 schema migration, malformed-JSON stroke salvage, per-page `.history/` snapshots, and recoverable `.trash/`.
 
-### Migration preservation
+## Importing
 
-LibreNotes never uploads notebooks for conversion: every import runs locally, and each one ends with a report of what stayed editable.
+Moving from another app, or bringing in coursepacks and documents? LibreNotes reads them **locally**: nothing is uploaded for conversion, and there is no account or converter service.
 
-Tested on real notebooks: **Noteshelf** and **OneNote**. The other formats are not tested on real notebooks yet, so check the result after importing and report anything that's missing.
+### How to import
 
-- **Lossless:** native `.librenote` archives.
-- **Editable ink & text:** OneNote sections (`.one` files downloaded from OneNote for the web / OneDrive): every page in order with its handwriting as editable strokes, typed text (bold, italic, colors, highlights, lists, headings) as editable text boxes, pictures, and embedded files (e.g. PDF printouts) saved as attachments and linked on the page. Text layout is approximated and tables become tab-separated lines.
-- **Editable ink:** Xournal++ `.xopp` strokes (colors, widths, highlighters, page sizes and lined/graph/dotted backgrounds; pressure variation is imported at the stroke's base width) and FineNotes-compatible JSON ink. Xournal++ text, LaTeX and images are not converted yet and are listed in the report.
-- **Editable ink (Noteshelf):** Noteshelf 3 notebooks keep every page in order with working PDF tabs and links, and your handwriting, shapes, text boxes, pictures and stickers are converted onto the matching pages (strokes and shapes as editable ink).
-- **Flattened:** PDF pages, and the PDFs/images inside Goodnotes, Notability and Samsung Notes exports, become annotatable page backgrounds. Embedded audio is kept. Their native handwriting is not converted to editable strokes.
-- **Not supported yet:** OneNote `.onepkg` notebook packages and desktop-format `.one` files (import the sections downloaded from OneNote for the web, or export them as PDF).
+1. Open the **Library** and press **Import** (or run the command *Import PDF, Noteshelf, Goodnotes, Notability, or archive*).
+2. **Drop files** onto the dialog, or press **Choose files**. You can pick several files at once, or a `.zip` that contains them.
+3. Pick where the new notebooks go under **Save to** (your Notebooks folder or any subfolder), then let it run. Each file becomes its own notebook.
+4. When it finishes, a summary lists every file with how much stayed **editable** (strokes you can erase, recolour and lasso) and how much was **flattened** (kept as a picture or PDF page you can write over).
 
----
+**Other ways in**
+- **Into an open notebook:** the **+** menu in the canvas adds a PDF or a picture as new pages of the notebook you are working in.
+- **As a lecture:** *New → Lecture → Slides + notes* imports slides or a handout (PDF, `.odp`, `.odt`, `.docx`, Markdown, LaTeX or a picture) and lays them out for annotating, with notes beside each slide or a notes page after each one.
+- **The dialog's own guide:** **How do I export?** in the import dialog shows the export steps below for each app.
+
+### Getting your notes out of other apps
+
+| App | What to export | How | What you get in LibreNotes |
+| --- | --- | --- | --- |
+| **Noteshelf 3** | `.noteshelf` | Share → Export → Noteshelf | Every page in order, with **editable handwriting and shapes**, text boxes, pictures and stickers. PDF tabs and links keep working. *Tested on real notebooks.* |
+| **OneNote** | Sections as `.one` | OneNote for the web / OneDrive: download each section | Every page in order, with **editable handwriting**, typed text as **editable text boxes** (bold, italic, colours, highlights, lists, headings), pictures, and attached files (such as PDF printouts) saved and linked on the page. *Tested on real notebooks.* |
+| **Xournal++** | `.xopp` | Open the file directly | **Editable strokes** with colours, widths and highlighters, plus page sizes and lined/graph/dotted backgrounds. |
+| **Goodnotes** | `.goodnotes` or PDF | Share → Export All → Goodnotes or PDF | PDF pages, pictures and audio. The handwriting is **not editable**; export as PDF to keep it (flattened). |
+| **Notability** | `.note` or PDF | Share → Other Apps → Format: Note or PDF | PDF pages, pictures and **audio recordings**. The handwriting is **not editable**; export as PDF to keep it (flattened). |
+| **Samsung Notes** | PDF | Share the note as PDF | Pages as backgrounds you can write on (the handwriting is flattened). |
+| **FineNotes / Freenotes** | `.finenote` or JSON | Export as `.finenote`, JSON or PDF | **Editable ink**. |
+| **LibreNotes** | `.librenote` | Export → `.librenote` in another LibreNotes | **Everything, losslessly**: pages, ink, text, audio and attachments. |
+
+### Documents, PDFs and pictures
+
+| File | What you get |
+| --- | --- |
+| **PDF** (even 800+ pages) | Each page becomes a page you can write on. Outlines, table-of-contents links, tabs and buttons keep working. What is already printed on the pages stays as it is (not editable). |
+| **LibreOffice** text and spreadsheets (`.odt`, `.ods`), **Word** (`.docx`), **EPUB** books | Editable text and equations, laid out on pages. |
+| **LibreOffice** slides and drawings (`.odp`, `.odg`) | One page per slide, with text boxes, pictures and shapes in place. |
+| **Markdown** (`.md`) and **LaTeX** (`.tex`) | Editable formatted text and equations, laid out on pages. |
+| **Pictures** (`.png`, `.jpg`, `.webp`, `.svg`) | A page with the picture on it, ready to annotate. |
+
+### Not supported yet
+
+- **OneNote notebook packages** (`.onepkg`) and **desktop OneNote files**: import the sections downloaded from OneNote for the web one at a time, or export them as PDF.
+- **Samsung Notes** native files (`.sdoc`, `.sdocx`, `.snb`): share the note as PDF instead.
+- **Goodnotes and Notability handwriting** as editable strokes: their pages, pictures and audio come in, but the ink is flattened.
+- **Xournal++ text, LaTeX and pictures**: listed in the import summary, not converted yet.
+- **PowerPoint and Keynote**: save as PDF or `.odp` first.
+
+### Tips
+
+- **Check after importing.** Only **Noteshelf** and **OneNote** have been tested on real notebooks so far. Look through the result and report anything that is missing.
+- **Several files at once:** select them together, or zip them and import the `.zip`.
+- **Imported documents are tagged** (`imported` plus `word`, `libreoffice`, `markdown`, `latex` or `epub`), so you can find them with the Library's tag filter.
+- **Your original files are never changed.** PDFs and attachments are copied into the notebook's `attachments/` folder.
 
 ## Open Vault File Layout
 
