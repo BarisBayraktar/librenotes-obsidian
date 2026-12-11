@@ -1,5 +1,8 @@
 <p align="center">
-  <img src="assets/logo.jpg" alt="LibreNotes for Obsidian" width="160" style="border-radius: 24px;" />
+  <picture>
+    <source media="(prefers-color-scheme: light)" srcset="assets/logo-light.jpg" />
+    <img src="assets/logo.jpg" alt="LibreNotes for Obsidian" width="160" style="border-radius: 24px;" />
+  </picture>
 </p>
 
 # LibreNotes for Obsidian
@@ -179,6 +182,15 @@ This project started from genuine problems I personally encountered and wanted t
 For transparency, I host my AI-assisted software projects on CodeFloe, with a GitHub mirror where applicable, rather than on Codeberg. I reserve my Codeberg account for research and software that is non-AI-assisted or only lightly AI-assisted.
 
 LibreNotes for Obsidian remains free/libre software: its source code is public, its use of AI assistance is openly disclosed, and community review and contributions are welcome.
+
+---
+
+## Logo
+
+| Dark | Light | App icon | Pen |
+| :---: | :---: | :---: | :---: |
+| <img src="assets/logo.jpg" alt="LibreNotes logo on dark" width="140" /> | <img src="assets/logo-light.jpg" alt="LibreNotes logo on light" width="140" /> | <img src="assets/logo-app-icon.jpg" alt="LibreNotes app icon" width="140" /> | <img src="assets/logo-pen.jpg" alt="LibreNotes logo with slanted pen" width="140" /> |
+| [`logo.jpg`](assets/logo.jpg) | [`logo-light.jpg`](assets/logo-light.jpg) | [`logo-app-icon.jpg`](assets/logo-app-icon.jpg) | [`logo-pen.jpg`](assets/logo-pen.jpg) |
 
 ---
 
