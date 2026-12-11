@@ -4,8 +4,10 @@
  * SPDX-License-Identifier: GPL-3.0-or-later
  */
 
-import type { App, MarkdownPostProcessorContext } from "obsidian";
-import type { NotebookStore } from "../notebook/NotebookStore";
+import { TFile, type App, type MarkdownPostProcessorContext } from "obsidian";
+import type { NotebookHandle, NotebookStore } from "../notebook/NotebookStore";
+import type { PageData } from "../types/notebook";
+import { pageBlockId } from "../notebook/MarkdownBridge";
 import { SvgExporter } from "../export/SvgExporter";
 import { joinVaultPath } from "../utils/sanitize";
 
@@ -27,6 +29,76 @@ export class ObsidianIntegration {
     private readonly store: NotebookStore,
     private readonly openNotebookCallback: (notebookDir: string, pageNumber?: number) => Promise<void>,
   ) {}
+
+  /** Stable Obsidian block ID for a LibreNotes page. Survives page reordering. */
+  pageBlockId(page: PageData): string {
+    return pageBlockId(page.id);
+  }
+
+  /**
+   * Generates a native Obsidian wikilink to an exact LibreNotes page.
+   * Because this targets the generated .note.md block, Obsidian Backlinks, Graph View,
+   * Outgoing Links and link renaming all understand the relationship.
+   */
+  pageMarkdownLink(handle: NotebookHandle, page: PageData, sourcePath = ""): string {
+    const file = this.app.vault.getAbstractFileByPath(handle.markdownPath);
+    const subpath = `#^${this.pageBlockId(page)}`;
+    if (file instanceof TFile) {
+      return this.app.fileManager.generateMarkdownLink(
+        file,
+        sourcePath,
+        subpath,
+        `${handle.metadata.title} — Page ${page.pageNumber}`,
+      );
+    }
+    return `[[${handle.markdownPath}${subpath}|${handle.metadata.title} — Page ${page.pageNumber}]]`;
+  }
+
+  /**
+   * Intercepts clicks on stable LibreNotes page block links and opens the real ink canvas
+   * at that page instead of leaving the user in the generated Markdown bridge.
+   * Returns true only when the click was handled.
+   */
+  async handleInternalLinkClick(ev: MouseEvent): Promise<boolean> {
+    // Leave modifier/middle clicks (open in new tab/split) to Obsidian.
+    if (ev.button !== 0 || ev.ctrlKey || ev.metaKey || ev.shiftKey || ev.altKey) return false;
+    const target = ev.target instanceof Element ? ev.target.closest("a.internal-link") : null;
+    if (!(target instanceof HTMLAnchorElement)) return false;
+    const dataHref = target.getAttribute("data-href") ?? target.getAttribute("href") ?? "";
+    const match = dataHref.match(/^(.*?)#\^(ln-page-[A-Za-z0-9-]+)$/);
+    if (!match) return false;
+
+    // Stop Obsidian's default Markdown navigation synchronously. The async notebook load below
+    // would otherwise run too late to prevent the original click from opening the bridge file.
+    ev.preventDefault();
+    ev.stopPropagation();
+
+    const sourcePath = this.app.workspace.getActiveFile()?.path ?? "";
+    // Same-file links (e.g. bookmarks inside the .note.md itself) have an empty linkpath.
+    const file = match[1]
+      ? this.app.metadataCache.getFirstLinkpathDest(match[1], sourcePath)
+      : this.app.workspace.getActiveFile();
+    if (!file || !file.path.endsWith(".note.md")) {
+      await this.app.workspace.openLinkText(dataHref, sourcePath, false);
+      return false;
+    }
+
+    const dir = this.store.resolveNotebookDirFromMarkdown(file.path);
+    try {
+      const loaded = await this.store.loadNotebook(dir);
+      const idx = loaded.pages.findIndex((page) => pageBlockId(page.id) === match[2]);
+      if (idx < 0) {
+        await this.app.workspace.openLinkText(dataHref, sourcePath, false);
+        return false;
+      }
+      await this.openNotebookCallback(dir, loaded.pages[idx].pageNumber);
+      return true;
+    } catch {
+      // If a notebook is temporarily unavailable/corrupt, preserve normal Obsidian navigation.
+      await this.app.workspace.openLinkText(dataHref, sourcePath, false);
+      return false;
+    }
+  }
 
   /**
    * Opens an Obsidian `[[wikilink]]` from a handwritten page, or jumps directly to a page

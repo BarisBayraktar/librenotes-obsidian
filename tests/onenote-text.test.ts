@@ -65,7 +65,7 @@ describe("page titles", () => {
     expect(parsed.title).toBe("Central forces");
 
     const md = renderNotebookMarkdown(loaded.handle.metadata, [parsed], loaded.index);
-    expect(md).toContain("### Page 1 — Central forces ^page-1");
+    expect(md).toContain("### Page 1 — Central forces ^ln-page-");
 
     const svg = new SvgExporter().exportPageToSvg(parsed);
     expect(svg).toContain('id="page-title"');

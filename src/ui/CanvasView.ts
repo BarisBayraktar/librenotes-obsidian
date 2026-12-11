@@ -6,7 +6,7 @@
 
 import { ItemView, Notice, Platform, WorkspaceLeaf } from "obsidian";
 import type LibreNotesPlugin from "../main";
-import type { LoadedNotebook } from "../notebook/NotebookStore";
+import type { LoadedNotebook, NotebookHandle } from "../notebook/NotebookStore";
 import type { BrushType, EraserMode, PenPreset, Point2D, Stroke, StrokeStyle } from "../types/ink";
 import type { StickyNoteElement, TapeElement, TextElement } from "../types/elements";
 import type { PageData, PaperTint, PdfLinkAction, PdfOutlineNode, TemplateKind } from "../types/notebook";
@@ -594,6 +594,19 @@ export class CanvasView extends ItemView {
       this.buildWorkspaceDom();
       this.resizeCanvas();
       this.scheduleRender();
+    });
+
+    const copyPageLinkBtn = leftPill.createEl("button", {
+      cls: "ln-icon-btn",
+      attr: {
+        type: "button",
+        title: "Copy Obsidian link to this page",
+        "aria-label": "Copy Obsidian link to this page",
+      },
+    });
+    appendIcon(copyPageLinkBtn, "wikilink", 15);
+    copyPageLinkBtn.addEventListener("click", () => {
+      this.copyPageLink(this.notebook!.handle, page);
     });
 
     if (this.navBackStack.length > 0 || this.navForwardStack.length > 0) {
@@ -3108,6 +3121,15 @@ export class CanvasView extends ItemView {
       card.addEventListener("click", () => void this.goToPage(idx));
 
       const ops = card.createDiv({ cls: "ln-page-thumb-ops" });
+      const copyLink = ops.createEl("button", {
+        cls: "ln-ghost-icon-btn ln-ghost-icon-sm",
+        attr: { type: "button", title: "Copy Obsidian page link", "aria-label": "Copy Obsidian page link" },
+      });
+      appendIcon(copyLink, "wikilink", 13);
+      copyLink.addEventListener("click", (e) => {
+        e.stopPropagation();
+        this.copyPageLink(nb.handle, p);
+      });
       const dup = ops.createEl("button", {
         cls: "ln-ghost-icon-btn ln-ghost-icon-sm",
         attr: { type: "button", title: "Duplicate page", "aria-label": "Duplicate page" },
@@ -6331,6 +6353,20 @@ export class CanvasView extends ItemView {
     if (preset) {
       preset.style = { ...this.activeStyle };
       void this.plugin.saveSettings();
+    }
+  }
+
+  /** Copies a native Obsidian wikilink to `page`, falling back to showing it in a notice. */
+  private copyPageLink(handle: NotebookHandle, page: PageData): void {
+    const sourcePath = this.plugin.app.workspace.getActiveFile()?.path ?? "";
+    const link = this.plugin.obsidianIntegration.pageMarkdownLink(handle, page, sourcePath);
+    if (navigator.clipboard && typeof navigator.clipboard.writeText === "function") {
+      void navigator.clipboard.writeText(link).then(
+        () => new Notice(`Copied page link: ${link}`),
+        () => new Notice(link, 6000),
+      );
+    } else {
+      new Notice(link, 6000);
     }
   }
 

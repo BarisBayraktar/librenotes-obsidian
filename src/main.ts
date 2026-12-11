@@ -72,6 +72,12 @@ export default class LibreNotesPlugin extends Plugin {
       this.obsidianIntegration.renderEmbedBlock(source, el, ctx),
     );
 
+    // Native Obsidian page links point at stable blocks in the generated .note.md bridge.
+    // Intercept those exact links so clicking a backlink/search result opens the ink canvas page.
+    this.registerDomEvent(document, "click", (ev: MouseEvent) => {
+      void this.obsidianIntegration.handleInternalLinkClick(ev);
+    }, { capture: true });
+
     // Register custom LibreNotes crystal + open book + fountain nib ribbon icon
     addIcon("librenotes-logo", LIBRENOTES_RIBBON_ICON_INNER);
     this.addRibbonIcon("librenotes-logo", "Open LibreNotes Library", () => {

@@ -137,7 +137,7 @@ describe("lecture notebooks", () => {
     expect(md).toContain('course: "PHY 310"');
     expect(md).toContain("lecture: 14");
     expect(md).toContain("exam-markers: 1");
-    expect(md).toMatch(/## Exam\n\n- Know this — 00:05, \[\[#\^page-1\|page 1\]\]/);
+    expect(md).toMatch(/## Exam\n\n- Know this — 00:05, \[\[#\^ln-page-[A-Za-z0-9-]+\|page 1\]\]/);
   });
 
   it("interleaves a notes page after every slide", async () => {

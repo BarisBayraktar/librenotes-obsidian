@@ -25,6 +25,15 @@ import {
 } from "../lecture/LectureModel";
 
 /**
+ * Stable Obsidian block ID for a LibreNotes page, derived from its immutable page ID so links
+ * survive reordering. Obsidian block IDs may only contain letters, digits and dashes, so any
+ * other character (e.g. the underscores produced by generateId) is mapped to a dash.
+ */
+export function pageBlockId(pageId: string): string {
+  return `ln-page-${pageId.replace(/[^A-Za-z0-9-]/g, "-")}`;
+}
+
+/**
  * Generates the Obsidian-native `<Notebook>.note.md` companion file.
  *
  * This is the core of LibreNotes' Obsidian integration:
@@ -95,7 +104,7 @@ export function renderNotebookMarkdown(
   if (bookmarked.length > 0) {
     lines.push("## Bookmarks", "");
     for (const p of bookmarked) {
-      lines.push(`- Page ${p.pageNumber}: **${p.bookmark!.title}** (#page-${p.pageNumber})`);
+      lines.push(`- [[#^${pageBlockId(p.id)}|Page ${p.pageNumber}: ${p.bookmark!.title.replace(/[[\]|]/g, " ")}]]`);
     }
     lines.push("");
   }
@@ -128,7 +137,7 @@ export function renderNotebookMarkdown(
   for (const page of pages) {
     const bookmarkLabel = page.bookmark ? ` — ${page.bookmark.title}` : "";
     const titleLabel = page.title?.trim() ? ` — ${page.title.trim()}` : "";
-    lines.push(`### Page ${page.pageNumber}${titleLabel}${bookmarkLabel} ^page-${page.pageNumber}`, "");
+    lines.push(`### Page ${page.pageNumber}${titleLabel}${bookmarkLabel} ^${pageBlockId(page.id)}`, "");
 
     const textEls = page.elements.filter((e): e is TextElement => e.type === "text");
     const stickyEls = page.elements.filter((e): e is StickyNoteElement => e.type === "sticky-note");
@@ -265,7 +274,7 @@ function renderLectureSections(
     const where: string[] = [];
     if (m.timeMs !== undefined) where.push(`${formatClock(m.timeMs)}${m.audioId && audioTitle.get(m.audioId) ? ` in ${audioTitle.get(m.audioId)}` : ""}`);
     const n = pageNo.get(m.pageId);
-    if (n) where.push(`[[#^page-${n}|page ${n}]]`);
+    if (n) where.push(`[[#^${pageBlockId(m.pageId)}|page ${n}]]`);
     const text = m.note?.trim() || "(no note yet)";
     const tick = m.kind === "question" || m.kind === "review" ? (m.done ? "[x] " : "[ ] ") : "";
     return `- ${tick}${text}${where.length ? ` — ${where.join(", ")}` : ""}`;

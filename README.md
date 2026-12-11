@@ -105,6 +105,8 @@ It is disabled by default and requires explicit user action. See [PRIVACY.md](PR
 
 ### Deep Obsidian Integration, PDF & Open Storage
 - **Companion `<Notebook>.note.md`:** Automatically keeps frontmatter, tags, bookmarks, `[[wikilinks]]`, LaTeX equations, audio links, and recognized handwriting indexed for Obsidian Search, Backlinks, and Graph View.
+- **Page-Level Obsidian Deep Links & Backlinks:** Every handwritten page has a stable ID-backed Obsidian block target. Copy a native `[[wikilink]]` to any page from the canvas or page sidebar; Backlinks, Outgoing Links, Graph View, and Search understand it, and clicking the link jumps directly into that exact LibreNotes ink page even if pages were reordered.
+- **Searchable Handwriting Transcription:** Offline recognized handwriting is mirrored into the companion Markdown bridge per page, making handwritten text searchable through native Obsidian Search while preserving the original vector ink.
 - **Markdown Embeds:** Embed any handwritten page inside regular Markdown notes using a `librenotes` code block:
   ````markdown
   ```librenotes
