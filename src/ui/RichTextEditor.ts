@@ -20,6 +20,7 @@ import {
   paragraphScale,
   paragraphsToPlainText,
 } from "../canvas/RichText";
+import { applyMarkdownShortcut, looksLikeMarkdown, markdownToParagraphs } from "../canvas/MarkdownRich";
 
 export interface RichTextEditorOptions {
   zoom: number;
@@ -27,6 +28,11 @@ export interface RichTextEditorOptions {
   onChange: () => void;
   /** Escape / explicit finish. */
   onDone: () => void;
+  /**
+   * OneNote-style: the editor sits exactly over the text on the page (same scale, padding and
+   * transparent background), so typing looks like writing straight onto the paper.
+   */
+  frameless?: boolean;
 }
 
 /** A caret / selection end expressed in the paragraph model (not the DOM). */
@@ -165,6 +171,8 @@ export class RichTextEditor {
   private redoStack: HistoryEntry[] = [];
   private lastCommitted: HistoryEntry;
   private typingBurstTimer: number | null = null;
+  /** inputType of the last edit, so Markdown shortcuts only fire on typed characters */
+  private lastInputType = "";
 
   constructor(
     private readonly host: HTMLElement,
@@ -725,6 +733,7 @@ export class RichTextEditor {
 
   private onInput(): void {
     this.normalizeBlocksKeepingCaret();
+    if (this.lastInputType === "insertText" && this.applyTypedMarkdown()) return;
     // Group a burst of typing into a single undo step
     if (this.typingBurstTimer === null) this.pushHistory();
     else window.clearTimeout(this.typingBurstTimer);
@@ -735,6 +744,7 @@ export class RichTextEditor {
   }
 
   private onBeforeInput(ev: InputEvent): void {
+    this.lastInputType = ev.isComposing ? "composing" : ev.inputType;
     switch (ev.inputType) {
       case "historyUndo":
         ev.preventDefault();
@@ -873,11 +883,64 @@ export class RichTextEditor {
   }
 
   private onPaste(ev: ClipboardEvent): void {
-    // Paste as plain text so foreign HTML never leaks into the notebook format
+    // Paste as plain text so foreign HTML never leaks into the notebook format; Markdown
+    // (headings, lists, **bold**, callouts…) is converted to formatting
     const text = ev.clipboardData?.getData("text/plain");
     if (text === undefined) return;
     ev.preventDefault();
+    if (looksLikeMarkdown(text)) {
+      const paragraphs = markdownToParagraphs(text);
+      if (paragraphs.length > 0) {
+        this.insertParagraphs(paragraphs);
+        return;
+      }
+    }
     this.insertPlainText(text);
+  }
+
+  /** "# " → heading, "- " → bullet, "**bold**" → bold… applied the moment the marker is typed. */
+  private applyTypedMarkdown(): boolean {
+    const sel = this.readDomSelection();
+    if (!sel || sel.start.para !== sel.end.para || sel.start.offset !== sel.end.offset) return false;
+    const paragraphs = this.serialize();
+    const para = paragraphs[sel.start.para];
+    if (!para) return false;
+    const result = applyMarkdownShortcut(para, sel.start.offset);
+    if (!result) return false;
+    this.pushHistory();
+    paragraphs[sel.start.para] = result.paragraph;
+    this.renderModel(paragraphs);
+    this.commit();
+    const caret = { para: sel.start.para, offset: result.caret };
+    this.setDomSelection({ start: caret, end: caret });
+    return true;
+  }
+
+  /** Inserts whole paragraphs (converted Markdown) at the caret, replacing any selection. */
+  private insertParagraphs(inserted: RichTextParagraph[]): void {
+    const sel = this.currentSelection();
+    if (!sel) return;
+    this.pushHistory();
+    const paragraphs = this.serialize();
+    const { start, end } = sel;
+    const first = paragraphs[start.para];
+    const last = paragraphs[end.para];
+    if (!first || !last) return;
+    const head = first.runs.slice(0, splitRunsAt(first, start.offset));
+    const tail = last.runs.slice(splitRunsAt(last, end.offset));
+    const built: RichTextParagraph[] = [];
+    if (head.some((r) => r.text.trim())) built.push({ ...first, runs: mergeRuns(head) });
+    built.push(...inserted);
+    const caret = { para: start.para + built.length - 1, offset: paragraphLength(inserted[inserted.length - 1]) };
+    if (tail.some((r) => r.text)) {
+      const rest: RichTextParagraph = { ...last, runs: mergeRuns(tail) };
+      delete rest.checked;
+      built.push(rest);
+    }
+    paragraphs.splice(start.para, end.para - start.para + 1, ...built);
+    this.renderModel(paragraphs);
+    this.commit();
+    this.setDomSelection({ start: caret, end: caret });
   }
 
   // ─── DOM rendering & serialization ─────────────────────────────────────────
@@ -994,13 +1057,22 @@ export class RichTextEditor {
   }
 
   private editorFontPx(): number {
+    if (this.opts.frameless) return Math.max(4, this.el.fontSize * this.opts.zoom);
     return Math.max(11, Math.min(64, this.el.fontSize * this.opts.zoom));
   }
 
   private applyElementLook(): void {
     const fill = this.el.backgroundColor && this.el.backgroundColor !== "transparent" ? this.el.backgroundColor : null;
     const textColor = this.el.color || "#111827";
-    const bg = fill ?? (isLightColor(textColor) ? "#1f2937" : "#fffef8");
+    const bg = fill ?? (this.opts.frameless ? "transparent" : isLightColor(textColor) ? "#1f2937" : "#fffef8");
+    if (this.opts.frameless) {
+      // Same padding as the canvas text layout (8 × 6 page units)
+      this.editable.setCssProps({
+        "--ln-rt-pad-x": `${8 * this.opts.zoom}px`,
+        "--ln-rt-pad-y": `${6 * this.opts.zoom}px`,
+      });
+      this.editable.addClass("is-frameless");
+    }
     this.editable.setCssProps({
       "--ln-rt-bg": bg,
       "--ln-rt-fg": textColor,

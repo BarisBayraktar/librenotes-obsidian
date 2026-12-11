@@ -10,6 +10,7 @@ import type { AudioRecordingMeta, PageData } from "../types/notebook";
 import { applyAudioOutputSink } from "./AudioDeviceManager";
 import { generateId } from "../utils/id";
 import { pointToSegmentDistance } from "../utils/math";
+import { encodeWav } from "./WavEncoder";
 
 export interface CompletedRecording {
   meta: Omit<AudioRecordingMeta, "filePath">;
@@ -40,6 +41,13 @@ export class AudioSyncEngine {
   private recordingStartMs = 0;
   private recordingTitle = "";
   private recordingStartPageId = "";
+  /** Lossless capture: raw microphone samples, written as WAV on stop */
+  private pcm: {
+    ctx: AudioContext;
+    source: MediaStreamAudioSourceNode;
+    proc: ScriptProcessorNode;
+    chunks: Float32Array[];
+  } | null = null;
 
   // Playback state
   private audioEl: HTMLAudioElement | null = null;
@@ -48,7 +56,12 @@ export class AudioSyncEngine {
   private preferredOutputDeviceId = "default";
 
   isRecording(): boolean {
-    return this.recorder !== null && this.recorder.state === "recording";
+    return (this.recorder !== null && this.recorder.state === "recording") || this.pcm !== null;
+  }
+
+  /** True while a lossless (WAV) recording runs */
+  isLosslessRecording(): boolean {
+    return this.pcm !== null;
   }
 
   getActiveRecordingId(): string | null {
@@ -64,7 +77,7 @@ export class AudioSyncEngine {
    * Returns a live AudioBinding for StrokeEngine while recording is active.
    */
   getLiveStrokeBinding(): AudioBinding | null {
-    if (!this.isRecording() || !this.recordingId) return null;
+    if (!this.isRecording() || !this.recordingId) return this.getPlaybackStrokeBinding();
     const id = this.recordingId;
     return {
       audioId: id,
@@ -73,12 +86,23 @@ export class AudioSyncEngine {
   }
 
   /**
+   * While a recording is playing (Study lecture), new ink is tied to the playback position, so
+   * tapping it later jumps back to what was being said.
+   */
+  getPlaybackStrokeBinding(): AudioBinding | null {
+    const el = this.audioEl;
+    const id = this.activePlaybackAudioId;
+    if (!el || !id || el.paused || el.ended) return null;
+    return { audioId: id, getCurrentTimeMs: () => Math.round(el.currentTime * 1000) };
+  }
+
+  /**
    * Starts microphone capture completely offline (zero network traffic).
    */
   async startRecording(
     title: string,
     startPageId: string,
-    options?: { audioDeviceId?: string },
+    options?: { audioDeviceId?: string; lossless?: boolean },
   ): Promise<string> {
     if (this.isRecording()) {
       throw new Error("An audio recording is already in progress.");
@@ -91,19 +115,35 @@ export class AudioSyncEngine {
       throw new Error("Audio recording is not supported in this environment.");
     }
 
+    // Lossless keeps the microphone signal untouched: no echo cancelling, denoising or auto gain
+    const processing = options?.lossless
+      ? { echoCancellation: false, noiseSuppression: false, autoGainControl: false }
+      : { echoCancellation: true, noiseSuppression: true };
     const audioConstraints: MediaTrackConstraints | boolean =
       options?.audioDeviceId && options.audioDeviceId !== "default"
-        ? {
-            deviceId: { ideal: options.audioDeviceId },
-            echoCancellation: true,
-            noiseSuppression: true,
-          }
-        : {
-            echoCancellation: true,
-            noiseSuppression: true,
-          };
+        ? { deviceId: { ideal: options.audioDeviceId }, ...processing }
+        : { ...processing };
 
     this.stream = await navigator.mediaDevices.getUserMedia({ audio: audioConstraints });
+
+    if (options?.lossless) {
+      const ctx = new AudioContext();
+      const source = ctx.createMediaStreamSource(this.stream);
+      const proc = ctx.createScriptProcessor(4096, 1, 1);
+      const chunks: Float32Array[] = [];
+      proc.onaudioprocess = (ev) => {
+        chunks.push(new Float32Array(ev.inputBuffer.getChannelData(0)));
+      };
+      source.connect(proc);
+      proc.connect(ctx.destination); // output stays silent; the connection keeps the node running
+      this.pcm = { ctx, source, proc, chunks };
+      this.chunks = [];
+      this.recordingId = generateId("aud");
+      this.recordingTitle = title.trim() || `Lecture ${new Date().toLocaleTimeString()}`;
+      this.recordingStartPageId = startPageId;
+      this.recordingStartMs = Date.now();
+      return this.recordingId;
+    }
     const preferredTypes = ["audio/webm;codecs=opus", "audio/webm", "audio/ogg;codecs=opus", "audio/mp4"];
     const mimeType =
       typeof MediaRecorder !== "undefined" && typeof MediaRecorder.isTypeSupported === "function"
@@ -130,6 +170,7 @@ export class AudioSyncEngine {
    * Stops active recording and returns raw encoded bytes ready to save into `<notebook>/audio/`.
    */
   async stopRecording(): Promise<CompletedRecording | null> {
+    if (this.pcm && this.recordingId) return this.stopLosslessRecording();
     const rec = this.recorder;
     const id = this.recordingId;
     if (!rec || !id) return null;
@@ -169,6 +210,39 @@ export class AudioSyncEngine {
     this.recorder = null;
     this.recordingId = null;
     this.chunks = [];
+    return result;
+  }
+
+  private async stopLosslessRecording(): Promise<CompletedRecording | null> {
+    const pcm = this.pcm!;
+    const id = this.recordingId!;
+    pcm.proc.onaudioprocess = null;
+    try {
+      pcm.source.disconnect();
+      pcm.proc.disconnect();
+      await pcm.ctx.close();
+    } catch {
+      // Already closed
+    }
+    this.cleanupStream();
+    const sampleRate = pcm.ctx.sampleRate;
+    const frames = pcm.chunks.reduce((n, c) => n + c.length, 0);
+    const bytes = encodeWav(pcm.chunks, sampleRate, 24);
+    const result: CompletedRecording = {
+      meta: {
+        id,
+        title: this.recordingTitle,
+        mimeType: "audio/wav",
+        createdAt: this.recordingStartMs,
+        durationMs: Math.max(100, Math.round((frames / sampleRate) * 1000)),
+        startPageId: this.recordingStartPageId,
+        lossless: true,
+      },
+      bytes,
+      extension: "wav",
+    };
+    this.pcm = null;
+    this.recordingId = null;
     return result;
   }
 

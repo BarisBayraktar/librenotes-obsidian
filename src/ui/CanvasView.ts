@@ -17,7 +17,7 @@ import { EraserEngine } from "../ink/EraserEngine";
 import { StylusInputManager, type NormalizedPointerInput } from "../ink/StylusInputManager";
 import { Viewport } from "../canvas/Viewport";
 import { GestureEngine } from "../canvas/GestureEngine";
-import { PageRenderer } from "../canvas/PageRenderer";
+import { PageRenderer, type RenderOverlayState } from "../canvas/PageRenderer";
 import { TileRenderer } from "../canvas/TileRenderer";
 import { ShapeRecognizer } from "../tools/ShapeRecognizer";
 import { RulerTool } from "../tools/RulerTool";
@@ -68,7 +68,20 @@ import { append3dPenIcon, appendIcon, type IconName } from "./Icons";
 import { generateCoverSvg } from "./CoverArt";
 import { CalculatorPanel } from "./CalculatorPanel";
 import { formatLatexForCanvas } from "../tools/ScientificCalculator";
+import { fitTextBox } from "../canvas/RichText";
 import { generateId } from "../utils/id";
+import type { LectureMarker, LectureMarkerKind } from "../types/notebook";
+import type { RichTextParagraph } from "../types/elements";
+import {
+  buildReviewText,
+  formatClock,
+  groupRevealSteps,
+  lectureNeighbours,
+  MARKER_KINDS,
+  markerKindInfo,
+  type LectureEntry,
+} from "../lecture/LectureModel";
+import { LectureDashboardModal } from "./LectureModals";
 import { joinVaultPath, sanitizeLinkUri } from "../utils/sanitize";
 import {
   BUILTIN_STAMPS,
@@ -203,6 +216,29 @@ export class CanvasView extends ItemView {
   private hoveredPdfLinkId: string | null = null;
   private searchHighlights: BoundingBox[] = [];
 
+  // Lecture workspace
+  private lectureNeighbours: { prev?: LectureEntry; next?: LectureEntry } = {};
+  private showPresenterNotes = false;
+  /** Instructor step-by-step reveal of the current page's strokes */
+  private reveal: { pageId: string; groups: string[][]; shown: number; hidden: Set<string> } | null = null;
+  private timelineEls: { fill: HTMLElement; time: HTMLElement; audioId: string; durationMs: number } | null = null;
+  private lectureRecTimeEl: HTMLElement | null = null;
+  private lectureRecTicker: number | null = null;
+
+  // Second screen: a pop-out audience window mirrors this presenter's board
+  /** Set on the audience view: the presenter it mirrors */
+  private audienceOf: CanvasView | null = null;
+  /** Set on the presenter view: its open audience windows */
+  private readonly audienceViews = new Set<CanvasView>();
+  private audienceResizeObserver: ResizeObserver | null = null;
+
+  // Lossless recording & ink replay
+  /** Pages shown during the running recording, with when (saved with it for replay) */
+  private recordingPageTimeline: { timeMs: number; pageId: string }[] = [];
+  /** Ink replay switched on/off per recording (default: on for lossless recordings) */
+  private readonly inkReplay = new Map<string, boolean>();
+  private replayTurningPage = false;
+
   // Study Tape drawing options & live drag state
   private tapeColor = "#8b5cf6";
   private tapeThickness = 26;
@@ -214,6 +250,7 @@ export class CanvasView extends ItemView {
   private editingElementId: string | null = null;
   private overlayLayerEl: HTMLElement | null = null;
   private activeEditorEl: HTMLElement | null = null;
+  private textMeasureCtx: CanvasRenderingContext2D | null = null;
   private readonly calculatorPanel: CalculatorPanel;
 
   // Cover page image cache
@@ -409,6 +446,10 @@ export class CanvasView extends ItemView {
 
     // Lazily extract PDF links/macros/outlines if opening an older PDF notebook imported before macro extraction
     void this.backfillMissingPdfMacros();
+
+    this.reveal = null;
+    this.lectureNeighbours = {};
+    void this.afterLectureOpened(dirPath);
   }
 
   private getCurrentPage(): PageData | null {
@@ -449,6 +490,21 @@ export class CanvasView extends ItemView {
   }
 
   async onClose(): Promise<void> {
+    if (this.audienceOf) {
+      // Audience window: the notebook and caches belong to the presenter, so only detach
+      const presenter = this.audienceOf;
+      this.audienceOf = null;
+      presenter.audienceViews.delete(this);
+      this.audienceResizeObserver?.disconnect();
+      this.audienceResizeObserver = null;
+      if (this.rafId !== null) (this.canvasEl?.win ?? window).cancelAnimationFrame(this.rafId);
+      this.rafId = null;
+      this.notebook = null;
+      if (presenter.instructorMode) presenter.rebuildWorkspace();
+      return;
+    }
+    for (const v of [...this.audienceViews]) v.leaf.detach();
+    this.audienceViews.clear();
     // End any in-flight element drag/resize so its window listeners are removed (and it autosaves)
     for (const finish of [...this.windowDragCleanups]) finish();
     this.windowDragCleanups.clear();
@@ -470,11 +526,19 @@ export class CanvasView extends ItemView {
       window.clearInterval(this.instructorTimerHandle);
       this.instructorTimerHandle = null;
     }
+    if (this.lectureRecTicker !== null) {
+      window.clearInterval(this.lectureRecTicker);
+      this.lectureRecTicker = null;
+    }
   }
 
   // ─── Workspace UI Construction ─────────────────────────────────────────────
 
   private buildWorkspaceDom(): void {
+    if (this.audienceOf) {
+      this.buildAudienceDom();
+      return;
+    }
     const root = this.contentEl;
     root.empty();
     root.addClass("ln-canvas-root");
@@ -811,6 +875,11 @@ export class CanvasView extends ItemView {
       this.resizeCanvas();
       this.scheduleRender();
     });
+
+    // Lecture bar: course, previous/next lecture, quick markers, record, overview
+    if (this.notebook.handle.metadata.lecture) {
+      this.renderLectureBar(root);
+    }
 
     // 2. Contextual Sub-bars (only shown when explicitly toggled or tool active!)
     if (!this.readOnlyMode && this.showPageOptions) {
@@ -1216,6 +1285,8 @@ export class CanvasView extends ItemView {
     }
     this.instructorMode = false;
     this.instructorSpotlight = false;
+    this.reveal = null;
+    this.showPresenterNotes = false;
     this.spotlightScreenPos = null;
     this.stopInstructorTimer();
     this.buildWorkspaceDom();
@@ -1258,11 +1329,47 @@ export class CanvasView extends ItemView {
 
   private buildInstructorWorkspaceDom(root: HTMLElement, page: PageData): void {
     const nb = this.notebook!;
+    // Revealing carries over to each new page: its ink starts hidden too
+    if (this.reveal && this.reveal.pageId !== page.id) {
+      this.startReveal(page, true);
+      this.tileRenderer.markDirty();
+    }
     const body = root.createDiv({ cls: "ln-workspace-body" });
     this.stageEl = body.createDiv({ cls: "ln-canvas-stage" });
 
     // Compact Floating Top Instructor Bar (Timer + Pen/Highlighter/Laser/Spotlight/Eraser + Page Nav + Exit)
     const bar = this.stageEl.createDiv({ cls: "ln-instructor-pill" });
+
+    // Private presenter notes: a DOM panel, so never part of the canvas, exports or video recordings
+    const lectureInfo = nb.handle.metadata.lecture;
+    if (this.showPresenterNotes && lectureInfo) {
+      const panel = this.stageEl.createDiv({ cls: "ln-presenter-notes" });
+      const head = panel.createDiv({ cls: "ln-presenter-notes-head" });
+      head.createSpan({ text: `Private notes · page ${this.currentPageIndex + 1}` });
+      const close = head.createEl("button", { cls: "ln-icon-btn", attr: { type: "button", "aria-label": "Hide notes" } });
+      appendIcon(close, "minus", 14);
+      close.addEventListener("click", () => {
+        this.showPresenterNotes = false;
+        this.buildWorkspaceDom();
+        this.resizeCanvas();
+        this.scheduleRender();
+      });
+      const ta = panel.createEl("textarea", {
+        cls: "ln-presenter-notes-text",
+        attr: { placeholder: "Only you see this: what to ask, what to stress, the next example…" },
+      });
+      ta.value = lectureInfo.presenterNotes?.[page.id] ?? "";
+      ta.addEventListener("pointerdown", (ev) => ev.stopPropagation());
+      ta.addEventListener("keydown", (ev) => ev.stopPropagation());
+      ta.addEventListener("change", () => {
+        lectureInfo.presenterNotes ??= {};
+        if (ta.value.trim()) lectureInfo.presenterNotes[page.id] = ta.value.slice(0, 20000);
+        else delete lectureInfo.presenterNotes[page.id];
+        void this.plugin.store.saveMetadata(nb.handle.dirPath, nb.handle.metadata);
+      });
+      const nextNote = nb.pages[this.currentPageIndex + 1] ? lectureInfo.presenterNotes?.[nb.pages[this.currentPageIndex + 1].id] : undefined;
+      if (nextNote) panel.createDiv({ cls: "ln-presenter-notes-next", text: `Next page: ${nextNote.split("\n")[0].slice(0, 140)}` });
+    }
 
     // Live lecture timer
     const timerBtn = bar.createEl("button", {
@@ -1279,6 +1386,29 @@ export class CanvasView extends ItemView {
       this.buildWorkspaceDom();
       this.resizeCanvas();
     });
+
+    // One-tap lossless recording (vector ink replay + WAV)
+    const isRec = this.audioEngine.isRecording();
+    const recBtn = bar.createEl("button", {
+      cls: `ln-instructor-rec ${isRec ? "is-recording" : ""}`,
+      attr: {
+        type: "button",
+        title: isRec ? "Stop recording" : "Record losslessly: vector ink replay + uncompressed WAV audio",
+      },
+    });
+    if (isRec) {
+      recBtn.createSpan({ cls: "ln-rec-dot" });
+      this.lectureRecTimeEl = recBtn.createSpan({ text: formatClock(this.audioEngine.getRecordingElapsedMs()) });
+    } else {
+      appendIcon(recBtn, "mic", 14);
+      recBtn.createSpan({ text: "Record" });
+      this.lectureRecTimeEl = null;
+    }
+    recBtn.addEventListener("click", () => {
+      if (this.audioEngine.isRecording()) void this.toggleAudioRecording();
+      else void this.startAudioRecordingWithConfig({ micDeviceId: this.preferredMicDeviceId, lossless: true });
+    });
+    this.syncLectureRecTicker();
 
     bar.createSpan({ cls: "ln-toolbar-sep" });
 
@@ -1340,6 +1470,44 @@ export class CanvasView extends ItemView {
 
     addInstTool("undo", "Undo", false, () => this.performUndo());
 
+    // Step-by-step reveal of a prepared derivation (stroke groups appear one by one)
+    addInstTool("lightbulb", this.reveal ? "Stop revealing (show everything)" : "Reveal step by step: hide this page's ink, then show it one group at a time", Boolean(this.reveal), () => {
+      if (this.reveal) this.reveal = null;
+      else this.startReveal(page);
+      this.tileRenderer.markDirty();
+      this.buildWorkspaceDom();
+      this.resizeCanvas();
+      this.scheduleRender();
+    });
+    if (this.reveal && this.reveal.pageId === page.id) {
+      const left = this.reveal.groups.length - this.reveal.shown;
+      const nextBtn = bar.createEl("button", {
+        cls: "ln-btn-sm ln-reveal-next",
+        attr: { type: "button", title: "Show the next step (Space)" },
+      });
+      nextBtn.setText(left > 0 ? `Next step (${left})` : "All shown");
+      nextBtn.disabled = left <= 0;
+      nextBtn.addEventListener("click", () => this.revealNextStep());
+    }
+    if (!Platform.isMobile) {
+      addInstTool(
+        "video",
+        this.audienceViews.size > 0
+          ? "Close the audience window"
+          : "Audience window for a second screen or projector: shows only the board, while your notes and tools stay here",
+        this.audienceViews.size > 0,
+        () => void this.toggleAudienceWindow(),
+      );
+    }
+    if (nb.handle.metadata.lecture) {
+      addInstTool("sticky", "Private notes for this page (only on your screen, never on the board or in recordings)", this.showPresenterNotes, () => {
+        this.showPresenterNotes = !this.showPresenterNotes;
+        this.buildWorkspaceDom();
+        this.resizeCanvas();
+        this.scheduleRender();
+      });
+    }
+
     bar.createSpan({ cls: "ln-toolbar-sep" });
 
     // Page navigation & quick blank board page
@@ -1358,19 +1526,6 @@ export class CanvasView extends ItemView {
         })
         .then(() => this.goToPage(this.currentPageIndex + 1));
     });
-
-    const isRec = this.audioEngine.isRecording();
-    const recBtn = bar.createEl("button", {
-      cls: `ln-icon-btn ${isRec ? "is-recording" : ""}`,
-      attr: {
-        type: "button",
-        title: isRec
-          ? "Stop Synchronized Audio Recording"
-          : "Record Synchronized Audio (tap ink to seek)",
-      },
-    });
-    appendIcon(recBtn, isRec ? "stop" : "mic", 15);
-    recBtn.addEventListener("click", () => void this.toggleAudioRecording());
 
     const isVideoRec = this.videoRecorder.isRecording();
     const vidRecBtn = bar.createEl("button", {
@@ -2686,8 +2841,10 @@ export class CanvasView extends ItemView {
     const recordings = this.notebook!.handle.metadata.audioRecordings;
     const sel = bar.createEl("select", { cls: "ln-compact-select" });
     for (const r of recordings) {
-      sel.createEl("option", { value: r.id, text: `${r.title} (${Math.round(r.durationMs / 1000)}s)` });
+      sel.createEl("option", { value: r.id, text: `${r.title} (${formatClock(r.durationMs)})` });
     }
+    const playing = this.audioEngine.getPlaybackState();
+    if (playing && recordings.some((r) => r.id === playing.audioId)) sel.value = playing.audioId;
 
     const playBtn = bar.createEl("button", { cls: "ln-btn-sm", text: "▶ Play" });
     playBtn.addEventListener("click", () => void (async () => {
@@ -2712,6 +2869,33 @@ export class CanvasView extends ItemView {
     }
     speedSel.addEventListener("change", () => {
       this.audioEngine.setPlaybackRate(parseFloat(speedSel.value));
+    });
+
+    const selected = recordings.find((r) => r.id === sel.value) ?? recordings[0];
+    if (selected) {
+      const replayOn = this.isInkReplayOn(selected.id);
+      const replayBtn = bar.createEl("button", {
+        cls: `ln-btn-sm ${replayOn ? "is-active" : ""}`,
+        attr: {
+          type: "button",
+          title: replayOn
+            ? "Ink replay on: strokes appear as they were written and pages turn with the recording"
+            : "Show the ink appearing as it was written while this recording plays",
+        },
+      });
+      appendIcon(replayBtn, "pen", 13);
+      replayBtn.createSpan({ text: selected.lossless ? "Replay ink · WAV" : "Replay ink" });
+      replayBtn.addEventListener("click", () => {
+        this.inkReplay.set(selected.id, !replayOn);
+        this.tileRenderer.markDirty();
+        this.rebuildWorkspace();
+      });
+    }
+
+    this.renderAudioTimeline(bar, () => recordings.find((r) => r.id === sel.value) ?? recordings[0]);
+    sel.addEventListener("change", () => {
+      this.buildWorkspaceDom();
+      this.resizeCanvas();
     });
 
     if (this.plugin.settings.speechToText.enabled) {
@@ -3459,6 +3643,7 @@ export class CanvasView extends ItemView {
 
     // If an interactive Text/Sticky/LaTeX editor is open and user clicks on canvas, commit & close it
     if (this.editingElementId) {
+      this.removeIfEmptyText(page, this.editingElementId);
       this.editingElementId = null;
       this.renderInteractiveEditorOverlay();
       this.tileRenderer.markDirty();
@@ -4281,21 +4466,24 @@ export class CanvasView extends ItemView {
       return;
     }
 
+    const fontSize = asLatex ? 18 : 15;
     const el: TextElement = {
       id: generateId("txt"),
       type: "text",
       content: "",
       latex: asLatex ? "" : undefined,
       fontFamily: "sans-serif",
-      fontSize: asLatex ? 18 : 15,
+      fontSize,
       color: this.activeStyle.color,
       backgroundColor: "transparent",
       align: "left",
       isMarkdown: true,
-      x: world.x,
-      y: world.y,
-      width: asLatex ? 280 : 240,
-      height: asLatex ? 64 : 56,
+      ...(asLatex ? {} : { autoWidth: true }),
+      // OneNote-style: the caret lands where you tapped (box padding is 8 × 6)
+      x: asLatex ? world.x : world.x - 8,
+      y: asLatex ? world.y : world.y - 6 - fontSize * 0.7,
+      width: asLatex ? 280 : 60,
+      height: asLatex ? 64 : fontSize * 1.38 + 12,
       rotation: 0,
       zIndex: page.elements.length,
       createdAt: Date.now(),
@@ -4402,7 +4590,7 @@ export class CanvasView extends ItemView {
 
     const isRich = el.type === "text" && el.latex === undefined;
     const card = layer.createDiv({
-      cls: `ln-inline-editor ${el.type === "sticky-note" ? "is-sticky" : el.latex !== undefined ? "is-latex" : "is-text is-rich"}`,
+      cls: `ln-inline-editor ${el.type === "sticky-note" ? "is-sticky" : el.latex !== undefined ? "is-latex" : "is-text is-rich is-onenote"}`,
     });
     this.activeEditorEl = card;
     card.addEventListener("pointerdown", (e) => e.stopPropagation());
@@ -4602,12 +4790,19 @@ export class CanvasView extends ItemView {
     }
 
     if (isRich && el.type === "text") {
-      toolbar.createSpan({ cls: "ln-inline-editor-title", text: "Text" });
+      // OneNote container: a thin grab bar on top (move / delete); the text itself is typed
+      // straight onto the page, and tapping anywhere else finishes it
+      toolbar.addClass("ln-onenote-grip");
+      dragHandle.setText("");
+      dragHandle.addClass("ln-onenote-grip-handle");
+      delBtn.addClass("ln-onenote-grip-del");
       toolbar.appendChild(delBtn);
-      toolbar.appendChild(doneBtn);
+      doneBtn.remove();
       const editor = new RichTextEditor(card, el, {
         zoom: this.viewport.zoom,
+        frameless: true,
         onChange: () => {
+          this.fitEditingText(page, el);
           this.syncInteractiveEditorPosition();
           this.tileRenderer.markDirty();
           this.queueAutosave();
@@ -4615,7 +4810,13 @@ export class CanvasView extends ItemView {
         },
         onDone: () => doneBtn.click(),
       });
-      this.attachInlineResizeHandle(card, el);
+      this.attachInlineResizeHandle(card, el, () => {
+        if (el.type === "text") {
+          el.autoWidth = false;
+          this.fitEditingText(page, el);
+        }
+      });
+      this.fitEditingText(page, el);
       this.syncInteractiveEditorPosition();
       editor.focus();
       return;
@@ -4666,7 +4867,7 @@ export class CanvasView extends ItemView {
   }
 
   /** Bottom-right drag handle that resizes the element being edited. */
-  private attachInlineResizeHandle(card: HTMLElement, el: PageElement): void {
+  private attachInlineResizeHandle(card: HTMLElement, el: PageElement, afterResize?: () => void): void {
     const resizer = card.createDiv({ cls: "ln-inline-resize-handle", attr: { title: "Drag to resize" } });
     let resizing = false;
     let rsX = 0;
@@ -4675,8 +4876,9 @@ export class CanvasView extends ItemView {
     let origH = el.height;
     const onResizeMove = (ev: PointerEvent) => {
       if (!resizing) return;
-      el.width = Math.max(120, origW + (ev.clientX - rsX) / this.viewport.zoom);
+      el.width = Math.max(afterResize ? 48 : 120, origW + (ev.clientX - rsX) / this.viewport.zoom);
       el.height = Math.max(48, origH + (ev.clientY - rsY) / this.viewport.zoom);
+      afterResize?.();
       this.syncInteractiveEditorPosition();
       this.tileRenderer.markDirty();
       this.scheduleRender();
@@ -4715,8 +4917,34 @@ export class CanvasView extends ItemView {
     const pos = this.viewport.worldToScreen(el.x, el.y);
     card.style.left = `${Math.round(pos.x)}px`;
     card.style.top = `${Math.round(pos.y)}px`;
+    if (card.hasClass("is-onenote")) {
+      // Exactly over the text on the page; the ribbon drops below when there is no room above
+      card.toggleClass("ribbon-below", pos.y < 130);
+      card.style.width = `${Math.round(el.width * this.viewport.zoom)}px`;
+      card.style.minHeight = `${Math.round(el.height * this.viewport.zoom)}px`;
+      return;
+    }
     card.style.width = `${Math.max(200, Math.round(el.width * this.viewport.zoom))}px`;
     card.style.minHeight = `${Math.max(88, Math.round(el.height * this.viewport.zoom))}px`;
+  }
+
+  /** Width follows the text up to the page edge (until resized by hand); height always follows. */
+  private fitEditingText(page: PageData, el: TextElement): void {
+    if (el.latex !== undefined) return;
+    if (!this.textMeasureCtx) this.textMeasureCtx = activeDocument.createElement("canvas").getContext("2d");
+    const ctx = this.textMeasureCtx;
+    if (!ctx) return;
+    fitTextBox(ctx, el, Math.max(120, page.width - el.x - 24));
+  }
+
+  /** Finishing a box that was never typed in removes it (OneNote never leaves empty containers). */
+  private removeIfEmptyText(page: PageData, id: string): void {
+    const el = page.elements.find((e) => e.id === id);
+    if (!el || el.type !== "text") return;
+    const empty = el.latex !== undefined
+      ? !el.latex.trim()
+      : !el.content.trim() && getParagraphs(el).every((p) => p.runs.every((r) => !r.text.trim()));
+    if (empty) page.elements = page.elements.filter((e) => e.id !== id);
   }
 
   private pickAndInsertImageOntoPage(page: PageData): void {
@@ -5116,6 +5344,8 @@ export class CanvasView extends ItemView {
         void this.audioEngine.setOutputDevice(cfg.outputDeviceId);
         if (cfg.mode === "video") {
           void this.startVideoRecordingWithConfig(cfg);
+        } else if (cfg.mode === "lossless") {
+          void this.startAudioRecordingWithConfig({ ...cfg, lossless: true });
         } else {
           void this.startAudioRecordingWithConfig(cfg);
         }
@@ -5226,6 +5456,482 @@ export class CanvasView extends ItemView {
     }
   }
 
+  // ─── Lecture workspace ─────────────────────────────────────────────────────
+
+  private rebuildWorkspace(): void {
+    this.buildWorkspaceDom();
+    this.resizeCanvas();
+    this.scheduleRender();
+  }
+
+  /** Runs once a notebook is open: lecture neighbours, then the start action or the overview. */
+  private async afterLectureOpened(dirPath: string): Promise<void> {
+    const nb = this.notebook;
+    if (!nb || nb.handle.dirPath !== dirPath) return;
+    const pending = this.plugin.pendingLectureStart?.dirPath === dirPath ? this.plugin.pendingLectureStart : null;
+    const jump = this.plugin.pendingLectureJump?.dirPath === dirPath ? this.plugin.pendingLectureJump : null;
+    if (pending) this.plugin.pendingLectureStart = null;
+    if (jump) this.plugin.pendingLectureJump = null;
+    const info = nb.handle.metadata.lecture;
+    if (!info) return;
+
+    try {
+      const all = await this.plugin.store.listNotebooks();
+      if (this.notebook !== nb) return;
+      this.lectureNeighbours = lectureNeighbours(
+        all.map((h) => ({ dirPath: h.dirPath, metadata: h.metadata })),
+        dirPath,
+      );
+    } catch {
+      this.lectureNeighbours = {};
+    }
+
+    if (pending?.instructor && !this.instructorMode) this.enterInstructorMode();
+    else this.rebuildWorkspace();
+
+    if (pending?.record && !this.audioEngine.isRecording()) {
+      await this.startAudioRecordingWithConfig({ micDeviceId: this.preferredMicDeviceId });
+    }
+    if (pending?.play) {
+      const rec = nb.handle.metadata.audioRecordings[0];
+      if (rec) {
+        await this.ensureAudioLoaded(rec.id);
+        this.audioEngine.play();
+        this.startPlaybackRenderLoop();
+        this.rebuildWorkspace();
+      }
+    }
+    if (jump) {
+      const m = info.markers.find((x) => x.id === jump.markerId);
+      if (m) await this.jumpToMarker(m);
+    } else if (!pending && (info.markers.length > 0 || nb.handle.metadata.audioRecordings.length > 0)) {
+      this.openLectureDashboard();
+    }
+  }
+
+  private async saveLectureMeta(): Promise<void> {
+    const nb = this.notebook;
+    if (!nb) return;
+    await this.plugin.store.saveMetadata(nb.handle.dirPath, nb.handle.metadata);
+    await this.plugin.store.syncMarkdownBridge(nb.handle, nb.pages, nb.index);
+  }
+
+  private renderLectureBar(root: HTMLElement): void {
+    const nb = this.notebook!;
+    const info = nb.handle.metadata.lecture!;
+    const bar = root.createDiv({ cls: "ln-subbar ln-lecture-bar" });
+    if (info.color) bar.style.setProperty("--ln-course-color", info.color);
+
+    const nav = bar.createDiv({ cls: "ln-lecture-bar-nav" });
+    const { prev, next } = this.lectureNeighbours;
+    const navBtn = (entry: LectureEntry | undefined, dir: "prev" | "next"): void => {
+      const l = entry?.metadata.lecture;
+      const label = entry ? `${dir === "prev" ? "Previous" : "Next"} lecture: ${l?.number ? `Lecture ${l.number}` : l?.date ?? ""}${l?.topic ? ` — ${l.topic}` : ""}` : `No ${dir === "prev" ? "previous" : "next"} lecture`;
+      const b = nav.createEl("button", { cls: "ln-icon-btn", attr: { type: "button", title: label, "aria-label": label } });
+      appendIcon(b, dir === "prev" ? "chevron-left" : "chevron-right", 15);
+      b.disabled = !entry;
+      b.addEventListener("click", () => {
+        if (!entry) return;
+        void this.flushAutosave().then(() => this.plugin.openNotebook(entry.dirPath));
+      });
+    };
+    navBtn(prev, "prev");
+    const title = nav.createEl("button", { cls: "ln-lecture-bar-title", attr: { type: "button", title: "Lecture overview" } });
+    title.createSpan({ cls: "ln-course-dot" });
+    title.createSpan({ cls: "ln-lecture-bar-course", text: [info.course, info.number ? `L${info.number}` : ""].filter(Boolean).join(" · ") });
+    if (info.topic) title.createSpan({ cls: "ln-lecture-bar-topic", text: info.topic });
+    title.addEventListener("click", () => this.openLectureDashboard());
+    navBtn(next, "next");
+
+    if (!this.readOnlyMode) {
+      const marks = bar.createDiv({ cls: "ln-lecture-marks" });
+      for (const k of MARKER_KINDS) {
+        const b = marks.createEl("button", {
+          cls: "ln-lecture-mark-btn",
+          attr: { type: "button", title: `${k.label}: mark this moment`, "aria-label": `Mark ${k.label}` },
+        });
+        b.style.setProperty("--ln-marker-color", k.color);
+        b.createSpan({ cls: "ln-lecture-mark-symbol", text: k.symbol });
+        b.createSpan({ cls: "ln-lecture-mark-label", text: k.label });
+        b.addEventListener("click", () => void this.addLectureMarker(k.kind));
+      }
+    }
+
+    const right = bar.createDiv({ cls: "ln-lecture-bar-right" });
+    if (!this.readOnlyMode) {
+      const isRec = this.audioEngine.isRecording();
+      const rec = right.createEl("button", {
+        cls: `ln-btn-sm ln-lecture-rec ${isRec ? "is-recording" : ""}`,
+        attr: { type: "button", title: isRec ? "Stop recording" : "Record the lecture (synchronized with your ink)" },
+      });
+      if (isRec) {
+        rec.createSpan({ cls: "ln-rec-dot" });
+        this.lectureRecTimeEl = rec.createSpan({ text: formatClock(this.audioEngine.getRecordingElapsedMs()) });
+      } else {
+        appendIcon(rec, "mic", 14);
+        rec.createSpan({ text: "Record" });
+        this.lectureRecTimeEl = null;
+      }
+      rec.addEventListener("click", () => {
+        if (this.audioEngine.isRecording()) void this.toggleAudioRecording();
+        else void this.startAudioRecordingWithConfig({ micDeviceId: this.preferredMicDeviceId });
+      });
+    }
+    this.syncLectureRecTicker();
+    const overview = right.createEl("button", { cls: "ln-icon-btn", attr: { type: "button", title: "Lecture overview", "aria-label": "Lecture overview" } });
+    appendIcon(overview, "list", 15);
+    overview.addEventListener("click", () => this.openLectureDashboard());
+  }
+
+  /** Keeps the lecture bar's recording clock ticking while a recording runs. */
+  private syncLectureRecTicker(): void {
+    const recording = this.audioEngine.isRecording();
+    if (recording && this.lectureRecTicker === null) {
+      this.lectureRecTicker = window.setInterval(() => {
+        if (!this.audioEngine.isRecording()) {
+          if (this.lectureRecTicker !== null) window.clearInterval(this.lectureRecTicker);
+          this.lectureRecTicker = null;
+          return;
+        }
+        this.lectureRecTimeEl?.setText(formatClock(this.audioEngine.getRecordingElapsedMs()));
+      }, 1000);
+    } else if (!recording && this.lectureRecTicker !== null) {
+      window.clearInterval(this.lectureRecTicker);
+      this.lectureRecTicker = null;
+    }
+  }
+
+  /** ★ ? ! ✓ ↺ e.g.: drops a marker at this moment of the recording (or playback) and page. */
+  private async addLectureMarker(kind: LectureMarkerKind): Promise<void> {
+    const nb = this.notebook;
+    const info = nb?.handle.metadata.lecture;
+    const page = this.getCurrentPage();
+    if (!nb || !info || !page) return;
+    let audioId: string | undefined;
+    let timeMs: number | undefined;
+    if (this.audioEngine.isRecording()) {
+      audioId = this.audioEngine.getActiveRecordingId() ?? undefined;
+      timeMs = this.audioEngine.getRecordingElapsedMs();
+    } else {
+      const st = this.audioEngine.getPlaybackState();
+      if (st && (st.isPlaying || st.currentTimeMs > 0)) {
+        audioId = st.audioId;
+        timeMs = st.currentTimeMs;
+      }
+    }
+    const marker: LectureMarker = {
+      id: generateId("mk"),
+      kind,
+      pageId: page.id,
+      ...(audioId ? { audioId } : {}),
+      ...(timeMs !== undefined ? { timeMs } : {}),
+      createdAt: Date.now(),
+    };
+    info.markers.push(marker);
+    const k = markerKindInfo(kind);
+    new Notice(`${k.symbol} ${k.label}${timeMs !== undefined ? ` at ${formatClock(timeMs)}` : ` on page ${page.pageNumber}`}`, 1800);
+    await this.saveLectureMeta();
+    if (this.audioEngine.getPlaybackState()) this.rebuildWorkspace();
+  }
+
+  private openLectureDashboard(afterClass?: { durationMs: number }): void {
+    const nb = this.notebook;
+    if (!nb?.handle.metadata.lecture) return;
+    new LectureDashboardModal(this.app, {
+      notebook: nb,
+      neighbours: this.lectureNeighbours,
+      afterClass,
+      onContinue: () => this.rebuildWorkspace(),
+      onPlay: (audioId, timeMs) => void (async () => {
+        const rec = nb.handle.metadata.audioRecordings.find((r) => r.id === audioId) ?? nb.handle.metadata.audioRecordings[0];
+        if (!rec) return;
+        await this.ensureAudioLoaded(rec.id);
+        if (timeMs !== undefined) this.audioEngine.seekToMs(timeMs);
+        this.audioEngine.play();
+        this.startPlaybackRenderLoop();
+        this.rebuildWorkspace();
+      })(),
+      onJumpToMarker: (m) => void this.jumpToMarker(m),
+      onMarkersChanged: () => void this.saveLectureMeta(),
+      onCreateReviewPage: () => void this.createLectureReviewPage(),
+      onOpenLecture: (dirPath) => void this.flushAutosave().then(() => this.plugin.openNotebook(dirPath)),
+      onOpenMarkdown: () => void this.flushAutosave().then(() => this.app.workspace.openLinkText(nb.handle.markdownPath, "", true)),
+    }).open();
+  }
+
+  /** Goes to the marker's page and plays the recording from a few seconds before it. */
+  private async jumpToMarker(m: LectureMarker): Promise<void> {
+    const nb = this.notebook;
+    if (!nb) return;
+    const idx = nb.pages.findIndex((p) => p.id === m.pageId);
+    if (idx >= 0 && idx !== this.currentPageIndex) await this.goToPage(idx);
+    if (m.audioId && m.timeMs !== undefined && nb.handle.metadata.audioRecordings.some((r) => r.id === m.audioId)) {
+      await this.ensureAudioLoaded(m.audioId);
+      this.audioEngine.seekToMs(Math.max(0, m.timeMs - 3000));
+      this.audioEngine.play();
+      this.startPlaybackRenderLoop();
+    }
+    this.rebuildWorkspace();
+  }
+
+  /** Appends a review page built from the lecture's own markers (no AI). */
+  private async createLectureReviewPage(): Promise<void> {
+    const nb = this.notebook;
+    const info = nb?.handle.metadata.lecture;
+    if (!nb || !info) return;
+    const text = buildReviewText(info, (id) => {
+      const i = nb.pages.findIndex((p) => p.id === id);
+      return i >= 0 ? i + 1 : undefined;
+    });
+    const lines = text.split("\n");
+    const paragraphs: RichTextParagraph[] = lines.map((line, i): RichTextParagraph => {
+      if (i === 0) return { runs: [{ text: line, color: info.color }], style: "h1" };
+      if (/^\s+•\s?/.test(line)) return { runs: [{ text: line.replace(/^\s+•\s?/, "") }], list: "bullet" };
+      if (line && line === line.toUpperCase() && /[A-Z]/.test(line)) return { runs: [{ text: line, bold: true }], style: "h3" };
+      return { runs: [{ text: line }] };
+    });
+    const page = await this.plugin.store.addPage(nb.handle, nb.pages, {
+      template: { kind: "ruled-college", paperTint: "white" },
+      sizePreset: "a4",
+      orientation: "portrait",
+    });
+    const now = Date.now();
+    const el: TextElement = {
+      id: generateId("txt"),
+      type: "text",
+      content: text,
+      paragraphs,
+      fontFamily: "sans-serif",
+      fontSize: 13,
+      color: "#1f2937",
+      backgroundColor: "transparent",
+      align: "left",
+      x: 48,
+      y: 48,
+      width: page.width - 96,
+      height: Math.min(page.height - 96, 30 + lines.length * 22),
+      rotation: 0,
+      zIndex: 1,
+      createdAt: now,
+      updatedAt: now,
+    };
+    page.elements.push(el);
+    await this.plugin.store.savePage(nb.handle, page, nb.pages, nb.index);
+    await this.goToPage(nb.pages.length - 1);
+    new Notice("Review page added at the end of the lecture.");
+  }
+
+  private renderAudioTimeline(bar: HTMLElement, current: () => { id: string; durationMs: number } | undefined): void {
+    const rec = current();
+    if (!rec) return;
+    const info = this.notebook?.handle.metadata.lecture;
+    const st = this.audioEngine.getPlaybackState();
+    const durationMs = rec.durationMs || (st?.audioId === rec.id ? st.durationMs : 0);
+    const tl = bar.createDiv({ cls: "ln-timeline" });
+    const track = tl.createDiv({ cls: "ln-timeline-track", attr: { title: "Tap to play from here" } });
+    const fill = track.createDiv({ cls: "ln-timeline-fill" });
+    const time = tl.createSpan({ cls: "ln-timeline-time", text: `${formatClock(st?.audioId === rec.id ? st.currentTimeMs : 0)} / ${formatClock(durationMs)}` });
+    if (st?.audioId === rec.id && durationMs > 0) fill.style.width = `${Math.min(100, (st.currentTimeMs / durationMs) * 100)}%`;
+
+    const seekTo = async (ms: number): Promise<void> => {
+      await this.ensureAudioLoaded(rec.id);
+      this.audioEngine.seekToMs(Math.max(0, ms));
+      this.audioEngine.play();
+      this.startPlaybackRenderLoop();
+      this.updateAudioTimeline();
+    };
+    track.addEventListener("click", (ev) => {
+      if (durationMs <= 0) return;
+      const r = track.getBoundingClientRect();
+      void seekTo(((ev.clientX - r.left) / Math.max(1, r.width)) * durationMs);
+    });
+    if (info && durationMs > 0) {
+      for (const m of info.markers) {
+        if (m.audioId !== rec.id || m.timeMs === undefined) continue;
+        const k = markerKindInfo(m.kind);
+        const tick = track.createEl("button", {
+          cls: "ln-timeline-mark",
+          text: k.symbol,
+          attr: { type: "button", title: `${formatClock(m.timeMs)} ${k.label}${m.note ? `: ${m.note}` : ""}` },
+        });
+        tick.style.left = `${Math.min(100, (m.timeMs / durationMs) * 100)}%`;
+        tick.style.setProperty("--ln-marker-color", k.color);
+        tick.addEventListener("click", (ev) => {
+          ev.stopPropagation();
+          void this.jumpToMarker(m);
+        });
+      }
+    }
+    this.timelineEls = { fill, time, audioId: rec.id, durationMs };
+  }
+
+  private updateAudioTimeline(): void {
+    const els = this.timelineEls;
+    if (!els || !els.fill.isConnected) return;
+    const st = this.audioEngine.getPlaybackState();
+    if (!st || st.audioId !== els.audioId) return;
+    const dur = els.durationMs || st.durationMs;
+    if (dur > 0) els.fill.style.width = `${Math.min(100, (st.currentTimeMs / dur) * 100)}%`;
+    els.time.setText(`${formatClock(st.currentTimeMs)} / ${formatClock(dur)}`);
+  }
+
+  /** Groups the page's ink into steps (a pause of over 1.2 s, or a lasso group, starts a new step). */
+  private startReveal(page: PageData, quiet = false): void {
+    const groups = groupRevealSteps(page.strokes);
+    this.reveal = { pageId: page.id, groups, shown: 0, hidden: new Set(groups.flat()) };
+    if (groups.length === 0 && !quiet) new Notice("Nothing to reveal on this page yet: write the derivation first, then start revealing.");
+  }
+
+  private revealNextStep(): void {
+    const r = this.reveal;
+    if (!r || r.shown >= r.groups.length) return;
+    for (const id of r.groups[r.shown]) r.hidden.delete(id);
+    r.shown++;
+    this.tileRenderer.markDirty();
+    this.buildWorkspaceDom();
+    this.resizeCanvas();
+    this.scheduleRender();
+  }
+
+  // ─── Ink replay ────────────────────────────────────────────────────────────
+
+  private isInkReplayOn(audioId: string): boolean {
+    const set = this.inkReplay.get(audioId);
+    if (set !== undefined) return set;
+    return Boolean(this.notebook?.handle.metadata.audioRecordings.find((r) => r.id === audioId)?.lossless);
+  }
+
+  /** Playback state for the renderer, with ink replay when it is on for that recording. */
+  private playbackOverlay(): RenderOverlayState["audioPlayback"] {
+    const st = this.audioEngine.getPlaybackState();
+    if (!st) return null;
+    return this.isInkReplayOn(st.audioId) ? { ...st, replay: true } : st;
+  }
+
+  /** During ink replay, show the page that was on screen at this moment of the recording. */
+  private async followReplayPage(audioId: string, timeMs: number): Promise<void> {
+    const nb = this.notebook;
+    if (!nb || this.replayTurningPage || !this.isInkReplayOn(audioId)) return;
+    const rec = nb.handle.metadata.audioRecordings.find((r) => r.id === audioId);
+    if (!rec) return;
+    let pageId: string | undefined;
+    if (rec.pageTimeline && rec.pageTimeline.length > 0) {
+      for (const e of rec.pageTimeline) if (e.timeMs <= timeMs) pageId = e.pageId;
+    } else {
+      // Older recordings: the page of the latest stroke written so far
+      let best = -1;
+      for (const p of nb.pages) {
+        for (const st of p.strokes) {
+          const t = st.audioStartMs ?? -1;
+          if (st.audioId === audioId && t <= timeMs && t > best) {
+            best = t;
+            pageId = p.id;
+          }
+        }
+      }
+    }
+    const idx = pageId ? nb.pages.findIndex((p) => p.id === pageId) : -1;
+    if (idx < 0 || idx === this.currentPageIndex) return;
+    this.replayTurningPage = true;
+    try {
+      await this.goToPage(idx);
+    } finally {
+      this.replayTurningPage = false;
+    }
+  }
+
+  // ─── Second screen: audience window ────────────────────────────────────────
+
+  /** Opens (or closes) a pop-out window that shows only the board, mirrored from this view. */
+  private async toggleAudienceWindow(): Promise<void> {
+    if (!this.notebook) return;
+    if (this.audienceViews.size > 0) {
+      for (const v of [...this.audienceViews]) v.leaf.detach();
+      this.rebuildWorkspace();
+      return;
+    }
+    let leaf: WorkspaceLeaf;
+    try {
+      leaf = this.app.workspace.openPopoutLeaf({ size: { width: 1280, height: 720 } });
+    } catch {
+      new Notice("Pop-out windows are only available in the desktop app.");
+      return;
+    }
+    await leaf.setViewState({ type: VIEW_TYPE_LIBRENOTES_CANVAS, active: false });
+    const view = leaf.view;
+    if (!(view instanceof CanvasView)) return;
+    view.attachAsAudience(this);
+    this.audienceViews.add(view);
+    new Notice("Audience window open: drag it to the projector and make it full screen. Your notes and tools stay on this screen.", 7000);
+    this.rebuildWorkspace();
+  }
+
+  /** Turns this view into a chrome-free mirror of the presenter's board. */
+  private attachAsAudience(presenter: CanvasView): void {
+    this.audienceOf = presenter;
+    this.notebook = presenter.notebook;
+    this.currentPageIndex = presenter.currentPageIndex;
+    this.readOnlyMode = true;
+    // Same notebook objects and caches as the presenter (pop-outs share one JavaScript heap)
+    this.imageCache = presenter.imageCache;
+    this.pdfCanvasCache = presenter.pdfCanvasCache;
+    this.coverBgImage = presenter.coverBgImage;
+    this.buildAudienceDom();
+  }
+
+  private buildAudienceDom(): void {
+    const root = this.contentEl;
+    root.empty();
+    root.addClass("ln-canvas-root");
+    root.addClass("ln-audience-root");
+    const body = root.createDiv({ cls: "ln-workspace-body" });
+    this.stageEl = body.createDiv({ cls: "ln-canvas-stage ln-audience-stage" });
+    this.canvasEl = this.stageEl.createEl("canvas", { cls: "ln-canvas" });
+    this.overlayLayerEl = null;
+    this.audienceResizeObserver?.disconnect();
+    const win = this.stageEl.win as Window & typeof globalThis;
+    const RO = win.ResizeObserver ?? ResizeObserver;
+    this.audienceResizeObserver = new RO(() => {
+      this.resizeCanvas();
+      this.fitAudiencePage();
+    });
+    this.audienceResizeObserver.observe(this.stageEl);
+    this.resizeCanvas();
+    this.fitAudiencePage();
+  }
+
+  /** The whole page, centred, as large as the window allows. */
+  private fitAudiencePage(): void {
+    const page = this.getCurrentPage();
+    if (!page || !this.stageEl) return;
+    this.viewport.fitToPage(page.width, page.height, this.stageEl.clientWidth, this.stageEl.clientHeight, 12);
+    this.tileRenderer.markDirty();
+    this.scheduleRender();
+  }
+
+  /** Called on every presenter frame: page, live ink, laser, reveal and spotlight. */
+  private syncFromPresenter(p: CanvasView): void {
+    if (!this.stageEl?.isConnected) return;
+    if (this.notebook !== p.notebook) this.notebook = p.notebook;
+    if (this.currentPageIndex !== p.currentPageIndex || this.coverBgImage !== p.coverBgImage) {
+      this.currentPageIndex = p.currentPageIndex;
+      this.coverBgImage = p.coverBgImage;
+      this.fitAudiencePage();
+    }
+    this.laserTrail = p.laserTrail.slice();
+    this.reveal = p.reveal;
+    this.instructorMode = p.instructorMode;
+    this.instructorSpotlight = p.instructorSpotlight;
+    if (p.spotlightScreenPos) {
+      const w = p.viewport.screenToWorld(p.spotlightScreenPos.x, p.spotlightScreenPos.y);
+      this.spotlightScreenPos = this.viewport.worldToScreen(w.x, w.y);
+    } else {
+      this.spotlightScreenPos = null;
+    }
+    this.tileRenderer.markDirty();
+    this.scheduleRender();
+  }
+
   private async toggleAudioRecording(): Promise<void> {
     if (!this.notebook) return;
     const page = this.getCurrentPage();
@@ -5235,6 +5941,8 @@ export class CanvasView extends ItemView {
       const done = await this.audioEngine.stopRecording();
       if (done) {
         const nb = this.notebook;
+        if (this.recordingPageTimeline.length > 0) done.meta.pageTimeline = this.recordingPageTimeline;
+        this.recordingPageTimeline = [];
         const savedMeta = await this.plugin.store.saveAudioRecording(
           nb.handle,
           done.meta,
@@ -5245,8 +5953,17 @@ export class CanvasView extends ItemView {
         const fullPath = joinVaultPath(nb.handle.dirPath, savedMeta.filePath);
         const durLabel = this.formatDurationMs(done.meta.durationMs);
         new Notice(`Saved synchronized audio "${done.meta.title}".`);
+        const lecture = nb.handle.metadata.lecture;
+        let discarded = false;
+        if (lecture) {
+          lecture.finishedAt = Date.now();
+          await this.plugin.store.saveMetadata(nb.handle.dirPath, nb.handle.metadata);
+        }
 
         new RecordingPreviewModal(this.app, {
+          onClosed: () => {
+            if (lecture && !discarded && this.notebook === nb) this.openLectureDashboard({ durationMs: done.meta.durationMs });
+          },
           kind: "audio",
           bytes: done.bytes,
           mimeType: done.meta.mimeType,
@@ -5254,6 +5971,7 @@ export class CanvasView extends ItemView {
           durationLabel: durLabel,
           initialOutputDeviceId: this.preferredOutputDeviceId,
           onDiscard: async () => {
+            discarded = true;
             await this.plugin.fsAdapter.remove(fullPath);
             nb.handle.metadata.audioRecordings = nb.handle.metadata.audioRecordings.filter(
               (r) => r.id !== savedMeta.id,
@@ -5272,17 +5990,25 @@ export class CanvasView extends ItemView {
     }
   }
 
-  private async startAudioRecordingWithConfig(cfg: RecordingStudioConfig): Promise<void> {
+  private async startAudioRecordingWithConfig(
+    cfg: Pick<RecordingStudioConfig, "micDeviceId"> & { lossless?: boolean },
+  ): Promise<void> {
     if (!this.notebook) return;
     const page = this.getCurrentPage();
     if (!page) return;
 
     try {
       const count = this.notebook.handle.metadata.audioRecordings.length + 1;
-      await this.audioEngine.startRecording(`Lecture ${String(count).padStart(2, "0")}`, page.id, {
+      await this.audioEngine.startRecording(`${cfg.lossless ? "Lossless" : "Lecture"} ${String(count).padStart(2, "0")}`, page.id, {
         audioDeviceId: cfg.micDeviceId,
+        lossless: cfg.lossless,
       });
-      new Notice("Recording synchronized audio — ink strokes are now linked to timestamps!");
+      this.recordingPageTimeline = [{ timeMs: 0, pageId: page.id }];
+      new Notice(
+        cfg.lossless
+          ? "Lossless recording: your ink is recorded for replay and your voice as WAV."
+          : "Recording synchronized audio — ink strokes are now linked to timestamps!",
+      );
     } catch (err) {
       new Notice(`Audio recording error: ${err instanceof Error ? err.message : String(err)}`);
     }
@@ -5313,6 +6039,8 @@ export class CanvasView extends ItemView {
       }
       this.tileRenderer.markDirty();
       this.scheduleRender();
+      this.updateAudioTimeline();
+      void this.followReplayPage(st.audioId, st.currentTimeMs);
       this.playbackRafId = window.requestAnimationFrame(tick);
     };
     if (this.playbackRafId === null) {
@@ -5628,6 +6356,9 @@ export class CanvasView extends ItemView {
 
     await this.flushAutosave();
     this.currentPageIndex = clamped;
+    if (this.audioEngine.isRecording()) {
+      this.recordingPageTimeline.push({ timeMs: this.audioEngine.getRecordingElapsedMs(), pageId: this.notebook.pages[clamped].id });
+    }
     this.hoveredPdfLinkId = null;
     this.notebook.handle.metadata.lastPageId = this.notebook.pages[clamped].id;
     this.lassoTool.clearSelection();
@@ -5798,7 +6529,7 @@ export class CanvasView extends ItemView {
 
   private resizeCanvas(): void {
     if (!this.canvasEl || !this.stageEl) return;
-    const dpr = window.devicePixelRatio || 1;
+    const dpr = (this.canvasEl?.win ?? window).devicePixelRatio || 1;
     const w = Math.max(100, this.stageEl.clientWidth);
     const h = Math.max(100, this.stageEl.clientHeight);
     this.canvasEl.width = Math.round(w * dpr);
@@ -5811,7 +6542,7 @@ export class CanvasView extends ItemView {
 
   private scheduleRender(): void {
     if (this.rafId !== null) return;
-    this.rafId = window.requestAnimationFrame(() => {
+    this.rafId = (this.canvasEl?.win ?? window).requestAnimationFrame(() => {
       this.rafId = null;
       this.renderNow();
     });
@@ -5827,7 +6558,7 @@ export class CanvasView extends ItemView {
       if (el.type === "sticker" && el.svgData) this.cacheStickerSvg(el.id, el.svgData);
     }
 
-    const dpr = window.devicePixelRatio || 1;
+    const dpr = (this.canvasEl?.win ?? window).devicePixelRatio || 1;
     const pdfKey = page.pdfBackground
       ? `${page.pdfBackground.pdfPath}#${page.pdfBackground.pdfPageNumber}`
       : "";
@@ -5840,15 +6571,15 @@ export class CanvasView extends ItemView {
       page,
       this.viewport,
       {
-        activeStroke: this.strokeEngine.getActiveStroke(),
-        draftTape: this.draftTape,
-        lassoPath: this.lassoTool.getLassoPath(),
-        selection: this.lassoTool.hasSelection() ? this.lassoTool.getSelectionState(page) : null,
-        ruler: this.rulerTool,
-        searchHighlights: this.searchHighlights,
-        audioPlayback: this.audioEngine.getPlaybackState(),
-        stylusHover: this.getRenderStylusHover(),
-        hoverWorldPos: this.hoverWorldPos,
+        activeStroke: (this.audienceOf ?? this).strokeEngine.getActiveStroke(),
+        draftTape: this.audienceOf ? null : this.draftTape,
+        lassoPath: this.audienceOf ? undefined : this.lassoTool.getLassoPath(),
+        selection: !this.audienceOf && this.lassoTool.hasSelection() ? this.lassoTool.getSelectionState(page) : null,
+        ruler: this.audienceOf ? this.audienceOf.rulerTool : this.rulerTool,
+        searchHighlights: this.audienceOf ? [] : this.searchHighlights,
+        audioPlayback: (this.audienceOf ?? this).playbackOverlay(),
+        stylusHover: this.audienceOf ? null : this.getRenderStylusHover(),
+        hoverWorldPos: this.audienceOf ? null : this.hoverWorldPos,
         activeToolBrushRadius:
           this.activeTool === "eraser" ||
           this.tempOverrideTool === "eraser" ||
@@ -5860,9 +6591,12 @@ export class CanvasView extends ItemView {
         imageCache: this.imageCache,
         showPdfLinkOverlays: this.showPdfLinkOverlays,
         hoveredPdfLinkId: this.hoveredPdfLinkId,
+        hiddenStrokeIds: this.reveal && this.reveal.pageId === page.id ? this.reveal.hidden : null,
+        skipElementId: this.activeEditorEl?.hasClass("is-onenote") ? this.editingElementId : null,
       },
     );
-    this.syncInteractiveEditorPosition();
+    if (!this.audienceOf) this.syncInteractiveEditorPosition();
+    for (const v of this.audienceViews) v.syncFromPresenter(this);
 
     // Paint fading glowing Laser Pointer trail if active
     const now = Date.now();
@@ -6055,6 +6789,7 @@ export class CanvasView extends ItemView {
     // The listener is window-wide, so everything below must stay behind these guards
     // (otherwise every open canvas reacts, and debug logging would capture typing in notes).
     if (this.app.workspace.getActiveViewOfType(CanvasView) !== this) return;
+    if (this.audienceOf) return;
     const target = ev.target as HTMLElement | null;
     if (
       target &&
@@ -6086,6 +6821,13 @@ export class CanvasView extends ItemView {
     const mod = ev.ctrlKey || ev.metaKey;
     const page = this.getCurrentPage();
     if (!page) return;
+
+    // Instructor reveal: Space shows the next step of the derivation
+    if (this.instructorMode && this.reveal && ev.key === " " && !mod) {
+      ev.preventDefault();
+      this.revealNextStep();
+      return;
+    }
 
     if (mod && ev.key.toLowerCase() === "z") {
       ev.preventDefault();

@@ -5,13 +5,16 @@
  */
 
 /**
- * Original sci-fi covers and the lensed black hole, as vector art on the 180 × 240
- * cover canvas, in the style of classic starship-fleet notebooks (delta insignia, laurel seals,
- * two-tone uniform colours, bridge consoles).
+ * Sci-fi covers and the lensed black hole on the 180 × 240 cover canvas. Fleet, Captain's Log
+ * and Academy covers show the PNG insignia in assets/scifi/, inlined into main.js as data URLs
+ * at build time (no runtime file or network access).
  */
 
 import type { CoverStyle } from "../types/notebook";
 import { escapeXml } from "../utils/sanitize";
+import fleetLogoPng from "../../assets/scifi/favpng_star-trek-starfleet-logo-vector-graphics-design.png";
+import starTrekDeltaPng from "../../assets/scifi/Star_Trek.png";
+import starfleetAcademyPng from "../../assets/scifi/Starfleet Academy.png";
 
 interface Palette {
   base: string;
@@ -44,21 +47,8 @@ const LENSED: Record<string, { hot: string; warm: string; glow: string }> = {
   "astro-lensed-crimson": { hot: "#fff0e8", warm: "#ff7a4d", glow: "#8f2a1a" },
 };
 
-/**
- * Delta insignia of height h with its tip at (cx, top): convex sides and the curved notch at
- * the base. `star` adds the small star inside (the classic command badge).
- */
-function delta(cx: number, top: number, h: number, fill: string, opts: { star?: string; outline?: string; outlineWidth?: number } = {}): string {
-  const k = h / 100;
-  const P = (x: number, y: number) => `${(cx + (x - 50) * k).toFixed(1)} ${(top + y * k).toFixed(1)}`;
-  const d = `M${P(50, 0)} C${P(30, 26)} ${P(12, 66)} ${P(6, 100)} C${P(24, 80)} ${P(44, 68)} ${P(60, 68)} C${P(70, 68)} ${P(82, 80)} ${P(95, 96)} C${P(88, 62)} ${P(70, 28)} ${P(50, 0)} Z`;
-  const outline = opts.outline ? ` stroke="${opts.outline}" stroke-width="${opts.outlineWidth ?? 2}" stroke-linejoin="round" paint-order="stroke"` : "";
-  let star = "";
-  if (opts.star) {
-    const sd = `M${P(51, 18)} L${P(54, 48)} L${P(66, 52)} L${P(55, 55)} L${P(57, 70)} L${P(51, 60)} L${P(44, 70)} L${P(46, 55)} L${P(35, 52)} L${P(48, 48)} Z`;
-    star = `<path d="${sd}" fill="${opts.star}"/>`;
-  }
-  return `<path d="${d}" fill="${fill}"${outline}/>${star}`;
+function embeddedPng(href: string, x: number, y: number, w: number, h: number): string {
+  return `<image href="${href}" xlink:href="${href}" x="${x}" y="${y}" width="${w}" height="${h}" preserveAspectRatio="xMidYMid meet"/>`;
 }
 
 function stars(seed: number, count: number, color: string, x0 = 18, y0 = 0, w = 162, h = 240, maxR = 1.1): string {
@@ -87,74 +77,17 @@ function elasticBand(x: number, color: string): string {
   return `<rect x="${x}" y="0" width="7" height="240" fill="${color}"/><rect x="${x}" y="0" width="1.4" height="240" fill="#ffffff" fill-opacity="0.12"/><rect x="${x + 5.6}" y="0" width="1.4" height="240" fill="#000000" fill-opacity="0.25"/>`;
 }
 
-/** Wreath of chevron-shaped leaves curving up both sides of a central disc. */
-function chevronWreath(cx: number, cy: number, fill: string, edge: string): string {
-  let out = "";
-  for (const side of [-1, 1]) {
-    for (let i = 0; i < 7; i++) {
-      // From near the bottom (i = 0) up the side of the disc, leaves shrinking towards the top
-      const a = Math.PI / 2 + side * (0.5 + i * 0.3);
-      const r = 35.5;
-      const x = cx + Math.cos(a) * r;
-      const y = cy + Math.sin(a) * r;
-      // Each chevron's point faces outward from the disc, tilted down along the wreath
-      const rot = (a * 180) / Math.PI - 90 + side * 28;
-      const sz = 8.2 - i * 0.5;
-      const t = sz * 0.42;
-      const d = `M${-sz} ${-sz * 0.2} L0 ${sz * 0.75} L${sz} ${-sz * 0.2} L${sz * 0.78} ${-sz * 0.2 - t} L0 ${sz * 0.75 - t * 1.25} L${-sz * 0.78} ${-sz * 0.2 - t} Z`;
-      out += `<path d="${d}" fill="${fill}" stroke="${edge}" stroke-width="0.35" stroke-linejoin="round" transform="translate(${x.toFixed(1)} ${y.toFixed(1)}) rotate(${rot.toFixed(1)})"/>`;
-    }
-  }
-  return out;
-}
-
-/** Four-point sparkle star. */
-function sparkle(x: number, y: number, r: number): string {
-  const w = r * 0.18;
-  return `<path d="M${x} ${y - r} Q${x + w} ${y - w} ${x + r} ${y} Q${x + w} ${y + w} ${x} ${y + r} Q${x - w} ${y + w} ${x - r} ${y} Q${x - w} ${y - w} ${x} ${y - r} Z" fill="#ffffff"/>`;
-}
-
-/** A scatter of star dots inside a disc of radius r. */
-function clusterDots(cx: number, cy: number, r: number): string {
-  let out = "";
-  let s = 13;
-  for (let i = 0; i < 70; i++) {
-    s = (s * 9301 + 49297) % 233280;
-    const a = (s / 233280) * Math.PI * 2;
-    s = (s * 9301 + 49297) % 233280;
-    const d = Math.sqrt(s / 233280) * r * 0.92;
-    s = (s * 9301 + 49297) % 233280;
-    const rr = 0.35 + (s / 233280) * 0.75;
-    out += `<circle cx="${(cx + Math.cos(a) * d * 1.05).toFixed(1)}" cy="${(cy + Math.sin(a) * d * 0.8).toFixed(1)}" r="${rr.toFixed(2)}" fill="#e0ecff" fill-opacity="${(0.55 + (i % 4) * 0.12).toFixed(2)}"/>`;
-  }
-  return out;
-}
-
 /** Returns the art for a sci-fi or lensed black hole style, or null for other styles. */
 export function sciFiCoverArt(style: CoverStyle, uid: string): string | null {
   if (style in FLEET) {
     const p = FLEET[style];
-    const cx = 96;
-    const cy = 118;
     return `<rect width="180" height="240" fill="${p.base}"/>
       <defs>
         <linearGradient id="${uid}sh" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#ffffff" stop-opacity="0.07"/><stop offset="1" stop-color="#000000" stop-opacity="0.28"/></linearGradient>
-        <radialGradient id="${uid}sea" cx="50%" cy="38%" r="62%"><stop offset="0" stop-color="#4f86e8"/><stop offset="0.55" stop-color="#1d3f9a"/><stop offset="1" stop-color="#0b1c52"/></radialGradient>
-        <linearGradient id="${uid}met" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#ffffff" stop-opacity="0.9"/><stop offset="0.35" stop-color="${p.metal}"/><stop offset="0.7" stop-color="${p.metalDark}"/><stop offset="1" stop-color="${p.metal}"/></linearGradient>
       </defs>
       <rect width="180" height="240" fill="url(#${uid}sh)"/>
       ${grain(uid, "#000000", 0.2)}
-      <g transform="translate(${cx} ${cy}) scale(1.28) translate(${-cx} ${-cy})">
-      ${chevronWreath(cx, cy, `url(#${uid}met)`, p.metalDark)}
-      <circle cx="${cx}" cy="${cy}" r="27" fill="${p.metalDark}"/>
-      <circle cx="${cx}" cy="${cy}" r="25.6" fill="url(#${uid}met)"/>
-      <circle cx="${cx}" cy="${cy}" r="23.4" fill="#0b1020"/>
-      <circle cx="${cx}" cy="${cy}" r="22.4" fill="url(#${uid}sea)"/>
-      ${clusterDots(cx, cy, 20)}
-      ${sparkle(cx - 7, cy - 1, 6.5)}${sparkle(cx + 4, cy - 7, 5)}${sparkle(cx + 6, cy + 5, 5)}
-      <path d="M${cx - 26} ${cy + 40} C${cx - 14} ${cy + 33} ${cx - 6} ${cy + 33} ${cx + 4} ${cy + 39} L${cx + 1} ${cy + 42} C${cx - 8} ${cy + 37} ${cx - 15} ${cy + 37} ${cx - 25} ${cy + 43} Z" fill="url(#${uid}met)"/>
-      <path d="M${cx + 26} ${cy + 40} C${cx + 14} ${cy + 33} ${cx + 6} ${cy + 33} ${cx - 4} ${cy + 39} L${cx - 1} ${cy + 42} C${cx + 8} ${cy + 37} ${cx + 15} ${cy + 37} ${cx + 25} ${cy + 43} Z" fill="url(#${uid}met)"/>
-      </g>
+      ${embeddedPng(fleetLogoPng, 37, 40, 114, 140)}
       ${elasticBand(152, p.dark)}`;
   }
   if (style in LOG) {
@@ -167,7 +100,7 @@ export function sciFiCoverArt(style: CoverStyle, uid: string): string | null {
       ${letters
         .map((ch, i) => `<text x="34" y="${110 + i * 9.4}" text-anchor="middle" font-family="sans-serif" font-size="8.4" font-weight="600" letter-spacing="1" fill="#141414">${ch === " " ? "" : escapeXml(ch)}</text>`)
         .join("")}
-      ${delta(134, 96, 54, "#141414", { star: c })}`;
+      ${embeddedPng(starTrekDeltaPng, 61, 7, 72, 72)}`;
   }
   if (style in CONSOLE) {
     const pal = CONSOLE[style];
@@ -212,29 +145,9 @@ export function sciFiCoverArt(style: CoverStyle, uid: string): string | null {
   }
   if (style in ACADEMY) {
     const p = ACADEMY[style];
-    // Seal: coloured outer ring, thin metal line, dark lettering band, metal disc with dark rings,
-    // and a large delta crossed by an orbit swoosh breaking out of the disc
-    const cx = 98;
-    const cy = 118;
-    const font = `font-family="'Arial Black', 'Helvetica Neue', Arial, sans-serif" font-weight="900"`;
     return `<g><rect width="180" height="240" fill="${p.base}"/>
       ${grain(uid, "#ffffff", 0.035)}
-      <defs>
-        <path id="${uid}top" d="M${cx - 55} ${cy} A55 55 0 0 1 ${cx + 55} ${cy}"/>
-        <path id="${uid}bot" d="M${cx - 65} ${cy} A65 65 0 0 0 ${cx + 65} ${cy}"/>
-        <radialGradient id="${uid}disc" cx="45%" cy="40%" r="65%"><stop offset="0" stop-color="${p.metal}"/><stop offset="1" stop-color="${p.metal}" stop-opacity="0.82"/></radialGradient>
-      </defs>
-      <circle cx="${cx}" cy="${cy}" r="76" fill="${p.dark}"/>
-      <circle cx="${cx}" cy="${cy}" r="71.5" fill="none" stroke="${p.metal}" stroke-width="1.8"/>
-      <circle cx="${cx}" cy="${cy}" r="69.5" fill="${p.base}"/>
-      <text ${font} font-size="10.6" letter-spacing="2.2" fill="${p.metal}"><textPath href="#${uid}top" xlink:href="#${uid}top" startOffset="50%" text-anchor="middle">ACADEMY OF THE STARS</textPath></text>
-      <text ${font} font-size="8.4" letter-spacing="1.8" fill="${p.metal}"><textPath href="#${uid}bot" xlink:href="#${uid}bot" startOffset="50%" text-anchor="middle">AD ASTRA, SCIENTIA</textPath></text>
-      <circle cx="${cx}" cy="${cy}" r="44" fill="url(#${uid}disc)"/>
-      <circle cx="${cx}" cy="${cy}" r="35" fill="none" stroke="${p.base}" stroke-width="5.5"/>
-      <circle cx="${cx}" cy="${cy}" r="23" fill="none" stroke="${p.base}" stroke-width="4.5"/>
-      ${delta(cx + 2, cy - 60, 104, p.metalDark, { outline: p.base, outlineWidth: 2.6 })}
-      <path d="M${cx - 62} ${cy + 26} C${cx - 30} ${cy + 4} ${cx + 18} ${cy - 18} ${cx + 66} ${cy - 30} C${cx + 26} ${cy - 10} ${cx - 18} ${cy + 14} ${cx - 54} ${cy + 32} Z"
-        fill="${p.metalDark}" stroke="${p.base}" stroke-width="2.6" stroke-linejoin="round" paint-order="stroke"/></g>`;
+      ${embeddedPng(starfleetAcademyPng, 22, 40, 152, 152)}</g>`;
   }
   if (style in LENSED) {
     const c = LENSED[style];

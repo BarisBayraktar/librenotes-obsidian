@@ -14,7 +14,7 @@ import {
 } from "../audio/AudioDeviceManager";
 import { appendIcon } from "./Icons";
 
-export type RecordingMode = "video" | "audio";
+export type RecordingMode = "video" | "audio" | "lossless";
 
 export interface RecordingStudioConfig {
   mode: RecordingMode;
@@ -131,6 +131,28 @@ export class RecordingStudioModal extends Modal {
       this.populateDeviceSelects();
       this.startMeterLoop();
     });
+
+    const losslessBtn = modeRow.createEl("button", {
+      cls: `ln-rec-mode-btn ${this.mode === "lossless" ? "is-active" : ""}`,
+      attr: { type: "button", title: "Vector ink replay + uncompressed 24-bit WAV" },
+    });
+    appendIcon(losslessBtn, "sparkles", 14);
+    losslessBtn.createSpan({ text: "Lossless (Ink Replay + WAV)" });
+    losslessBtn.addEventListener("click", () => {
+      if (this.mode === "lossless") return;
+      this.mode = "lossless";
+      this.includeAudio = true;
+      this.renderShell();
+      this.populateDeviceSelects();
+      this.startMeterLoop();
+    });
+
+    if (this.mode === "lossless") {
+      contentEl.createDiv({
+        cls: "ln-rec-lossless-note",
+        text: "Nothing is compressed. Your board is recorded as vector ink and replayed stroke by stroke, sharp at any zoom, turning pages where you did. Your voice is saved as raw 24-bit WAV, with no noise suppression or auto gain (about 8.6 MB per minute).",
+      });
+    }
 
     // Live Canvas Video Preview (shown in video mode)
     if (this.mode === "video") {
@@ -258,12 +280,12 @@ export class RecordingStudioModal extends Modal {
     });
     startBtn.createSpan({ cls: "ln-rec-dot" });
     startBtn.createSpan({
-      text: this.mode === "video" ? "Start Video Recording" : "Start Audio Recording",
+      text: this.mode === "video" ? "Start Video Recording" : this.mode === "lossless" ? "Start Lossless Recording" : "Start Audio Recording",
     });
     startBtn.addEventListener("click", () => {
       const cfg: RecordingStudioConfig = {
         mode: this.mode,
-        includeAudio: this.mode === "audio" ? true : this.includeAudio,
+        includeAudio: this.mode !== "video" ? true : this.includeAudio,
         micDeviceId: this.micDeviceId,
         outputDeviceId: this.outputDeviceId,
         monitorDuringRecording: this.monitorDuringRecording,
@@ -446,6 +468,8 @@ export class RecordingPreviewModal extends Modal {
       durationLabel: string;
       initialOutputDeviceId: string;
       onDiscard?: () => Promise<void>;
+      /** Called once the preview is closed (kept or discarded) */
+      onClosed?: () => void;
     },
   ) {
     super(app);
@@ -566,5 +590,6 @@ export class RecordingPreviewModal extends Modal {
       this.objectUrl = null;
     }
     this.contentEl.empty();
+    this.payload.onClosed?.();
   }
 }

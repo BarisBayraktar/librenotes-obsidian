@@ -17,9 +17,20 @@ import { LibreNotesSettingTab } from "./obsidian/SettingsTab";
 import { LibraryView, VIEW_TYPE_LIBRENOTES_LIBRARY } from "./ui/LibraryView";
 import { CanvasView, VIEW_TYPE_LIBRENOTES_CANVAS } from "./ui/CanvasView";
 import { SidebarView, VIEW_TYPE_LIBRENOTES_SIDEBAR } from "./ui/SidebarView";
+import { TipsView, VIEW_TYPE_LIBRENOTES_TIPS } from "./ui/TipsView";
 import { CreateNotebookModal, ImportFileModal } from "./ui/Modals";
 import { LIBRENOTES_RIBBON_ICON_INNER } from "./ui/Icons";
 import { joinVaultPath } from "./utils/sanitize";
+import { CreateItemModal } from "./ui/CreateItemModal";
+import { CourseMarkersModal } from "./ui/LectureModals";
+
+/** What a just-created lecture should do once it opens (enter instructor mode, record, play). */
+export interface PendingLectureStart {
+  dirPath: string;
+  instructor: boolean;
+  record: boolean;
+  play: boolean;
+}
 
 export default class LibreNotesPlugin extends Plugin {
   public settings: LibreNotesSettings = { ...DEFAULT_SETTINGS };
@@ -28,6 +39,10 @@ export default class LibreNotesPlugin extends Plugin {
   public recognizer!: HandwritingRecognizer;
   public searchEngine!: SearchEngine;
   public obsidianIntegration!: ObsidianIntegration;
+  /** One-shot start action for the lecture the Create dialog just made */
+  public pendingLectureStart: PendingLectureStart | null = null;
+  /** One-shot "jump to this marker" for a lecture opened from the course marker browser */
+  public pendingLectureJump: { dirPath: string; markerId: string } | null = null;
 
   async onload(): Promise<void> {
     await this.loadSettings();
@@ -50,6 +65,7 @@ export default class LibreNotesPlugin extends Plugin {
     this.registerView(VIEW_TYPE_LIBRENOTES_LIBRARY, (leaf) => new LibraryView(leaf, this));
     this.registerView(VIEW_TYPE_LIBRENOTES_CANVAS, (leaf) => new CanvasView(leaf, this));
     this.registerView(VIEW_TYPE_LIBRENOTES_SIDEBAR, (leaf) => new SidebarView(leaf, this));
+    this.registerView(VIEW_TYPE_LIBRENOTES_TIPS, (leaf) => new TipsView(leaf));
 
     // Register ```librenotes``` Markdown code block embed renderer
     this.registerMarkdownCodeBlockProcessor("librenotes", (source, el, ctx) =>
@@ -70,6 +86,12 @@ export default class LibreNotesPlugin extends Plugin {
     });
 
     this.addCommand({
+      id: "open-tips",
+      name: "Open tips & shortcuts",
+      callback: () => void this.openTipsView(),
+    });
+
+    this.addCommand({
       id: "open-sidebar",
       name: "Open sidebar shortcut",
       callback: () => void this.activateSidebarView(true),
@@ -83,6 +105,23 @@ export default class LibreNotesPlugin extends Plugin {
           void this.openNotebook(loaded.handle.dirPath);
         }).open();
       },
+    });
+
+    this.addCommand({
+      id: "create-lecture",
+      name: "Create new lecture",
+      callback: () => {
+        new CreateItemModal(this.app, this, {
+          tab: "lecture",
+          onNotebook: (loaded) => void this.openNotebook(loaded.handle.dirPath),
+        }).open();
+      },
+    });
+
+    this.addCommand({
+      id: "lecture-markers",
+      name: "Show lecture markers across a course (Exam, Questions, Review…)",
+      callback: () => new CourseMarkersModal(this.app, this).open(),
     });
 
     this.addCommand({
@@ -182,6 +221,14 @@ export default class LibreNotesPlugin extends Plugin {
         leaf.view.openFolder(folderPath);
       }
     }
+  }
+
+  /** The Tips & shortcuts page (reuses an open one). */
+  async openTipsView(): Promise<void> {
+    const existing = this.app.workspace.getLeavesOfType(VIEW_TYPE_LIBRENOTES_TIPS)[0];
+    const leaf = existing ?? this.app.workspace.getLeaf("tab");
+    if (!existing) await leaf.setViewState({ type: VIEW_TYPE_LIBRENOTES_TIPS, active: true });
+    await this.app.workspace.revealLeaf(leaf);
   }
 
   async openNotebook(dirPath: string, pageNumber?: number): Promise<void> {

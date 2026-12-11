@@ -11,6 +11,7 @@ import { INK_EFFECTS, getInkEffectDef } from "../ink/BrushEngine";
 import { resolvePaperPalette } from "../templates/TemplateRenderer";
 import { generateCoverSvg } from "../ui/CoverArt";
 import { escapeXml } from "../utils/sanitize";
+import { PAGE_HEADER } from "../canvas/PageHeader";
 
 /**
  * Crisp standalone SVG Vector Exporter for any LibreNotes page.
@@ -66,6 +67,20 @@ export class SvgExporter {
       if (s.layer === "under-ink") parts.push(this.strokeToSvg(s));
     }
     parts.push(`  </g>`);
+
+    // OneNote-style page title
+    if (typeof page.title === "string") {
+      const dark = page.template.paperTint === "dark" || page.template.paperTint === "blueprint";
+      const titleBase = PAGE_HEADER.top + PAGE_HEADER.titleSize * 1.05;
+      const title = page.title.trim();
+      if (title) {
+        parts.push(
+          `  <g id="page-title">`,
+          `    <text x="${PAGE_HEADER.x}" y="${titleBase.toFixed(1)}" font-size="${PAGE_HEADER.titleSize}" font-weight="600" font-family="sans-serif" fill="${dark ? "#f1f5f9" : "#111827"}">${escapeXml(title)}</text>`,
+          `  </g>`,
+        );
+      }
+    }
 
     // Elements
     parts.push(`  <g id="layer-elements">`);

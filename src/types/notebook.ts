@@ -44,6 +44,7 @@ export type TemplateKind =
   | "millimetre"
   | "hexagonal"
   | "calligraphy"
+  | "lecture"
   | "planner-year"
   | "planner-month"
   | "planner-week"
@@ -301,6 +302,8 @@ export interface PageData {
   strokes: Stroke[];
   elements: PageElement[];
   bookmark?: PageBookmark;
+  /** OneNote-style page title, drawn at the top of the page with the page's date and time */
+  title?: string;
   createdAt: number;
   updatedAt: number;
   /** Deterministic checksum for integrity checks & crash recovery */
@@ -319,6 +322,10 @@ export interface AudioRecordingMeta {
   startPageId: string;
   /** Optional offline transcript segments */
   transcript?: TranscriptSegment[];
+  /** Lossless recording: uncompressed WAV audio, ink replayed stroke by stroke on playback */
+  lossless?: boolean;
+  /** Which page was on screen from when (lets ink replay turn the pages) */
+  pageTimeline?: { timeMs: number; pageId: string }[];
 }
 
 export interface TranscriptSegment {
@@ -368,6 +375,50 @@ export interface NotebookMetadata {
   updatedAt: number;
   lastOpenedAt: number;
   lastPageId?: string;
+  /** Present when the notebook is a Lecture (course, number, mode, timeline markers…) */
+  lecture?: LectureInfo;
+}
+
+/** How a lecture is used: attending, annotating provided slides, reviewing, or teaching. */
+export type LectureMode = "live" | "slides" | "study" | "instructor";
+
+/** How provided slides sit next to your notes. */
+export type SlideLayout = "annotate" | "side" | "interleaved";
+
+export type LectureMarkerKind = "important" | "question" | "exam" | "understand" | "review" | "example";
+
+/** A quick marker dropped while listening (★ ? ! ✓ ↺ Example), tied to the recording time when there is one. */
+export interface LectureMarker {
+  id: string;
+  kind: LectureMarkerKind;
+  pageId: string;
+  /** Recording the marker belongs to (when one was recording or playing) */
+  audioId?: string;
+  /** Offset into that recording */
+  timeMs?: number;
+  /** Optional words typed later ("Why does ṙ vanish at turning points?") */
+  note?: string;
+  /** Question answered / review done */
+  done?: boolean;
+  createdAt: number;
+}
+
+export interface LectureInfo {
+  course: string;
+  /** Lecture number within the course (1, 2, 3…) */
+  number?: number;
+  /** ISO date, YYYY-MM-DD */
+  date: string;
+  topic: string;
+  mode: LectureMode;
+  slideLayout?: SlideLayout;
+  /** Course identity colour shared by every lecture of the course */
+  color?: string;
+  markers: LectureMarker[];
+  /** Private instructor notes per page id (never drawn on the page or in recordings) */
+  presenterNotes?: Record<string, string>;
+  /** When the last recording of this lecture stopped */
+  finishedAt?: number;
 }
 
 export interface RecognizedRegion {

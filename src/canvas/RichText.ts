@@ -298,6 +298,26 @@ export function layoutRichText(ctx: CanvasRenderingContext2D, el: TextElement): 
   return { lines, contentHeight: y - el.y + PAD_Y };
 }
 
+/**
+ * OneNote-style auto-sizing: width follows the longest line (wrapping only at `maxWidth`) and
+ * height follows the text, measured with the same layout the canvas draws with.
+ */
+export function fitTextBox(ctx: CanvasRenderingContext2D, el: TextElement, maxWidth: number): void {
+  const minWidth = Math.max(48, el.fontSize * 3);
+  if (el.autoWidth) {
+    const probe = { ...el, width: Math.max(minWidth, maxWidth) };
+    let right = 0;
+    for (const line of layoutRichText(ctx, probe).lines) {
+      const last = line.pieces[line.pieces.length - 1];
+      const end = last ? last.x + last.width : line.areaLeft;
+      right = Math.max(right, end - el.x);
+    }
+    // A little slack so the editor's DOM text never wraps earlier than the canvas
+    el.width = Math.min(Math.max(minWidth, maxWidth), Math.max(minWidth, Math.ceil(right + PAD_X + 6)));
+  }
+  el.height = Math.max(el.fontSize * 1.6, Math.ceil(layoutRichText(ctx, el).contentHeight));
+}
+
 function bulletFor(indent: number | undefined): string {
   const glyphs = ["•", "◦", "▪"];
   return glyphs[(indent ?? 0) % glyphs.length];

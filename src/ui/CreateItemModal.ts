@@ -15,7 +15,10 @@ import type LibreNotesPlugin from "../main";
 import type { LoadedNotebook } from "../notebook/NotebookStore";
 import type {
   CoverStyle,
+  LectureInfo,
+  LectureMode,
   NotebookCover,
+  SlideLayout,
   PageMode,
   PageOrientation,
   PageSizePreset,
@@ -30,6 +33,20 @@ import { ArchiveImporter } from "../import/ArchiveImporter";
 import { PdfImporter } from "../pdf/PdfImporter";
 import { joinVaultPath, sanitizeFilename } from "../utils/sanitize";
 import { createPlannerNotebook, PLANNER_LANGUAGES, type PlannerLanguage } from "../planner/PlannerGenerator";
+import {
+  COURSE_COLORS,
+  defaultCourseFolder,
+  findCourse,
+  LECTURE_MODES,
+  lectureTags,
+  lectureTitle,
+  listCourses,
+  type CourseSummary,
+} from "../lecture/LectureModel";
+import { applySlideLayout } from "../lecture/SlideLayouts";
+import type { TextElement } from "../types/elements";
+import { generateId } from "../utils/id";
+import type { IconName } from "./Icons";
 
 export type CreateTab = "notebook" | "lecture" | "planner" | "folder";
 
@@ -163,9 +180,22 @@ export class CreateItemModal extends Modal {
   private course = "";
   private topic = "";
   private lectureDate = new Date().toISOString().slice(0, 10);
-  private lectureSource: "blank" | "file" = "blank";
+  private lectureNumber: number | undefined;
+  private numberTouched = false;
+  private folderTouched: boolean;
+  private colorTouched = false;
+  /** The lecture form focuses its first field only once, not on every re-render */
+  private lectureFocused = false;
+  private lectureMode: LectureMode = "live";
+  private slideLayout: SlideLayout = "side";
+  private lecturePaper: TemplateKind = "lecture";
+  private autoRecord = false;
+  private courseColor = COURSE_COLORS[0];
+  private courses: CourseSummary[] = [];
   /** Read as soon as it is picked: a File read later can fail once the original moves or access lapses */
   private lectureFile?: { name: string; bytes: Uint8Array };
+  /** Study lecture: the recording to review (audio, or a video whose sound is played) */
+  private studyMedia?: { name: string; bytes: Uint8Array; type: string };
 
   // Folder
   private folderName = "";
@@ -189,6 +219,7 @@ export class CreateItemModal extends Modal {
     this.tab = options.tab;
     this.folder = options.folder ?? "";
     this.parentFolder = options.folder ?? "";
+    this.folderTouched = Boolean(options.folder);
     const s = plugin.settings;
     this.templateKind = s.defaultTemplate.kind === "cover" ? "blank" : s.defaultTemplate.kind;
     this.pageMode = s.defaultPageMode;
@@ -200,6 +231,7 @@ export class CreateItemModal extends Modal {
   onOpen(): void {
     this.modalEl.addClass("ln-create-modal");
     void this.loadMyCovers();
+    void this.loadCourses();
     void this.plugin.store
       .listFolders()
       .then((f) => {
@@ -214,6 +246,16 @@ export class CreateItemModal extends Modal {
     for (const c of this.myCovers) URL.revokeObjectURL(c.url);
     this.myCovers = [];
     this.contentEl.empty();
+  }
+
+  private async loadCourses(): Promise<void> {
+    try {
+      const all = await this.plugin.store.listNotebooks();
+      this.courses = listCourses(all.map((h) => ({ dirPath: h.dirPath, metadata: h.metadata })));
+    } catch {
+      this.courses = [];
+    }
+    if (this.tab === "lecture") this.render();
   }
 
   private get coversDir(): string {
@@ -332,6 +374,7 @@ export class CreateItemModal extends Modal {
 
     const body = contentEl.createDiv({ cls: "ln-create-body" });
     if (this.tab === "folder") this.renderFolder(body);
+    else if (this.tab === "lecture") this.renderLecture(body);
     else this.renderNotebookOrPlanner(body);
 
     const footer = contentEl.createDiv({ cls: "ln-create-footer" });
@@ -455,14 +498,13 @@ export class CreateItemModal extends Modal {
 
   private renderNotebookOrPlanner(body: HTMLElement): void {
     const isPlanner = this.tab === "planner";
-    const isLecture = this.tab === "lecture";
     const grid = body.createDiv({ cls: "ln-create-split" });
     const left = grid.createDiv({ cls: "ln-create-left" });
     const right = grid.createDiv({ cls: "ln-create-right" });
 
     // Cover preview
     const preview = left.createDiv({ cls: "ln-create-cover" });
-    const coverTitle = isLecture ? this.lectureTitle() : this.name.trim() || (isPlanner ? `Planner ${this.year}` : "Notebook");
+    const coverTitle = this.name.trim() || (isPlanner ? `Planner ${this.year}` : "Notebook");
     if (this.coverStyle === "custom" && this.coverImageDataUrl) {
       preview.createEl("img", { cls: "ln-create-cover-img", attr: { src: this.coverImageDataUrl, alt: "Cover image" } });
       preview.createDiv({ cls: "ln-create-cover-title", text: coverTitle });
@@ -471,7 +513,7 @@ export class CreateItemModal extends Modal {
     }
     preview.createDiv({
       cls: "ln-create-cover-badge",
-      text: isPlanner ? "Planner" : isLecture ? "Lecture" : templateLabel(this.templateKind),
+      text: isPlanner ? "Planner" : templateLabel(this.templateKind),
     });
 
     const actions = left.createDiv({ cls: "ln-create-cover-actions" });
@@ -500,11 +542,6 @@ export class CreateItemModal extends Modal {
     const panel = left.createDiv({ cls: "ln-create-panel" });
     if (this.showCoverCatalog) this.renderCoverCatalog(panel);
     else this.renderPatternPanel(panel);
-
-    if (isLecture) {
-      this.renderLectureFields(right, preview);
-      return;
-    }
 
     // Fields
     this.textInput(this.field(right, "Name"), this.name, isPlanner ? `Planner ${this.year}` : "e.g. Anatomy – lectures", (v) => {
@@ -762,74 +799,338 @@ export class CreateItemModal extends Modal {
     );
   }
 
-  /** "Course – topic" (or the date when there is no topic yet). */
-  private lectureTitle(): string {
-    const course = this.course.trim();
-    const second = this.topic.trim() || this.lectureDate;
-    return course ? `${course} – ${second}` : this.topic.trim() || `Lecture ${this.lectureDate}`;
+  private lectureInfo(): LectureInfo {
+    return {
+      course: this.course.trim(),
+      ...(this.lectureNumber ? { number: this.lectureNumber } : {}),
+      date: this.lectureDate,
+      topic: this.topic.trim(),
+      mode: this.lectureMode,
+      ...(this.lectureMode === "slides" && this.lectureFile ? { slideLayout: this.slideLayout } : {}),
+      color: this.courseColor,
+      markers: [],
+    };
   }
 
-  private renderLectureFields(right: HTMLElement, preview: HTMLElement): void {
-    const updateTitle = () => {
-      const t = preview.querySelector("text, .ln-create-cover-title");
-      if (t) t.textContent = this.lectureTitle().slice(0, 20);
-      titleHint.setText(`Notebook name: ${this.lectureTitle()}`);
+  private lectureCover(): NotebookCover {
+    return {
+      style: "pattern-graph",
+      accentColor: "#ffffff",
+      customColor: this.courseColor,
+      ...(this.lectureNumber ? { subtitle: `Lecture ${this.lectureNumber}` } : {}),
     };
-    this.textInput(this.field(right, "Course"), this.course, "e.g. PHYS 211", (v) => {
+  }
+
+  /** Course picked or typed: inherit its colour, folder and next lecture number. */
+  private applyCourse(): void {
+    const existing = findCourse(this.courses, this.course);
+    if (existing) {
+      if (!this.colorTouched && existing.color) this.courseColor = existing.color;
+      if (!this.folderTouched) this.folder = existing.folder;
+      if (!this.numberTouched) this.lectureNumber = existing.lastNumber + 1;
+    } else {
+      if (!this.folderTouched) this.folder = this.course.trim() ? defaultCourseFolder(this.course) : "";
+      if (!this.numberTouched) this.lectureNumber = this.course.trim() ? 1 : undefined;
+    }
+  }
+
+  private renderLecture(body: HTMLElement): void {
+    const grid = body.createDiv({ cls: "ln-create-split ln-lecture-create" });
+    const left = grid.createDiv({ cls: "ln-create-left" });
+    const right = grid.createDiv({ cls: "ln-create-right" });
+    const firstRender = !this.lectureFocused;
+    this.lectureFocused = true;
+
+    // Course identity instead of a per-lecture cover designer (redrawn in place while typing the course)
+    const drawIdentity = (): void => {
+      left.empty();
+      const existing = findCourse(this.courses, this.course);
+      const preview = left.createDiv({ cls: "ln-create-cover" });
+      mountSvg(preview, generateCoverSvg(this.lectureCover(), this.course.trim() || "Course"));
+      preview.createDiv({ cls: "ln-create-cover-badge", text: this.lectureNumber ? `Lecture ${this.lectureNumber}` : "Lecture" });
+      left.createDiv({ cls: "ln-create-label", text: "Course colour" });
+      this.colorRowFrom(left, COURSE_COLORS, this.courseColor, (hex) => {
+        this.courseColor = hex;
+        this.colorTouched = true;
+      });
+      left.createDiv({
+        cls: "ln-create-hint",
+        text: existing
+          ? `Every lecture of ${existing.name} shares this colour. ${existing.lectureCount} lecture${existing.lectureCount === 1 ? "" : "s"} so far.`
+          : "Lectures of the same course share one colour, so they read as a set on the shelf.",
+      });
+    };
+    drawIdentity();
+
+    // Course (with existing courses offered) + number + date
+    const courseField = this.field(right, "Course");
+    const listId = "ln-course-list";
+    // Typing (or picking from the list) updates number, colour, folder and "Previous" in place, so
+    // a tap on another control right after typing is never lost to a re-render.
+    const courseInput = this.textInput(courseField, this.course, "e.g. PHY 310", (v) => {
       this.course = v;
-      updateTitle();
-    }, true);
-    this.textInput(this.field(right, "Topic (optional)"), this.topic, "e.g. Gauss' law", (v) => {
-      this.topic = v;
-      updateTitle();
+      this.applyCourse();
+      numInput.value = this.lectureNumber ? String(this.lectureNumber) : "";
+      titleHint.setText(lectureTitle(this.lectureInfo()));
+      drawIdentity();
+      drawPrevious();
+      chipsEl?.toggleClass("is-hidden", Boolean(v.trim()));
+    }, firstRender && !this.course);
+    courseInput.setAttr("list", listId);
+    const dl = courseField.createEl("datalist", { attr: { id: listId } });
+    for (const c of this.courses) dl.createEl("option", { attr: { value: c.name } });
+    let chipsEl: HTMLElement | null = null;
+    if (this.courses.length > 0 && !this.course.trim()) {
+      const chips = courseField.createDiv({ cls: "ln-create-chips ln-create-chips-sm" });
+      chipsEl = chips;
+      for (const c of this.courses.slice(0, 8)) {
+        const b = chips.createEl("button", { cls: "ln-create-chip", attr: { type: "button" } });
+        const dot = b.createSpan({ cls: "ln-course-dot" });
+        if (c.color) dot.style.setProperty("--ln-swatch", c.color);
+        b.createSpan({ text: c.name });
+        b.addEventListener("click", () => {
+          this.course = c.name;
+          this.applyCourse();
+          this.render();
+        });
+      }
+    }
+
+    const row = right.createDiv({ cls: "ln-create-row" });
+    const numInput = this.field(row, "Lecture").createEl("input", {
+      cls: "ln-create-input ln-create-input-short",
+      attr: { type: "number", min: "1", max: "999", step: "1", placeholder: "—" },
     });
-    const dateInput = this.field(right, "Date").createEl("input", {
+    numInput.value = this.lectureNumber ? String(this.lectureNumber) : "";
+    numInput.addEventListener("change", () => {
+      const n = Math.round(Number(numInput.value));
+      this.lectureNumber = Number.isFinite(n) && n > 0 ? n : undefined;
+      this.numberTouched = true;
+      titleHint.setText(lectureTitle(this.lectureInfo()));
+      drawIdentity();
+    });
+    const dateInput = this.field(row, "Date").createEl("input", {
       cls: "ln-create-input ln-create-input-short",
       attr: { type: "date" },
     });
     dateInput.value = this.lectureDate;
     dateInput.addEventListener("change", () => {
       if (/^\d{4}-\d{2}-\d{2}$/.test(dateInput.value)) this.lectureDate = dateInput.value;
-      updateTitle();
+      titleHint.setText(lectureTitle(this.lectureInfo()));
     });
-    const titleHint = right.createDiv({ cls: "ln-create-hint", text: "" });
 
-    this.textArea(this.field(right, "Description (optional)"), this.description, (v) => (this.description = v));
-    this.folderSelect(this.field(right, "Folder"), this.folder, (v) => (this.folder = v));
+    const prevEl = right.createDiv({ cls: "ln-lecture-prev" });
+    const drawPrevious = (): void => {
+      prevEl.empty();
+      const last = findCourse(this.courses, this.course)?.last;
+      prevEl.toggleClass("is-hidden", !last);
+      if (!last) return;
+      prevEl.createSpan({ cls: "ln-lecture-prev-label", text: "Previous" });
+      prevEl.createSpan({ text: `${last.number ? `Lecture ${last.number}` : last.date}${last.topic ? ` — ${last.topic}` : ""}` });
+    };
+    drawPrevious();
 
-    this.chips(this.field(right, "Start from"), [
-      { id: "blank", label: "Blank pages" },
-      { id: "file", label: "A file (slides or handout)" },
-    ] as const, this.lectureSource, (v) => (this.lectureSource = v));
+    this.textInput(this.field(right, "Topic"), this.topic, "e.g. Central forces", (v) => {
+      this.topic = v;
+      titleHint.setText(lectureTitle(this.lectureInfo()));
+    }, firstRender && Boolean(this.course));
+    const titleHint = right.createDiv({ cls: "ln-create-hint", text: lectureTitle(this.lectureInfo()) });
 
-    if (this.lectureSource === "file") {
-      const fileField = this.field(right, "File");
-      const pickBtn = fileField.createEl("label", { cls: "ln-create-btn ln-create-image-btn" });
-      appendIcon(pickBtn, "file", 17);
-      pickBtn.createSpan({ text: this.lectureFile ? this.lectureFile.name : "Choose slides, handout or notes…" });
-      const input = pickBtn.createEl("input", {
-        attr: { type: "file", accept: ".pdf,application/pdf,image/png,image/jpeg,image/webp,.odp,.odt,.docx,.md,.markdown,.tex,.epub" },
+    // How will you use it?
+    const modeField = this.field(right, "How will you use this lecture?");
+    const modes = modeField.createDiv({ cls: "ln-lecture-modes" });
+    const modeIcons: Record<LectureMode, IconName> = { live: "pen", slides: "pages", study: "headphones", instructor: "presentation" };
+    for (const m of LECTURE_MODES) {
+      const card = modes.createEl("button", {
+        cls: `ln-lecture-mode ${this.lectureMode === m.mode ? "is-selected" : ""}`,
+        attr: { type: "button", "aria-pressed": String(this.lectureMode === m.mode) },
       });
-      input.addEventListener("change", () => void (async () => {
-        const f = input.files?.[0];
-        if (!f) return;
-        try {
-          this.lectureFile = { name: f.name, bytes: new Uint8Array(await f.arrayBuffer()) };
-        } catch {
-          new Notice(`Could not read "${f.name}". It may have been moved, or LibreNotes was not allowed to open it; choose it again.`);
-          return;
-        }
-        if (!this.topic.trim()) this.topic = f.name.replace(/\.[^.]+$/, "");
+      const head = card.createDiv({ cls: "ln-lecture-mode-head" });
+      appendIcon(head, modeIcons[m.mode], 18);
+      head.createSpan({ text: m.title });
+      card.createDiv({ cls: "ln-lecture-mode-blurb", text: m.blurb });
+      card.addEventListener("click", () => {
+        this.lectureMode = m.mode;
+        if (m.mode === "instructor" && this.lecturePaper === "lecture") this.lecturePaper = "blank";
         this.render();
-      })());
-      fileField.createDiv({
-        cls: "ln-create-hint",
-        text: "PDF, LibreOffice slides (.odp), documents (.odt, .docx), Markdown, LaTeX or a picture: it comes in as pages you can write on. PowerPoint or Keynote? Save as PDF or .odp first.",
       });
-    } else {
-      this.renderNotebookFields(right);
     }
-    updateTitle();
+
+    if (this.lectureMode === "slides" || this.lectureMode === "instructor") this.renderSlidesPicker(right);
+    if (this.lectureMode === "study") this.renderStudyMediaPicker(right);
+
+    if (this.lectureMode === "live" || this.lectureMode === "study") {
+      const rec = this.field(right, "Recording");
+      if (this.lectureMode === "live") {
+        this.checkbox(rec, "Start recording audio when the lecture opens", this.autoRecord, (v) => (this.autoRecord = v));
+      }
+      rec.createDiv({
+        cls: "ln-create-hint",
+        text:
+          this.lectureMode === "live"
+            ? "While recording, your strokes are timestamped and the ★ ? ! ✓ ↺ markers land on the timeline. Tap your writing later to hear that moment."
+            : "Notes you write while the recording plays are tied to that moment in it.",
+      });
+    }
+
+    // Paper (not needed when annotating slides directly)
+    const usesPaper = !(this.lectureFile && (this.lectureMode === "instructor" || (this.lectureMode === "slides" && this.slideLayout === "annotate")));
+    if (usesPaper) {
+      const papers: { id: TemplateKind; label: string }[] =
+        this.lectureMode === "instructor"
+          ? [
+              { id: "blank", label: "Blank" },
+              { id: "grid-5mm", label: "Grid" },
+              { id: "dot-grid", label: "Dotted" },
+              { id: "ruled-college", label: "Ruled" },
+            ]
+          : this.lectureMode === "slides"
+            ? [
+                { id: "ruled-college", label: "Ruled" },
+                { id: "grid-5mm", label: "Grid" },
+                { id: "dot-grid", label: "Dotted" },
+                { id: "blank", label: "Blank" },
+              ]
+            : [
+                { id: "lecture", label: "Lecture" },
+                { id: "cornell", label: "Cornell" },
+                { id: "ruled-college", label: "Ruled" },
+                { id: "grid-5mm", label: "Grid" },
+                { id: "blank", label: "Blank" },
+              ];
+      if (!papers.some((p) => p.id === this.lecturePaper)) this.lecturePaper = papers[0].id;
+      const paperField = this.field(right, this.lectureMode === "slides" ? "Notes paper" : this.lectureMode === "instructor" ? "Board" : "Paper");
+      this.chips(paperField, papers, this.lecturePaper, (v) => (this.lecturePaper = v));
+      if (this.lecturePaper === "lecture") {
+        paperField.createDiv({
+          cls: "ln-create-hint",
+          text: "Header, notes, Key ideas | Questions boxes and a summary. What you write in the boxes shows up under those headings in the lecture's Markdown note.",
+        });
+      }
+    }
+
+    const details = right.createEl("details", { cls: "ln-create-more" });
+    details.createEl("summary", { text: "Folder and description" });
+    this.folderSelect(this.field(details, "Folder"), this.folder, (v) => {
+      this.folder = v;
+      this.folderTouched = true;
+    });
+    this.textArea(this.field(details, "Description (optional)"), this.description, (v) => (this.description = v));
+  }
+
+  private renderSlidesPicker(right: HTMLElement): void {
+    const isSlides = this.lectureMode === "slides";
+    const fileField = this.field(right, isSlides ? "Slides or handout" : "Slides to present (optional)");
+    const pickBtn = fileField.createEl("label", { cls: "ln-create-btn ln-create-image-btn" });
+    appendIcon(pickBtn, "file", 17);
+    pickBtn.createSpan({ text: this.lectureFile ? this.lectureFile.name : "Choose slides, handout or notes…" });
+    const input = pickBtn.createEl("input", {
+      attr: { type: "file", accept: ".pdf,application/pdf,image/png,image/jpeg,image/webp,.odp,.odt,.docx,.md,.markdown,.tex,.epub" },
+    });
+    input.addEventListener("change", () => void (async () => {
+      const f = input.files?.[0];
+      if (!f) return;
+      try {
+        this.lectureFile = { name: f.name, bytes: new Uint8Array(await f.arrayBuffer()) };
+      } catch {
+        new Notice(`Could not read "${f.name}". It may have been moved, or LibreNotes was not allowed to open it; choose it again.`);
+        return;
+      }
+      if (!this.topic.trim()) this.topic = f.name.replace(/\.[^.]+$/, "");
+      this.render();
+    })());
+    if (this.lectureFile) {
+      const clear = fileField.createEl("button", { cls: "ln-create-chip ln-create-chip-xs", text: "Remove", attr: { type: "button" } });
+      clear.addEventListener("click", () => {
+        this.lectureFile = undefined;
+        this.render();
+      });
+    }
+    fileField.createDiv({
+      cls: "ln-create-hint",
+      text: isSlides
+        ? "PDF, LibreOffice slides (.odp), documents (.odt, .docx), Markdown, LaTeX or a picture. PowerPoint or Keynote? Save as PDF or .odp first."
+        : "Presented page by page; blank board pages can be added between slides at any time. Without slides you start on a blank 16:9 board.",
+    });
+    if (isSlides) {
+      this.chips(this.field(right, "Layout"), [
+        { id: "annotate", label: "Annotate" },
+        { id: "side", label: "Side notes" },
+        { id: "interleaved", label: "Interleaved" },
+      ] as const, this.slideLayout, (v) => (this.slideLayout = v));
+      right.createDiv({
+        cls: "ln-create-hint",
+        text:
+          this.slideLayout === "annotate"
+            ? "Write directly over the slides."
+            : this.slideLayout === "side"
+              ? "Each slide on the left, a notes page beside it on the right."
+              : "Slide 1, a notes page, slide 2, a notes page…",
+      });
+    }
+  }
+
+  private renderStudyMediaPicker(right: HTMLElement): void {
+    const field = this.field(right, "Recording to review (optional)");
+    const pickBtn = field.createEl("label", { cls: "ln-create-btn ln-create-image-btn" });
+    appendIcon(pickBtn, "headphones", 17);
+    pickBtn.createSpan({ text: this.studyMedia ? this.studyMedia.name : "Choose an audio or video file…" });
+    const input = pickBtn.createEl("input", { attr: { type: "file", accept: "audio/*,video/*,.m4a,.mp3,.ogg,.opus,.wav,.webm,.mp4" } });
+    input.addEventListener("change", () => void (async () => {
+      const f = input.files?.[0];
+      if (!f) return;
+      if (f.size > 500 * 1024 * 1024) {
+        new Notice("That recording is over 500 MB; please pick a smaller one.");
+        return;
+      }
+      try {
+        this.studyMedia = { name: f.name, bytes: new Uint8Array(await f.arrayBuffer()), type: f.type || "audio/webm" };
+      } catch {
+        new Notice(`Could not read "${f.name}"; choose it again.`);
+        return;
+      }
+      if (!this.topic.trim()) this.topic = f.name.replace(/\.[^.]+$/, "");
+      this.render();
+    })());
+    field.createDiv({
+      cls: "ln-create-hint",
+      text: "It is copied into the lecture's audio folder and starts playing when the lecture opens. You can also review a lecture recorded earlier: open it and press play.",
+    });
+  }
+
+  private checkbox(parent: HTMLElement, label: string, value: boolean, onChange: (v: boolean) => void): void {
+    const row = parent.createEl("label", { cls: "ln-create-check" });
+    const cb = row.createEl("input", { attr: { type: "checkbox" } });
+    cb.checked = value;
+    cb.addEventListener("change", () => onChange(cb.checked));
+    row.createSpan({ text: label });
+  }
+
+  private colorRowFrom(parent: HTMLElement, palette: readonly string[], current: string, onPick: (hex: string) => void): void {
+    const row = parent.createDiv({ cls: "ln-create-colors" });
+    for (const hex of palette) {
+      const dot = row.createEl("button", {
+        cls: `ln-create-color ${current.toLowerCase() === hex ? "is-selected" : ""}`,
+        attr: { type: "button", "aria-label": hex },
+      });
+      dot.style.setProperty("--ln-swatch", hex);
+      dot.addEventListener("click", () => {
+        onPick(hex);
+        this.render();
+      });
+    }
+    const isCustom = !palette.includes(current.toLowerCase());
+    const custom = row.createEl("label", {
+      cls: `ln-create-color ln-create-color-custom ${isCustom ? "is-selected" : ""}`,
+      attr: { title: "Custom colour", "aria-label": "Custom colour" },
+    });
+    if (isCustom) custom.style.setProperty("--ln-swatch", current);
+    else appendIcon(custom, "plus", 16);
+    const input = custom.createEl("input", { attr: { type: "color", value: current } });
+    input.addEventListener("change", () => {
+      onPick(input.value);
+      this.render();
+    });
   }
 
   private renderPlannerFields(right: HTMLElement): void {
@@ -962,8 +1263,13 @@ export class CreateItemModal extends Modal {
 
   private async submit(btn: HTMLButtonElement): Promise<void> {
     if (this.busy) return;
-    if (this.tab === "lecture" && this.lectureSource === "file" && !this.lectureFile) {
-      new Notice("Choose the file to start from, or switch to blank pages.");
+    if (this.tab === "lecture" && this.lectureMode === "slides" && !this.lectureFile) {
+      new Notice("Choose the slides or handout, or pick another way to use the lecture.");
+      return;
+    }
+    if (this.tab === "lecture" && !this.course.trim() && !this.topic.trim()) {
+      new Notice("Enter the course (or at least a topic).");
+      this.contentEl.querySelector<HTMLInputElement>(".ln-create-input")?.focus();
       return;
     }
     if (this.tab === "folder" && !this.folderName.trim()) {
@@ -976,7 +1282,7 @@ export class CreateItemModal extends Modal {
     btn.addClass("is-busy");
     try {
       if (this.tab === "folder") await this.createFolder();
-      else if (this.tab === "lecture" && this.lectureSource === "file") await this.createLectureFromFile();
+      else if (this.tab === "lecture") await this.createLecture();
       else await this.createNotebook(this.tab === "planner");
     } catch (err) {
       new Notice(`Could not create: ${err instanceof Error ? err.message : String(err)}`);
@@ -1006,30 +1312,108 @@ export class CreateItemModal extends Modal {
     this.options.onFolder?.(created);
   }
 
-  private lectureTags(): string[] {
-    if (this.tab !== "lecture") return [];
-    const course = this.course.trim().toLowerCase().replace(/[^\p{L}\p{N}]+/gu, "-").replace(/^-+|-+$/g, "");
-    return course ? ["lecture", course] : ["lecture"];
-  }
+  /** A Lecture: course identity cover, lecture metadata, mode-specific start. */
+  private async createLecture(): Promise<void> {
+    const store = this.plugin.store;
+    const info = this.lectureInfo();
+    const title = lectureTitle(info);
+    const tags = lectureTags(info.course);
+    const paper = { kind: this.lecturePaper, paperTint: this.paperTint === "dark" || this.paperTint === "blueprint" ? this.paperTint : ("white" as const) };
+    let loaded: LoadedNotebook;
 
-  /** Lecture started from slides/handout: imported like any PDF or picture, then named and tagged. */
-  private async createLectureFromFile(): Promise<void> {
-    const file = this.lectureFile!;
-    const report = await new ArchiveImporter().importFile(this.plugin.store, this.plugin.fsAdapter, file.name, file.bytes, this.folder);
-    const loaded = report.notebook;
-    const meta = loaded.handle.metadata;
-    meta.title = this.lectureTitle();
-    meta.tags = [...new Set([...(meta.tags ?? []), ...this.lectureTags()])];
-    if (this.description.trim()) meta.description = this.description.trim().slice(0, 2000);
-    const cover = this.currentCover();
-    meta.cover = { ...meta.cover, ...cover };
-    if (cover.style === "custom" && this.coverImageBytes && this.coverImageName) {
-      meta.cover.customImagePath = await this.plugin.store.saveAttachment(loaded.handle.dirPath, `cover-${this.coverImageName}`, this.coverImageBytes);
+    if (this.lectureFile && (this.lectureMode === "slides" || this.lectureMode === "instructor")) {
+      const file = this.lectureFile;
+      const report = await new ArchiveImporter().importFile(store, this.plugin.fsAdapter, file.name, file.bytes, this.folder);
+      loaded = report.notebook;
+      if (this.lectureMode === "slides" && this.slideLayout !== "annotate") {
+        await applySlideLayout(this.slideLayout, store, this.plugin.fsAdapter, loaded, paper, new PdfImporter());
+      }
+    } else {
+      const instructor = this.lectureMode === "instructor";
+      loaded = await store.createNotebook({
+        title,
+        folder: this.folder,
+        pageMode: "paginated",
+        pageSize: instructor ? "presentation-16-9" : "a4",
+        orientation: instructor ? "landscape" : "portrait",
+        template: paper,
+        includeCoverPage: false,
+      });
+      if (!instructor) {
+        const p1 = loaded.pages[0];
+        p1.elements.push(this.lectureHeaderText(info, p1.width, this.lecturePaper === "cornell" ? 110 : 30));
+        await store.savePage(loaded.handle, p1, loaded.pages, loaded.index, { syncMarkdown: false });
+      }
     }
-    await this.plugin.store.saveMetadata(loaded.handle.dirPath, meta);
+
+    const meta = loaded.handle.metadata;
+    meta.title = title;
+    meta.tags = [...new Set([...(meta.tags ?? []), ...tags])];
+    if (this.description.trim()) meta.description = this.description.trim().slice(0, 2000);
+    meta.cover = { ...meta.cover, ...this.lectureCover() };
+    meta.lecture = info;
+
+    if (this.lectureMode === "study" && this.studyMedia) {
+      const media = this.studyMedia;
+      const ext = (/\.([a-z0-9]+)$/i.exec(media.name)?.[1] ?? "webm").toLowerCase();
+      await store.saveAudioRecording(
+        loaded.handle,
+        {
+          id: generateId("aud"),
+          title: media.name.replace(/\.[^.]+$/, "") || "Recording",
+          mimeType: media.type,
+          createdAt: Date.now(),
+          durationMs: await mediaDurationMs(media.bytes, media.type),
+          startPageId: loaded.pages[0]?.id ?? "",
+        },
+        media.bytes,
+        ext,
+      );
+    }
+
+    await store.saveMetadata(loaded.handle.dirPath, meta);
+    await store.syncMarkdownBridge(loaded.handle, loaded.pages, loaded.index);
     this.plugin.searchEngine.indexNotebook(loaded.handle.dirPath, meta, loaded.pages, loaded.index);
+    this.plugin.pendingLectureStart = {
+      dirPath: loaded.handle.dirPath,
+      instructor: this.lectureMode === "instructor",
+      record: this.lectureMode === "live" && this.autoRecord,
+      play: this.lectureMode === "study" && Boolean(this.studyMedia),
+    };
     this.close();
     this.options.onNotebook?.(loaded);
+  }
+
+  /** "PHY 310 · Lecture 14" / topic / date, typed into the header of page 1. */
+  private lectureHeaderText(info: LectureInfo, pageWidth: number, left: number): TextElement {
+    const head = [info.course, info.number ? `Lecture ${info.number}` : ""].filter(Boolean).join(" · ");
+    const date = new Intl.DateTimeFormat(undefined, { weekday: "short", day: "numeric", month: "short", year: "numeric", timeZone: "UTC" }).format(
+      new Date(`${info.date}T00:00:00Z`),
+    );
+    const content = [head ? `${head}  ·  ${date}` : date, info.topic].filter(Boolean).join("\n");
+    const now = Date.now();
+    return {
+      id: generateId("txt"),
+      type: "text",
+      content,
+      paragraphs: [
+        { runs: [{ text: head ? `${head}  ·  ${date}` : date, color: this.courseColor, bold: true }] },
+        ...(info.topic ? [{ runs: [{ text: info.topic }], style: "h2" as const }] : []),
+      ],
+      fontFamily: "sans-serif",
+      fontSize: 12,
+      color: "#1f2937",
+      backgroundColor: "transparent",
+      align: "left",
+      x: left,
+      y: 22,
+      width: pageWidth - left - 30,
+      height: info.topic ? 46 : 22,
+      rotation: 0,
+      zIndex: 1,
+      createdAt: now,
+      updatedAt: now,
+    };
   }
 
   private async createNotebook(isPlanner: boolean): Promise<void> {
@@ -1049,9 +1433,9 @@ export class CreateItemModal extends Modal {
         cover,
       });
     } else {
-      const tags = [...this.tagsInput.split(",").map((s) => s.trim()).filter(Boolean), ...this.lectureTags()];
+      const tags = this.tagsInput.split(",").map((s) => s.trim()).filter(Boolean);
       loaded = await store.createNotebook({
-        title: this.tab === "lecture" ? this.lectureTitle() : this.name.trim() || "Untitled Notebook",
+        title: this.name.trim() || "Untitled Notebook",
         description: this.description,
         folder: this.folder,
         cover,
@@ -1073,5 +1457,29 @@ export class CreateItemModal extends Modal {
     this.plugin.searchEngine.indexNotebook(loaded.handle.dirPath, loaded.handle.metadata, loaded.pages, loaded.index);
     this.close();
     this.options.onNotebook?.(loaded);
+  }
+}
+
+/** Length of an audio/video file, read from its metadata (0 when it cannot be read in time). */
+async function mediaDurationMs(bytes: Uint8Array, type: string): Promise<number> {
+  if (typeof Audio === "undefined") return 0;
+  const url = URL.createObjectURL(new Blob([bytes.slice().buffer], { type }));
+  try {
+    return await new Promise<number>((resolve) => {
+      const el = new Audio();
+      const timer = window.setTimeout(() => resolve(0), 5000);
+      el.preload = "metadata";
+      el.onloadedmetadata = () => {
+        window.clearTimeout(timer);
+        resolve(Number.isFinite(el.duration) ? Math.round(el.duration * 1000) : 0);
+      };
+      el.onerror = () => {
+        window.clearTimeout(timer);
+        resolve(0);
+      };
+      el.src = url;
+    });
+  } finally {
+    URL.revokeObjectURL(url);
   }
 }

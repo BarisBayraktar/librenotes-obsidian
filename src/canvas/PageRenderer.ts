@@ -24,6 +24,7 @@ import type { SelectionState } from "../tools/LassoTool";
 import { renderPageTemplate } from "../templates/TemplateRenderer";
 import { formatLatexForCanvas } from "../tools/ScientificCalculator";
 import { SpatialIndex } from "./SpatialIndex";
+import { drawPageHeader } from "./PageHeader";
 import { bboxIntersects } from "../utils/math";
 
 export interface RenderOverlayState {
@@ -37,6 +38,8 @@ export interface RenderOverlayState {
     audioId: string;
     currentTimeMs: number;
     isPlaying: boolean;
+    /** Ink replay: strokes of this recording appear as they were written (playing or paused) */
+    replay?: boolean;
   } | null;
   /** S Pen / Wacom hover ring */
   stylusHover?: HoverState | null;
@@ -54,6 +57,12 @@ export interface RenderOverlayState {
   showPdfLinkOverlays?: boolean;
   /** Currently hovered PDF link hotspot ID (for hover feedback & tooltip) */
   hoveredPdfLinkId?: string | null;
+  /** Strokes not yet revealed in an instructor's step-by-step derivation */
+  hiddenStrokeIds?: ReadonlySet<string> | null;
+  /** Element being edited in a DOM editor laid exactly over it (not drawn, so no double text) */
+  skipElementId?: string | null;
+  /** The page title is being typed in a DOM field (header not drawn) */
+  hidePageHeader?: boolean;
 }
 
 /**
@@ -116,13 +125,18 @@ export class PageRenderer {
       ctx.drawImage(overlay.pdfBackgroundImage, 0, 0, page.width, page.height);
     }
 
+    if (!overlay?.hidePageHeader) drawPageHeader(ctx, page);
+
     // 2b. Interactive PDF link/tab hotspot indicators (subtle overlay when toggled or hovered)
     if (page.pdfLinks && page.pdfLinks.length > 0) {
       this.renderPdfLinkHotspots(ctx, page, overlay?.showPdfLinkOverlays ?? false, overlay?.hoveredPdfLinkId ?? null);
     }
 
     // 3. Query only strokes intersecting the visible viewport
-    const visibleStrokes = this.strokeIndex.query(visibleWorldBounds);
+    const hidden = overlay?.hiddenStrokeIds;
+    const visibleStrokes = hidden && hidden.size > 0
+      ? this.strokeIndex.query(visibleWorldBounds).filter((s) => !hidden.has(s.id))
+      : this.strokeIndex.query(visibleWorldBounds);
 
     // Maintain deterministic draw order while separating under-ink highlighters from ink
     const orderMap = new Map<string, number>();
@@ -158,6 +172,7 @@ export class PageRenderer {
 
     for (const el of sortedEls) {
       if (el.type === "pdf-annotation" && el.annotationKind === "highlight") continue;
+      if (overlay?.skipElementId && el.id === overlay.skipElementId) continue;
       this.renderElement(ctx, el, overlay?.imageCache);
     }
 
@@ -220,6 +235,19 @@ export class PageRenderer {
     stroke: Stroke,
     playback?: RenderOverlayState["audioPlayback"],
   ): void {
+    if (playback?.replay && stroke.audioId === playback.audioId) {
+      const start = stroke.audioStartMs ?? 0;
+      const end = stroke.audioEndMs ?? start;
+      if (playback.currentTimeMs < start) return; // not written yet
+      if (playback.currentTimeMs >= end) {
+        this.brushEngine.renderStroke(ctx, stroke);
+        return;
+      }
+      // Being written right now: only the points laid down so far
+      const pts = stroke.points.filter((p) => (p.audioTimeMs ?? start) <= playback.currentTimeMs);
+      if (pts.length > 0) this.brushEngine.renderStroke(ctx, { ...stroke, points: pts });
+      return;
+    }
     if (!playback || !playback.isPlaying || stroke.audioId !== playback.audioId) {
       this.brushEngine.renderStroke(ctx, stroke);
       return;

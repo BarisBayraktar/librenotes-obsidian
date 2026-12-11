@@ -15,6 +15,14 @@ import type {
   WikilinkElement,
 } from "../types/elements";
 import { escapeYamlString } from "../utils/sanitize";
+import { paragraphsToMarkdown } from "../canvas/MarkdownRich";
+import { getParagraphs } from "../canvas/RichText";
+import {
+  collectRegionText,
+  formatClock,
+  markersOfKind,
+  MARKER_KINDS,
+} from "../lecture/LectureModel";
 
 /**
  * Generates the Obsidian-native `<Notebook>.note.md` companion file.
@@ -65,6 +73,7 @@ export function renderNotebookMarkdown(
     `pages: ${meta.pageOrder.length}`,
     `favorite: ${meta.isFavorite ? "true" : "false"}`,
     `cover: ${escapeYamlString(meta.cover.style)}`,
+    ...lectureFrontmatter(meta),
     `created: ${escapeYamlString(new Date(meta.createdAt).toISOString())}`,
     `updated: ${escapeYamlString(new Date(meta.updatedAt).toISOString())}`,
     "tags:",
@@ -78,6 +87,8 @@ export function renderNotebookMarkdown(
     `> **LibreNotes Notebook** · ${meta.pageOrder.length} page${meta.pageOrder.length === 1 ? "" : "s"} · Mode: \`${meta.pageMode}\` · Open in LibreNotes to draw & annotate.`,
     "",
   ];
+
+  if (meta.lecture) lines.push(...renderLectureSections(meta, pages, index));
 
   // Bookmarks summary
   const bookmarked = pages.filter((p) => p.bookmark);
@@ -116,7 +127,8 @@ export function renderNotebookMarkdown(
   lines.push("## Pages", "");
   for (const page of pages) {
     const bookmarkLabel = page.bookmark ? ` — ${page.bookmark.title}` : "";
-    lines.push(`### Page ${page.pageNumber}${bookmarkLabel} ^page-${page.pageNumber}`, "");
+    const titleLabel = page.title?.trim() ? ` — ${page.title.trim()}` : "";
+    lines.push(`### Page ${page.pageNumber}${titleLabel}${bookmarkLabel} ^page-${page.pageNumber}`, "");
 
     const textEls = page.elements.filter((e): e is TextElement => e.type === "text");
     const stickyEls = page.elements.filter((e): e is StickyNoteElement => e.type === "sticky-note");
@@ -130,6 +142,11 @@ export function renderNotebookMarkdown(
     for (const t of textEls) {
       if (t.latex) {
         lines.push(`$$${t.latex}$$`, "");
+      } else if (t.paragraphs && t.paragraphs.length > 0) {
+        // Rich boxes come back out as real Markdown (headings, **bold**, lists, tasks, quotes…)
+        // Headings sit under the "### Page N" heading, so they start at ####
+        const md = paragraphsToMarkdown(getParagraphs(t), 3).trim();
+        if (md) lines.push(md, "");
       } else if (t.content.trim()) {
         lines.push(t.content.trim(), "");
       }
@@ -210,4 +227,67 @@ export function isLibreNotesMarkdown(content: string): { isNotebook: boolean; no
   if (!isNb) return { isNotebook: false };
   const idMatch = fm.match(/^librenotes-id:\s*"?([^"\r\n]+)"?\s*$/m);
   return { isNotebook: true, notebookId: idMatch?.[1] };
+}
+
+function lectureFrontmatter(meta: NotebookMetadata): string[] {
+  const l = meta.lecture;
+  if (!l) return [];
+  return [
+    "type: lecture",
+    `course: ${escapeYamlString(l.course)}`,
+    ...(l.number ? [`lecture: ${l.number}`] : []),
+    `date: ${escapeYamlString(l.date)}`,
+    `topic: ${escapeYamlString(l.topic)}`,
+    `lecture-mode: ${escapeYamlString(l.mode)}`,
+    ...MARKER_KINDS.filter((k) => k.kind !== "understand").map(
+      (k) => `${k.kind}-markers: ${markersOfKind(l, k.kind).length}`,
+    ),
+  ];
+}
+
+/**
+ * Lecture sections: what you wrote in the template's Key ideas / Questions / Summary boxes
+ * (recognised handwriting) plus every quick marker with its time, so Obsidian search can answer
+ * "everything marked Exam in PHY 310" (`course: "PHY 310"` + `## Exam`).
+ */
+function renderLectureSections(
+  meta: NotebookMetadata,
+  pages: readonly PageData[],
+  index?: HandwritingIndex,
+): string[] {
+  const l = meta.lecture!;
+  const out: string[] = [];
+  const boxes = collectRegionText(pages, index?.pages);
+  const pageNo = new Map(pages.map((p) => [p.id, p.pageNumber]));
+  const audioTitle = new Map(meta.audioRecordings.map((r) => [r.id, r.title]));
+
+  const markerLine = (m: (typeof l.markers)[number]): string => {
+    const where: string[] = [];
+    if (m.timeMs !== undefined) where.push(`${formatClock(m.timeMs)}${m.audioId && audioTitle.get(m.audioId) ? ` in ${audioTitle.get(m.audioId)}` : ""}`);
+    const n = pageNo.get(m.pageId);
+    if (n) where.push(`[[#^page-${n}|page ${n}]]`);
+    const text = m.note?.trim() || "(no note yet)";
+    const tick = m.kind === "question" || m.kind === "review" ? (m.done ? "[x] " : "[ ] ") : "";
+    return `- ${tick}${text}${where.length ? ` — ${where.join(", ")}` : ""}`;
+  };
+
+  const section = (heading: string, handwritten: string[], kinds: (typeof MARKER_KINDS)[number]["kind"][]): void => {
+    const marked = kinds.flatMap((k) => markersOfKind(l, k));
+    if (handwritten.length === 0 && marked.length === 0) return;
+    out.push(`## ${heading}`, "");
+    for (const t of handwritten) out.push(`- ${t.replace(/\n+/g, " ")}`);
+    for (const m of marked) out.push(markerLine(m));
+    out.push("");
+  };
+
+  section("Key ideas", boxes.keyIdeas, ["important"]);
+  section("Questions", boxes.questions, ["question"]);
+  section("Exam", [], ["exam"]);
+  section("To review", [], ["review"]);
+  section("Examples", [], ["example"]);
+  section("Understood", [], ["understand"]);
+  if (boxes.summary.length > 0) {
+    out.push("## Summary", "", boxes.summary.join(" ").replace(/\s+/g, " "), "");
+  }
+  return out;
 }

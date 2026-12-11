@@ -306,7 +306,7 @@ export class ImportFileModal extends Modal {
 
     rightCol.createDiv({
       cls: "ln-import-apps-note ln-import-tested-note",
-      text: "Tested on real notebooks: Noteshelf. The other formats are not tested on real notebooks yet, so check the result after importing and report anything that's missing.",
+      text: "Tested on real notebooks: Noteshelf and OneNote. The other formats are not tested on real notebooks yet, so check the result after importing and report anything that's missing.",
     });
 
     rightCol.createDiv({

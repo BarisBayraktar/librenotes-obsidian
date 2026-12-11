@@ -7,7 +7,12 @@
 import {
   FORMAT_VERSION,
   STANDARD_PAGE_SIZES,
+  type LectureInfo,
+  type LectureMarker,
+  type LectureMarkerKind,
+  type LectureMode,
   type NotebookMetadata,
+  type SlideLayout,
   type PageData,
   type PageTemplateConfig,
   type PdfLinkAction,
@@ -307,6 +312,7 @@ export function serializePageData(page: PageData): string {
     strokes: page.strokes,
     elements: page.elements,
     ...(page.bookmark ? { bookmark: page.bookmark } : {}),
+    ...(typeof page.title === "string" ? { title: page.title } : {}),
     createdAt: page.createdAt,
     updatedAt: page.updatedAt,
   };
@@ -451,6 +457,8 @@ export function parsePageData(
       createdAt: asFiniteNumber(record.bookmark.createdAt, now),
     };
   }
+
+  if (typeof record.title === "string") page.title = record.title.slice(0, 500);
 
   return {
     data: page,
@@ -610,6 +618,8 @@ export function parseNotebookMetadata(
     lastOpenedAt: asFiniteNumber(rec.lastOpenedAt, now),
     lastPageId: typeof rec.lastPageId === "string" ? rec.lastPageId : undefined,
   };
+  const lecture = sanitizeLectureInfo(rec.lecture);
+  if (lecture) meta.lecture = lecture;
 
   return {
     data: meta,
@@ -617,5 +627,51 @@ export function parseNotebookMetadata(
     recovered,
     warnings,
     checksumValid: true,
+  };
+}
+
+const LECTURE_MODES = new Set(["live", "slides", "study", "instructor"]);
+const SLIDE_LAYOUTS = new Set(["annotate", "side", "interleaved"]);
+const MARKER_KINDS = new Set(["important", "question", "exam", "understand", "review", "example"]);
+
+/** Validates the optional `lecture` block of notebook.json; drops anything malformed. */
+export function sanitizeLectureInfo(raw: unknown): LectureInfo | undefined {
+  if (!isRecord(raw)) return undefined;
+  const str = (v: unknown, max = 300): string => (typeof v === "string" ? v.trim().slice(0, max) : "");
+  const markers: LectureMarker[] = [];
+  if (Array.isArray(raw.markers)) {
+    for (const m of raw.markers) {
+      if (!isRecord(m) || typeof m.kind !== "string" || !MARKER_KINDS.has(m.kind)) continue;
+      markers.push({
+        id: str(m.id, 64) || generateId("mk"),
+        kind: m.kind as LectureMarkerKind,
+        pageId: str(m.pageId, 64),
+        ...(str(m.audioId, 64) ? { audioId: str(m.audioId, 64) } : {}),
+        ...(typeof m.timeMs === "number" && Number.isFinite(m.timeMs) && m.timeMs >= 0 ? { timeMs: Math.round(m.timeMs) } : {}),
+        ...(str(m.note, 2000) ? { note: str(m.note, 2000) } : {}),
+        ...(m.done === true ? { done: true } : {}),
+        createdAt: asFiniteNumber(m.createdAt, Date.now()),
+      });
+    }
+  }
+  const notes: Record<string, string> = {};
+  if (isRecord(raw.presenterNotes)) {
+    for (const [k, v] of Object.entries(raw.presenterNotes)) {
+      if (typeof v === "string" && v.trim()) notes[k] = v.slice(0, 20000);
+    }
+  }
+  const date = str(raw.date, 10);
+  const num = typeof raw.number === "number" && Number.isFinite(raw.number) && raw.number > 0 ? Math.round(raw.number) : undefined;
+  return {
+    course: str(raw.course, 120),
+    ...(num ? { number: num } : {}),
+    date: /^\d{4}-\d{2}-\d{2}$/.test(date) ? date : new Date().toISOString().slice(0, 10),
+    topic: str(raw.topic, 300),
+    mode: (typeof raw.mode === "string" && LECTURE_MODES.has(raw.mode) ? raw.mode : "live") as LectureMode,
+    ...(typeof raw.slideLayout === "string" && SLIDE_LAYOUTS.has(raw.slideLayout) ? { slideLayout: raw.slideLayout as SlideLayout } : {}),
+    ...(typeof raw.color === "string" ? { color: sanitizeHexColor(raw.color, "#8b5cf6") } : {}),
+    markers,
+    ...(Object.keys(notes).length ? { presenterNotes: notes } : {}),
+    ...(typeof raw.finishedAt === "number" && Number.isFinite(raw.finishedAt) ? { finishedAt: raw.finishedAt } : {}),
   };
 }

@@ -6,6 +6,7 @@
 
 import { linePaper, plannerPaper } from "./PlannerLayout";
 import type { PageTemplateConfig, PaperTint, TemplateKind } from "../types/notebook";
+import { lectureTemplateRegions } from "../lecture/LectureModel";
 
 export interface PaperPalette {
   background: string;
@@ -59,6 +60,7 @@ export const TEMPLATE_CATALOG: TemplateMetadata[] = [
   { kind: "ruled-narrow", name: "Narrow Ruled", category: "Basic", description: "Compact 18pt lined paper" },
   { kind: "ruled-college", name: "College Ruled", category: "Basic", description: "Classic 24pt lined paper with margin" },
   { kind: "ruled-wide", name: "Wide Ruled", category: "Basic", description: "Spacious 32pt lined paper" },
+  { kind: "lecture", name: "Lecture", category: "Academic / STEM", description: "Header, notes, Key ideas | Questions boxes and a summary; boxes feed the lecture's Markdown note" },
   { kind: "cornell", name: "Cornell Notes", category: "Academic / STEM", description: "Cue column, main notes, and summary footer" },
   { kind: "grid-5mm", name: "5mm Graph Grid", category: "Academic / STEM", description: "Standard scientific graph grid" },
   { kind: "grid-10mm", name: "10mm Grid", category: "Academic / STEM", description: "Larger squares for equations and sketches" },
@@ -144,6 +146,40 @@ export function renderPageTemplate(
         ctx.moveTo(marginX, 0);
         ctx.lineTo(marginX, height);
         ctx.stroke();
+      }
+      break;
+    }
+
+    case "lecture": {
+      const regions = lectureTemplateRegions(width, height);
+      const notes = regions.find((r) => r.id === "notes")!;
+      // Ruled writing lines in the notes area and the three boxes
+      ctx.beginPath();
+      for (const r of regions) {
+        if (r.id === "header") continue;
+        const top = r.id === "notes" ? r.y + spacing : r.y + 22 + spacing * 0.6;
+        for (let y = top; y < r.y + r.height - 6; y += spacing) {
+          ctx.moveTo(r.x + 8, y);
+          ctx.lineTo(r.x + r.width - 8, y);
+        }
+      }
+      ctx.stroke();
+
+      ctx.strokeStyle = palette.accentLine;
+      ctx.lineWidth = 1.25;
+      ctx.beginPath();
+      ctx.moveTo(notes.x, notes.y);
+      ctx.lineTo(notes.x + notes.width, notes.y);
+      ctx.stroke();
+      for (const r of regions) {
+        if (r.id === "header" || r.id === "notes") continue;
+        ctx.strokeRect(r.x, r.y, r.width, r.height);
+      }
+
+      ctx.fillStyle = palette.subtleText;
+      ctx.font = "600 9px sans-serif";
+      for (const r of regions) {
+        if (r.label && r.id !== "notes") ctx.fillText(r.label, r.x + 8, r.y + 14);
       }
       break;
     }
@@ -506,6 +542,7 @@ function defaultSpacing(kind: TemplateKind): number {
       return 32;
     case "ruled-college":
     case "cornell":
+    case "lecture":
     default:
       return 24;
   }

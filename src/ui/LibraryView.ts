@@ -529,6 +529,13 @@ export class LibraryView extends ItemView {
       });
     }
 
+    const tipsBtn = controls.createEl("button", {
+      cls: "ln-ghost-icon-btn",
+      attr: { type: "button", title: "Tips & shortcuts", "aria-label": "Tips & shortcuts" },
+    });
+    appendIcon(tipsBtn, "lightbulb", 18);
+    tipsBtn.addEventListener("click", () => void this.plugin.openTipsView());
+
     // Settings gear button right next to "+ New"
     const settingsBtn = controls.createEl("button", {
       cls: "ln-ghost-icon-btn",

@@ -28,6 +28,7 @@ import { formatLatexForCanvas } from "../tools/ScientificCalculator";
 import { generateCoverSvg, getCoverCatalogItem } from "../ui/CoverArt";
 import { computeChecksum } from "../utils/checksum";
 import { mulberry32 } from "../utils/math";
+import { PAGE_HEADER } from "../canvas/PageHeader";
 import { joinVaultPath, sanitizeLinkUri } from "../utils/sanitize";
 
 export interface PdfExportOptions {
@@ -115,6 +116,22 @@ export class PdfExporter {
 
       const h = pdfPage.getHeight();
       const flipY = (y: number) => h - y;
+
+      // 1b. OneNote-style page title
+      if (typeof page.title === "string") {
+        const dark = page.template.paperTint === "dark" || page.template.paperTint === "blueprint";
+        const title = toWinAnsiSafe(page.title.trim());
+        const titleBase = PAGE_HEADER.top + PAGE_HEADER.titleSize * 1.05;
+        if (title) {
+          pdfPage.drawText(title, {
+            x: PAGE_HEADER.x,
+            y: flipY(titleBase),
+            size: PAGE_HEADER.titleSize,
+            font: boldFont,
+            color: hexToPdfRgb(dark ? "#f1f5f9" : "#111827"),
+          });
+        }
+      }
 
       // 2. Under-ink highlighters first
       for (const stroke of page.strokes) {

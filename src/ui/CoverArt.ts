@@ -106,7 +106,7 @@ export const COVER_CATALOG: CoverCatalogItem[] = [
   { style: "composition-midnight", label: "Midnight Navy Comp.", category: "Composition", bg: "#1e325c", spine: "#101d3b", accent: "#ffffff", lightText: false },
 
   // ─── Marble Wrap-Label Pack (Organic Speckled Marble + Flush-Right Paper Label) ──
-  { style: "marble-coral", label: "Coral Marble", category: "Marble", bg: "#d18074", spine: "#ba6d61", accent: "#f4f2ee", lightText: false },
+  { style: "marble-coral", label: "Coral Marble", category: "Marble", bg: "#d6806f", spine: "#c07a73", accent: "#f4f2ee", lightText: false },
   { style: "marble-obsidian", label: "Classic Black Marble", category: "Marble", bg: "#26282e", spine: "#14161a", accent: "#f4f2ee", lightText: false },
   { style: "marble-sage", label: "Sage Marble", category: "Marble", bg: "#739482", spine: "#587867", accent: "#f4f2ee", lightText: false },
   { style: "marble-cobalt", label: "Cobalt Marble", category: "Marble", bg: "#4a73b8", spine: "#355894", accent: "#f4f2ee", lightText: false },
@@ -424,17 +424,11 @@ export function generateCoverSvg(cover: NotebookCover, title?: string): string {
     case "marble-rose":
     case "marble-navy":
       art = `
-        <defs>
-          ${marbleWrapPatternDef(`${uid}mb`)}
-          <pattern id="${uid}paper" width="6" height="6" patternUnits="userSpaceOnUse">
-            <path d="M0 3 H6 M3 0 V6" stroke="#000000" stroke-opacity="0.035" stroke-width="0.6"/>
-          </pattern>
-        </defs>
+        <defs>${marbleCompositionFilters(uid)}</defs>
         <rect width="180" height="240" fill="${bg}"/>
-        <rect x="16" y="0" width="164" height="240" fill="url(#${uid}mb)"/>
-        <rect x="55" y="55" width="125" height="88" fill="#000000" fill-opacity="0.06"/>
-        <rect x="56" y="54" width="124" height="88" fill="#f3f2ef"/>
-        <rect x="56" y="54" width="124" height="88" fill="url(#${uid}paper)"/>
+        <rect x="18.5" y="0" width="161.5" height="240" filter="url(#${uid}mb)"/>
+        <rect x="56" y="54.5" width="124" height="87.5" fill="#f1f1ef"/>
+        <rect x="56" y="54.5" width="124" height="87.5" filter="url(#${uid}linen)"/>
       `;
       break;
 
@@ -679,7 +673,9 @@ export function generateCoverSvg(cover: NotebookCover, title?: string): string {
 
   const bindingMarkup = isSpiralCover
     ? spiralBindingSvg()
-    : `<rect x="0" y="0" width="16" height="240" fill="${spine}"/>
+    : isMarbleWrap
+      ? `<rect x="0" y="0" width="16.4" height="240" fill="${spine}"/>`
+      : `<rect x="0" y="0" width="16" height="240" fill="${spine}"/>
     <line x1="16" y1="0" x2="16" y2="240" stroke="#000000" stroke-opacity="0.22" stroke-width="1.5"/>`;
 
   return `<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" viewBox="0 0 180 240" width="180" height="240">
@@ -689,54 +685,20 @@ export function generateCoverSvg(cover: NotebookCover, title?: string): string {
   </svg>`;
 }
 
-function marbleWrapPatternDef(patternId: string): string {
-  return `<pattern id="${patternId}" width="44" height="44" patternUnits="userSpaceOnUse">
-    <g fill="#f7f5f2" fill-opacity="0.9">
-      <path d="M2 5 C4 2 8 3 9 6 C10 8 7 11 5 9 C3 8 1 7 2 5 Z"/>
-      <path d="M15 2 C18 1 22 4 20 7 C18 9 16 7 14 9 C12 10 11 6 13 4 Z"/>
-      <path d="M28 4 C31 2 35 3 34 7 C33 10 37 11 35 14 C32 15 30 11 28 9 C26 7 26 5 28 4 Z"/>
-      <path d="M40 2 C43 3 44 8 41 10 C38 11 38 6 40 2 Z"/>
-      <path d="M4 16 C7 13 11 15 12 18 C13 21 9 22 7 20 C5 19 2 18 4 16 Z"/>
-      <path d="M19 14 C22 12 26 15 24 19 C22 22 18 23 17 20 C16 17 17 15 19 14 Z"/>
-      <path d="M31 18 C34 17 38 19 37 23 C36 25 33 24 31 26 C29 27 28 21 31 18 Z"/>
-      <path d="M1 27 C4 25 8 27 7 31 C6 33 3 32 1 30 Z"/>
-      <path d="M12 26 C15 24 19 27 18 31 C17 34 21 35 19 38 C16 39 14 35 12 32 C10 30 10 28 12 26 Z"/>
-      <path d="M24 28 C27 26 30 29 28 33 C26 35 23 34 22 31 Z"/>
-      <path d="M35 29 C38 27 43 29 42 33 C41 36 37 37 35 34 C33 32 33 30 35 29 Z"/>
-      <path d="M5 37 C8 35 12 37 11 41 C10 43 6 42 4 40 Z"/>
-      <path d="M23 38 C26 36 31 38 30 42 C29 44 25 43 23 41 Z"/>
-      <path d="M37 39 C40 38 43 40 42 43 C40 44 36 42 37 39 Z"/>
-    </g>
-    <g fill="none" stroke="#f7f5f2" stroke-opacity="0.88" stroke-width="1.65" stroke-linecap="round">
-      <path d="M11 11 Q14 13 12 16"/>
-      <path d="M24 9 Q27 12 25 15"/>
-      <path d="M39 14 Q42 17 39 20"/>
-      <path d="M3 22 Q7 24 5 26"/>
-      <path d="M16 22 Q20 24 22 21"/>
-      <path d="M29 14 Q32 16 34 15"/>
-      <path d="M9 34 Q11 36 8 38"/>
-      <path d="M21 35 Q24 37 27 35"/>
-      <path d="M33 36 Q35 39 32 41"/>
-      <path d="M40 24 Q43 26 41 28"/>
-      <path d="M1 12 Q4 11 6 13"/>
-      <path d="M19 41 Q21 43 18 44"/>
-    </g>
-    <g fill="#f7f5f2" fill-opacity="0.85">
-      <circle cx="10" cy="3" r="1.1"/>
-      <circle cx="24" cy="4" r="1.2"/>
-      <circle cx="37" cy="6" r="1"/>
-      <circle cx="16" cy="12" r="1.1"/>
-      <circle cx="2" cy="20" r="1.2"/>
-      <circle cx="28" cy="22" r="1.1"/>
-      <circle cx="42" cy="18" r="1"/>
-      <circle cx="9" cy="24" r="1.1"/>
-      <circle cx="21" cy="27" r="1"/>
-      <circle cx="33" cy="28" r="1.2"/>
-      <circle cx="3" cy="35" r="1.1"/>
-      <circle cx="15" cy="41" r="1.2"/>
-      <circle cx="35" cy="42" r="1"/>
-    </g>
-  </pattern>`;
+/**
+ * Composition-notebook marble: dense, smooth, worm-like white speckles on the cover colour
+ * (thresholded noise band), plus a faint linen weave for the white label.
+ */
+function marbleCompositionFilters(uid: string): string {
+  return `<filter id="${uid}mb" filterUnits="userSpaceOnUse" x="18.5" y="0" width="161.5" height="240" color-interpolation-filters="sRGB">
+      <feTurbulence type="fractalNoise" baseFrequency="0.30" numOctaves="2" seed="7" result="n"/>
+      <feColorMatrix in="n" type="matrix" values="0 0 0 0 0.97  0 0 0 0 0.96  0 0 0 0 0.95  1 0 0 0 0"/>
+      <feComponentTransfer><feFuncA type="discrete" tableValues="0 0 0 0 0 0 0 1 1 0 0 0 0 0 0 0"/></feComponentTransfer>
+    </filter>
+    <filter id="${uid}linen" filterUnits="userSpaceOnUse" x="56" y="54.5" width="124" height="87.5" color-interpolation-filters="sRGB">
+      <feTurbulence type="fractalNoise" baseFrequency="1.6 1.1" numOctaves="2" seed="3"/>
+      <feColorMatrix type="matrix" values="0 0 0 0 0  0 0 0 0 0  0 0 0 0 0  0 0 0 0.06 0"/>
+    </filter>`;
 }
 
 function starfieldSvg(color: string, count: number): string {

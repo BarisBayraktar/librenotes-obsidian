@@ -92,6 +92,8 @@ export interface TextElement extends BaseElement {
   isMarkdown?: boolean;
   /** Optional LaTeX representation if converted from math ink */
   latex?: string;
+  /** OneNote-style container: width follows the text (up to the page edge) until resized by hand */
+  autoWidth?: boolean;
 }
 
 export interface ImageElement extends BaseElement {
