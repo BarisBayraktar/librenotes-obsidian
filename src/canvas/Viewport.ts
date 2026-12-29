@@ -102,6 +102,17 @@ export class Viewport {
     this.offsetY = Math.max(marginPx, (viewportHeight - pageHeight * this.zoom) * 0.5);
   }
 
+  /** Centres a world-space box in the viewport, zooming so all of it is visible (at most 200%). */
+  fitToBounds(box: BoundingBox, viewportWidth: number, viewportHeight: number, marginPx = 36): void {
+    const w = Math.max(1, box.maxX - box.minX);
+    const h = Math.max(1, box.maxY - box.minY);
+    const availW = Math.max(100, viewportWidth - marginPx * 2);
+    const availH = Math.max(100, viewportHeight - marginPx * 2);
+    this.zoom = clamp(Math.min(availW / w, availH / h), this.minZoom, 2);
+    this.offsetX = viewportWidth * 0.5 - (box.minX + w * 0.5) * this.zoom;
+    this.offsetY = viewportHeight * 0.5 - (box.minY + h * 0.5) * this.zoom;
+  }
+
   snapshot(): ViewportState {
     return {
       offsetX: this.offsetX,

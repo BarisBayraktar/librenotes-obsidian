@@ -15,7 +15,7 @@ import { SearchEngine } from "./search/SearchEngine";
 import { ObsidianIntegration } from "./obsidian/ObsidianIntegration";
 import { LibreNotesSettingTab } from "./obsidian/SettingsTab";
 import { LibraryView, VIEW_TYPE_LIBRENOTES_LIBRARY } from "./ui/LibraryView";
-import { CanvasView, VIEW_TYPE_LIBRENOTES_CANVAS } from "./ui/CanvasView";
+import { CanvasView, VIEW_TYPE_LIBRENOTES_CANVAS, type CanvasCommand } from "./ui/CanvasView";
 import { SidebarView, VIEW_TYPE_LIBRENOTES_SIDEBAR } from "./ui/SidebarView";
 import { TipsView, VIEW_TYPE_LIBRENOTES_TIPS } from "./ui/TipsView";
 import { CreateNotebookModal, ImportFileModal } from "./ui/Modals";
@@ -177,6 +177,8 @@ export default class LibreNotesPlugin extends Plugin {
       },
     });
 
+    this.registerCanvasCommands();
+
     this.addSettingTab(new LibreNotesSettingTab(this.app, this));
 
     // Index existing notebooks & pin LibreNotes shortcut in Left Sidebar once layout is ready
@@ -184,6 +186,54 @@ export default class LibreNotesPlugin extends Plugin {
       void this.activateSidebarView(false);
       void this.rebuildVaultSearchIndex();
     });
+  }
+
+  /**
+   * Notebook actions for the command palette, each of which can be given its own hotkey.
+   * They only show up while a notebook page is the active view.
+   */
+  private registerCanvasCommands(): void {
+    const commands: [id: string, name: string, command: CanvasCommand][] = [
+      ["tool-pen", "Tool: pen", { kind: "tool", tool: "pen" }],
+      ["tool-highlighter", "Tool: highlighter", { kind: "tool", tool: "highlighter" }],
+      ["tool-eraser", "Tool: eraser", { kind: "tool", tool: "eraser" }],
+      ["tool-lasso", "Tool: lasso", { kind: "tool", tool: "lasso" }],
+      ["tool-shape", "Tool: shapes", { kind: "tool", tool: "shape" }],
+      ["tool-text", "Tool: text", { kind: "tool", tool: "text" }],
+      ["tool-pdf-text", "Tool: select PDF text", { kind: "tool", tool: "pdf-text" }],
+      ["tool-add-space", "Tool: add space", { kind: "tool", tool: "add-space" }],
+      ["tool-laser", "Tool: laser pointer", { kind: "tool", tool: "laser" }],
+      ["tool-pan", "Tool: pan", { kind: "tool", tool: "pan" }],
+      ["tool-snip", "Tool: snip part of the page to a picture", { kind: "tool", tool: "snip" }],
+      ["ink-next-color", "Ink color: next", { kind: "next-color" }],
+      ["ink-next-size", "Ink size: next", { kind: "next-size" }],
+      ["ink-undo", "Undo", { kind: "undo" }],
+      ["ink-redo", "Redo", { kind: "redo" }],
+      ["selection-copy", "Selection: copy", { kind: "copy" }],
+      ["selection-cut", "Selection: cut", { kind: "cut" }],
+      ["selection-paste", "Selection: paste", { kind: "paste" }],
+      ["selection-snip", "Selection: snip to a picture", { kind: "snip-selection" }],
+      ["fit-ink", "Zoom to fit everything written", { kind: "fit-ink" }],
+      ["clear-page-ink", "Delete all ink on this page", { kind: "clear-ink" }],
+    ];
+    for (const slot of [1, 2, 3, 4]) {
+      commands.push([`pen-preset-${slot}`, `Pen preset ${slot}`, { kind: "preset", highlighter: false, slot }]);
+    }
+    for (const slot of [1, 2, 3, 4]) {
+      commands.push([
+        `highlighter-preset-${slot}`,
+        `Highlighter preset ${slot}`,
+        { kind: "preset", highlighter: true, slot },
+      ]);
+    }
+    for (const [id, name, command] of commands) {
+      this.addCommand({
+        id,
+        name,
+        checkCallback: (checking) =>
+          this.app.workspace.getActiveViewOfType(CanvasView)?.runCommand(command, checking) ?? false,
+      });
+    }
   }
 
   async activateSidebarView(reveal = true): Promise<void> {

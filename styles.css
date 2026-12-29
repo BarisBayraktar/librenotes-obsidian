@@ -7159,3 +7159,26 @@ textarea.ln-presenter-notes-text {
     grid-template-columns: minmax(0, 1fr);
   }
 }
+
+/* ─── Bar shown next to selected PDF text ──────────────────────────────────── */
+.ln-pdf-text-bar {
+  position: absolute;
+  z-index: 30;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  max-width: calc(100% - 16px);
+  flex-wrap: wrap;
+  padding: 6px 8px;
+  border: 1px solid var(--background-modifier-border);
+  border-radius: 10px;
+  background: var(--background-primary);
+  box-shadow: var(--shadow-s);
+}
+
+.ln-pdf-text-bar .ln-lasso-hl-dot {
+  width: 22px;
+  height: 22px;
+  min-width: 22px;
+  cursor: pointer;
+}

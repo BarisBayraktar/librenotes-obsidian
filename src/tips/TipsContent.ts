@@ -106,7 +106,7 @@ export const TIP_SECTIONS: TipSection[] = [
       {
         id: "pen-shapes",
         title: "Hold to snap a shape",
-        body: "Draw a rough line, arrow, circle, ellipse, rectangle, triangle or polygon and keep the pen still at the end: it snaps into a clean shape. Turn this off in Settings → Hold-to-snap geometric shapes if you prefer free drawing.",
+        body: "Draw a rough line, arrow, circle, ellipse, triangle, rectangle, pentagon, hexagon, octagon or star and keep the pen still at the end: it snaps into a clean shape. Do not lift yet: moving the pen now resizes and turns the shape (or swings the end of a line). Turn this off in Settings → Hold-to-snap geometric shapes if you prefer free drawing.",
         level: "everyday",
       },
       {
@@ -184,9 +184,28 @@ export const TIP_SECTIONS: TipSection[] = [
       {
         id: "tool-lasso-actions",
         title: "What a selection can do",
-        body: "The selection bar rotates (+15°), resizes (Larger/Smaller), duplicates, groups, recolours, highlights, saves the selection as a stamp, deletes, and converts handwriting into → Markdown, → LaTeX, → [[Link]], → Heading or → #Tag.",
-        keys: ["Ctrl+C", "Ctrl+V", "Delete"],
+        body: "The selection bar copies, cuts, pastes, snips to a picture, rotates (+15°), resizes (Larger/Smaller), duplicates, groups, recolours, highlights, saves the selection as a stamp, deletes, and converts handwriting into → Markdown, → LaTeX, → [[Link]], → Heading or → #Tag.",
+        keys: ["Ctrl+C", "Ctrl+X", "Ctrl+V", "Delete"],
         level: "everyday",
+      },
+      {
+        id: "tool-lasso-paste",
+        title: "Paste ink into another notebook",
+        body: "Copied ink stays on the LibreNotes clipboard, so you can paste it on another page, in another tab or in another notebook. Pictures in the selection are copied into the notebook you paste into; links to a recording stay behind.",
+        keys: ["Ctrl+C", "Ctrl+V"],
+        level: "everyday",
+      },
+      {
+        id: "tool-snip",
+        title: "Snip part of a page into a note",
+        body: "Page options → Snip, then drag a box around a diagram, a derivation or part of a PDF. It is saved as a PNG in the notebook's attachments and an embed link is copied, ready to paste into any Markdown note. “Snip” in the selection bar does the same for lassoed ink.",
+        level: "everyday",
+      },
+      {
+        id: "tool-hotkeys",
+        title: "Give any tool or pen its own hotkey",
+        body: "With a notebook open, the command palette lists every tool, pen presets 1–4, highlighter presets 1–4, next ink color, next ink size, zoom to fit and more. Assign keys to them in Settings → Hotkeys (search for LibreNotes); handy for tablet express keys too.",
+        level: "pro",
       },
       {
         id: "tool-ruler",
@@ -198,7 +217,7 @@ export const TIP_SECTIONS: TipSection[] = [
       {
         id: "tool-space",
         title: "Make room without moving everything by hand",
-        body: "The Add Space tool: drag down from a point to push everything below it down, or drag up to close a gap.",
+        body: "The Add Space tool: drag down from a point to push everything below it down, or drag up to close a gap. Undo puts it all back.",
         level: "pro",
       },
       {
@@ -369,6 +388,13 @@ export const TIP_SECTIONS: TipSection[] = [
         title: "Annotate any PDF",
         body: "Import a PDF (even 800+ pages) and write on its pages. Its outline, table-of-contents links, tabs and buttons keep working: tap them with a finger, click them in pan mode, or Ctrl+click with any tool.",
         keys: ["Ctrl+Click"],
+        level: "everyday",
+      },
+      {
+        id: "pdf-text",
+        title: "Copy or highlight the PDF's own text",
+        body: "On a PDF page, pick Select PDF text in the toolbar and drag across the words with the pen or mouse (or tap one word). A small bar lets you copy, highlight in five colors, underline or strike out; select marked text again to remove the mark. Scanned pages have no text to select.",
+        keys: ["Ctrl+C"],
         level: "everyday",
       },
       {

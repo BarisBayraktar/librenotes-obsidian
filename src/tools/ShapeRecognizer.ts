@@ -7,6 +7,7 @@
 import type { BoundingBox, Point2D, Stroke } from "../types/ink";
 import type { ShapeElement, ShapeKind } from "../types/elements";
 import { generateId } from "../utils/id";
+import { regularPolygon } from "./ShapeGeometry";
 import {
   computeBBox,
   dist,
@@ -14,6 +15,9 @@ import {
   polylineLength,
   resamplePolyline,
 } from "../utils/math";
+
+/** Inner radius of a classic five-pointed star, whose edges line up across the tips. */
+const STAR_INNER_RATIO = 0.382;
 
 export interface RecognizedShapeResult {
   kind: ShapeKind;
@@ -26,7 +30,8 @@ export interface RecognizedShapeResult {
  * Noteshelf/Notability-style "draw & hold to snap" auto-shape conversion.
  *
  * Recognizes: straight lines, arrows, circles, ellipses, rectangles/squares,
- * triangles, and closed polygons — plus optional grid & angle snapping.
+ * triangles, regular pentagons / hexagons / octagons, five-pointed stars (outlined or drawn
+ * in one crossing stroke), and other closed polygons — plus optional grid & angle snapping.
  */
 export class ShapeRecognizer {
   /**
@@ -122,6 +127,26 @@ export class ShapeRecognizer {
 
     const sampled = resamplePolyline(pts, 48);
 
+    // Regular polygons & stars first: a neat hexagon or octagon also passes the ellipse test
+    const regular = this.detectCrossingStar(sampled, diag) ?? this.fitRegularPolygon(pts, bbox);
+    if (regular) {
+      const box = computeBBox(regular.vertices);
+      return {
+        kind: "polygon",
+        confidence: regular.confidence,
+        element: {
+          ...base,
+          type: "shape",
+          shapeKind: "polygon",
+          x: box.minX,
+          y: box.minY,
+          width: Math.max(1, box.maxX - box.minX),
+          height: Math.max(1, box.maxY - box.minY),
+          vertices: regular.vertices.map((v) => ({ x: v.x - box.minX, y: v.y - box.minY })),
+        },
+      };
+    }
+
     // 3a. Ellipse / Circle fit
     const ellipseScore = this.scoreEllipseFit(sampled, bbox);
     // 3b. Corner detection for polygons (triangle vs rectangle)
@@ -212,6 +237,141 @@ export class ShapeRecognizer {
     }
 
     return null;
+  }
+
+  /** A star drawn the usual way: five straight lines crossing each other, turning twice around. */
+  private detectCrossingStar(
+    pts: readonly Point2D[],
+    diag: number,
+  ): { vertices: Point2D[]; confidence: number } | null {
+    let turning = 0;
+    const step = 2;
+    for (let i = step; i + step < pts.length; i++) {
+      const a = Math.atan2(pts[i].y - pts[i - step].y, pts[i].x - pts[i - step].x);
+      const b = Math.atan2(pts[i + step].y - pts[i].y, pts[i + step].x - pts[i].x);
+      turning += Math.atan2(Math.sin(b - a), Math.cos(b - a)) / step;
+    }
+    // Five 144° tips make 720°; the tip where the pen starts and stops is not counted here
+    if (Math.abs(turning) < Math.PI * 2.6 || Math.abs(turning) > Math.PI * 4.6) return null;
+
+    const tips = this.detectCorners(pts, diag);
+    if (tips.length !== 5) return null;
+    const c = {
+      x: tips.reduce((sum, p) => sum + p.x, 0) / 5,
+      y: tips.reduce((sum, p) => sum + p.y, 0) / 5,
+    };
+    const radius = tips.reduce((sum, p) => sum + dist(p, c), 0) / 5;
+    if (radius < 8) return null;
+    const angles = tips.map((p) => Math.atan2(p.y - c.y, p.x - c.x));
+    const fifth = (Math.PI * 2) / 5;
+    const phase = Math.atan2(
+      angles.reduce((sum, a) => sum + Math.sin(a * 5), 0),
+      angles.reduce((sum, a) => sum + Math.cos(a * 5), 0),
+    ) / 5;
+    const slots = new Set<number>();
+    let err = 0;
+    for (let i = 0; i < 5; i++) {
+      const slot = Math.round((angles[i] - phase) / fifth);
+      slots.add(((slot % 5) + 5) % 5);
+      err += Math.abs(angles[i] - phase - slot * fifth) + Math.abs(dist(tips[i], c) / radius - 1);
+    }
+    err /= 5;
+    if (slots.size !== 5 || err > 0.4) return null;
+    return {
+      vertices: regularPolygon(c, radius, 5, this.uprightPhase(phase, 5), STAR_INNER_RATIO),
+      confidence: Math.max(0.84, 0.97 - err * 0.3),
+    };
+  }
+
+  /**
+   * Compares the outline's distance from its centre, by angle, with ideal pentagons, hexagons,
+   * octagons and stars. Triangles, squares and ellipses compete too, so they are left alone.
+   */
+  private fitRegularPolygon(
+    pts: readonly Point2D[],
+    bbox: BoundingBox,
+  ): { vertices: Point2D[]; confidence: number } | null {
+    const outline = resamplePolyline([...pts, pts[0]], 97).slice(0, 96);
+    const center = this.areaCentroid(outline);
+    if (!center) return null;
+    const polar = outline.map((p) => ({ r: dist(p, center), a: Math.atan2(p.y - center.y, p.x - center.x) }));
+
+    const candidates: { sides: number; inner?: number; accept: boolean }[] = [
+      { sides: 3, accept: false },
+      { sides: 4, accept: false },
+      { sides: 5, accept: true },
+      { sides: 6, accept: true },
+      { sides: 8, accept: true },
+      ...[0.38, 0.46, 0.54].map((inner) => ({ sides: 5, inner, accept: true })),
+    ];
+    let best: { sides: number; inner?: number; accept: boolean; err: number; phase: number; radius: number } | null = null;
+    for (const cand of candidates) {
+      const sector = (Math.PI * 2) / cand.sides;
+      for (let k = 0; k < 30; k++) {
+        const phase = (k / 30) * sector;
+        const ideal = polar.map((q) => this.regularRadius(q.a - phase, cand.sides, cand.inner));
+        const radius = polar.reduce((sum, q, i) => sum + q.r / ideal[i], 0) / polar.length;
+        const err = polar.reduce((sum, q, i) => sum + Math.abs(q.r / radius - ideal[i]), 0) / polar.length;
+        if (!best || err < best.err) best = { ...cand, err, phase, radius };
+      }
+    }
+    if (!best || !best.accept || best.radius < 8) return null;
+
+    const cx = (bbox.minX + bbox.maxX) * 0.5;
+    const cy = (bbox.minY + bbox.maxY) * 0.5;
+    const rx = Math.max(1, (bbox.maxX - bbox.minX) * 0.5);
+    const ry = Math.max(1, (bbox.maxY - bbox.minY) * 0.5);
+    const meanR = polar.reduce((sum, q) => sum + q.r, 0) / polar.length;
+    const ellipseErr = Math.min(
+      polar.reduce((sum, q) => sum + Math.abs(q.r / meanR - 1), 0) / polar.length,
+      outline.reduce((sum, p) => sum + Math.abs(Math.hypot((p.x - cx) / rx, (p.y - cy) / ry) - 1), 0) / outline.length,
+    );
+    const limit = best.inner === undefined ? 0.045 : 0.075;
+    if (best.err > limit || best.err > ellipseErr * 0.68) return null;
+    return {
+      vertices: regularPolygon(
+        center,
+        best.radius,
+        best.sides,
+        this.uprightPhase(best.phase, best.sides),
+        best.inner === undefined ? undefined : STAR_INNER_RATIO,
+      ),
+      confidence: Math.max(0.84, 1 - best.err * 2.4),
+    };
+  }
+
+  /** Distance from the centre to the edge of a unit polygon (or star) at `angle` from a tip. */
+  private regularRadius(angle: number, sides: number, inner?: number): number {
+    const sector = (Math.PI * 2) / sides;
+    const half = sector * 0.5;
+    const t = ((angle % sector) + sector) % sector;
+    if (inner === undefined) return Math.cos(half) / Math.cos(t - half);
+    const fromTip = Math.min(t, sector - t);
+    return (inner * Math.sin(half)) / (Math.sin(fromTip) + inner * Math.sin(half - fromTip));
+  }
+
+  /** Straightens a nearly upright (or nearly flat) polygon. */
+  private uprightPhase(phase: number, sides: number): number {
+    const half = Math.PI / sides;
+    const nearest = Math.round((phase + Math.PI / 2) / half) * half - Math.PI / 2;
+    return Math.abs(phase - nearest) < 0.12 ? nearest : phase;
+  }
+
+  private areaCentroid(pts: readonly Point2D[]): Point2D | null {
+    let area = 0;
+    let x = 0;
+    let y = 0;
+    const o = pts[0];
+    for (let i = 0; i < pts.length; i++) {
+      const p = pts[i];
+      const q = pts[(i + 1) % pts.length];
+      const cross = (p.x - o.x) * (q.y - o.y) - (q.x - o.x) * (p.y - o.y);
+      area += cross;
+      x += (p.x + q.x - 2 * o.x) * cross;
+      y += (p.y + q.y - 2 * o.y) * cross;
+    }
+    if (Math.abs(area) < 1) return null;
+    return { x: o.x + x / (3 * area), y: o.y + y / (3 * area) };
   }
 
   private maxDeviationFromLine(pts: readonly Point2D[], a: Point2D, b: Point2D): number {

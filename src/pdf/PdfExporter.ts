@@ -5,6 +5,7 @@
  */
 
 import {
+  BlendMode,
   LineCapStyle,
   PDFDict,
   PDFDocument,
@@ -28,6 +29,7 @@ import { formatLatexForCanvas } from "../tools/ScientificCalculator";
 import { generateCoverSvg, getCoverCatalogItem } from "../ui/CoverArt";
 import { computeChecksum } from "../utils/checksum";
 import { mulberry32 } from "../utils/math";
+import { arrowheadPoints, rotateAround, shapeWorldVertices } from "../tools/ShapeGeometry";
 import { PAGE_HEADER } from "../canvas/PageHeader";
 import { joinVaultPath, sanitizeLinkUri } from "../utils/sanitize";
 
@@ -147,11 +149,17 @@ export class PdfExporter {
           const hasFill = el.fillColor && el.fillColor !== "transparent";
           const fillCol = hasFill ? hexToPdfRgb(el.fillColor) : undefined;
           if (el.shapeKind === "rectangle" || el.shapeKind === "rounded-rect") {
+            const corner = rotateAround(
+              { x: el.x, y: el.y + el.height },
+              { x: el.x + el.width * 0.5, y: el.y + el.height * 0.5 },
+              el.rotation || 0,
+            );
             pdfPage.drawRectangle({
-              x: el.x,
-              y: flipY(el.y + el.height),
+              x: corner.x,
+              y: flipY(corner.y),
               width: el.width,
               height: el.height,
+              rotate: degrees((-(el.rotation || 0) * 180) / Math.PI),
               borderColor: col,
               borderWidth: el.strokeWidth,
               color: fillCol,
@@ -163,18 +171,30 @@ export class PdfExporter {
               y: flipY(el.y + el.height * 0.5),
               xScale: el.width * 0.5,
               yScale: el.height * 0.5,
+              rotate: degrees((-(el.rotation || 0) * 180) / Math.PI),
               borderColor: col,
               borderWidth: el.strokeWidth,
               color: fillCol,
               opacity: el.opacity,
             });
           } else if (el.vertices && el.vertices.length >= 2) {
-            for (let i = 1; i < el.vertices.length; i++) {
-              const a = el.vertices[i - 1];
-              const b = el.vertices[i];
+            const verts = shapeWorldVertices(el);
+            const segments = verts.slice(1).map((b, i) => [verts[i], b]);
+            if (el.shapeKind === "triangle" || el.shapeKind === "polygon") {
+              segments.push([verts[verts.length - 1], verts[0]]);
+            }
+            const headSize = Math.max(8, el.strokeWidth * 3.5);
+            if (el.shapeKind === "arrow" || el.shapeKind === "double-arrow") {
+              for (const p of arrowheadPoints(verts[0], verts[1], headSize)) segments.push([verts[1], p]);
+            }
+            if (el.shapeKind === "double-arrow") {
+              for (const p of arrowheadPoints(verts[1], verts[0], headSize)) segments.push([verts[0], p]);
+            }
+            for (const [a, b] of segments) {
               pdfPage.drawLine({
-                start: { x: el.x + a.x, y: flipY(el.y + a.y) },
-                end: { x: el.x + b.x, y: flipY(el.y + b.y) },
+                start: { x: a.x, y: flipY(a.y) },
+                end: { x: b.x, y: flipY(b.y) },
+                lineCap: LineCapStyle.Round,
                 thickness: el.strokeWidth,
                 color: col,
                 opacity: el.opacity,
@@ -283,6 +303,7 @@ export class PdfExporter {
                 height: r.maxY - r.minY,
                 color: col,
                 opacity: el.opacity,
+                blendMode: BlendMode.Multiply,
               });
             } else {
               const yLine = el.annotationKind === "underline" ? r.maxY : (r.minY + r.maxY) * 0.5;

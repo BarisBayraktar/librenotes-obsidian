@@ -30,6 +30,8 @@ import { bboxIntersects } from "../utils/math";
 export interface RenderOverlayState {
   activeStroke?: Stroke | null;
   lassoPath?: readonly Point2D[];
+  /** Selected PDF text, one box per line */
+  textSelection?: readonly BoundingBox[];
   selection?: SelectionState | null;
   ruler?: RulerTool | null;
   searchHighlights?: readonly BoundingBox[];
@@ -207,6 +209,12 @@ export class PageRenderer {
     // 9. Selection marquee & transform handles
     if (overlay?.selection?.bbox) {
       this.renderSelectionBox(ctx, overlay.selection.bbox);
+    }
+    if (overlay?.textSelection && overlay.textSelection.length > 0) {
+      ctx.save();
+      ctx.fillStyle = "rgba(37, 99, 235, 0.28)";
+      for (const b of overlay.textSelection) ctx.fillRect(b.minX, b.minY, b.maxX - b.minX, b.maxY - b.minY);
+      ctx.restore();
     }
     if (overlay?.lassoPath && overlay.lassoPath.length >= 2) {
       this.renderLassoPath(ctx, overlay.lassoPath);
@@ -647,6 +655,8 @@ export class PageRenderer {
       const w = r.maxX - r.minX;
       const h = r.maxY - r.minY;
       if (el.annotationKind === "highlight") {
+        // Multiply like a real marker, so the text underneath stays black
+        ctx.globalCompositeOperation = "multiply";
         ctx.fillStyle = el.color;
         ctx.fillRect(r.minX, r.minY, w, h);
       } else if (el.annotationKind === "underline") {

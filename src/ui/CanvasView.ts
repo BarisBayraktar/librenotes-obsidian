@@ -8,7 +8,7 @@ import { ItemView, Notice, Platform, WorkspaceLeaf } from "obsidian";
 import type LibreNotesPlugin from "../main";
 import type { LoadedNotebook, NotebookHandle } from "../notebook/NotebookStore";
 import type { BrushType, EraserMode, PenPreset, Point2D, Stroke, StrokeStyle } from "../types/ink";
-import type { StickyNoteElement, TapeElement, TextElement } from "../types/elements";
+import type { ShapeElement, StickyNoteElement, TapeElement, TextElement } from "../types/elements";
 import type { PageData, PaperTint, PdfLinkAction, PdfOutlineNode, TemplateKind } from "../types/notebook";
 import type { BoundingBox } from "../types/ink";
 import { StrokeEngine } from "../ink/StrokeEngine";
@@ -20,8 +20,10 @@ import { GestureEngine } from "../canvas/GestureEngine";
 import { PageRenderer, type RenderOverlayState } from "../canvas/PageRenderer";
 import { TileRenderer } from "../canvas/TileRenderer";
 import { ShapeRecognizer } from "../tools/ShapeRecognizer";
+import { adjustSnappedShape } from "../tools/ShapeGeometry";
+import { boxFromCorners, renderSnip, snipFileName, snipRegion } from "../tools/Snip";
 import { RulerTool } from "../tools/RulerTool";
-import { LassoTool } from "../tools/LassoTool";
+import { LassoTool, type ClipboardPayload } from "../tools/LassoTool";
 import {
   TEXT_HIGHLIGHT_COLORS,
   getParagraphs,
@@ -44,6 +46,15 @@ import { SpeechTranscriber } from "../audio/SpeechTranscriber";
 import { MarkdownConverter, type ConversionTarget } from "../recognition/MarkdownConverter";
 import { PdfImporter } from "../pdf/PdfImporter";
 import { PdfAnnotator } from "../pdf/PdfAnnotator";
+import {
+  joinPieces,
+  pdfRangeRects,
+  pdfRangeText,
+  pdfWordAt,
+  selectPdfWords,
+  type PdfWord,
+  type PdfWordRange,
+} from "../pdf/PdfTextLayer";
 import {
   extractPdfMacrosFromBytes,
   hitTestPdfLinks,
@@ -70,6 +81,7 @@ import { CalculatorPanel } from "./CalculatorPanel";
 import { formatLatexForCanvas } from "../tools/ScientificCalculator";
 import { fitTextBox } from "../canvas/RichText";
 import { generateId } from "../utils/id";
+import { bboxIntersects, mergeBBoxes } from "../utils/math";
 import type { LectureMarker, LectureMarkerKind } from "../types/notebook";
 import type { RichTextParagraph } from "../types/elements";
 import {
@@ -100,10 +112,12 @@ export type ActiveTool =
   | "highlighter"
   | "eraser"
   | "lasso"
+  | "snip"
   | "shape"
   | "laser"
   | "add-space"
   | "text"
+  | "pdf-text"
   | "latex"
   | "sticky"
   | "tape"
@@ -111,6 +125,43 @@ export type ActiveTool =
   | "wikilink"
   | "audio-seek"
   | "pan";
+
+/** Actions the command palette (and any hotkey assigned there) can run on an open notebook. */
+export type CanvasCommand =
+  | { kind: "tool"; tool: ActiveTool }
+  | { kind: "preset"; highlighter: boolean; slot: number }
+  | {
+      kind:
+        | "undo"
+        | "redo"
+        | "copy"
+        | "cut"
+        | "paste"
+        | "snip-selection"
+        | "next-color"
+        | "next-size"
+        | "fit-ink"
+        | "clear-ink";
+    };
+
+const HIGHLIGHTER_COLORS = ["#fde047", "#6ee7b7", "#93c5fd", "#fda4af", "#d8b4fe", "#fdba74", "#fef08a", "#a5f3fc"];
+const PEN_SIZES = [1, 1.8, 2.4, 3.6, 5, 8];
+const HIGHLIGHTER_SIZES = [8, 12, 16, 22, 30];
+
+/** Undoes a removal: removed items return to their old stacking place, anything added since is kept. */
+function putBack<T extends { id: string }>(before: readonly T[], removed: ReadonlySet<string>, now: readonly T[]): T[] {
+  const current = new Set(now.map((item) => item.id));
+  const known = new Set(before.map((item) => item.id));
+  return [
+    ...before.filter((item) => removed.has(item.id) || current.has(item.id)),
+    ...now.filter((item) => !known.has(item.id)),
+  ];
+}
+
+interface SelectionSnapshot {
+  strokes: Stroke[];
+  elements: PageElement[];
+}
 
 /**
  * Full LibreNotes Studio Canvas View — Noteshelf + Notability + OneNote UX inside Obsidian.
@@ -298,7 +349,7 @@ export class CanvasView extends ItemView {
     lastAngle: number;
   } | null = null;
   /** Deep copies of the selection before a move/resize/rotate, for undo. */
-  private selectionGestureBefore: { strokes: Stroke[]; elements: PageElement[] } | null = null;
+  private selectionGestureBefore: SelectionSnapshot | null = null;
   /** Where a lasso gesture started (a short tap selects the element under the pen). */
   private lassoTapStart: Point2D | null = null;
   private stickerCategory: StickerCategory | "All" = "All";
@@ -316,6 +367,25 @@ export class CanvasView extends ItemView {
   private laserTrail: { x: number; y: number; time: number }[] = [];
   /** Vertical space insertion anchor Y */
   private addSpaceOriginY: number | null = null;
+  /** What the Add Space drag moves: everything that was below the line when it started */
+  private addSpaceItems: { strokes: Stroke[]; elements: PageElement[]; totalDy: number } | null = null;
+  /** Shape that just snapped while the pen is still down: moving on resizes and turns it */
+  private snapAdjust: { live: ShapeElement; base: ShapeElement; grab: Point2D; moved: boolean } | null = null;
+  /** Snip rectangle being dragged (page coordinates) */
+  private snipDrag: { from: Point2D; to: Point2D } | null = null;
+  /** Words of recently used PDF pages, by notebook page id */
+  private readonly pdfWords = new Map<string, Promise<PdfWord[] | null>>();
+  /** PDF text being selected, or selected and waiting for Copy / Highlight */
+  private pdfSelection: {
+    pageId: string;
+    from: Point2D;
+    to: Point2D;
+    dragging: boolean;
+    words: PdfWord[];
+    range: PdfWordRange | null;
+    rects: BoundingBox[];
+  } | null = null;
+  private pdfTextBarEl: HTMLElement | null = null;
 
   constructor(leaf: WorkspaceLeaf, private readonly plugin: LibreNotesPlugin) {
     super(leaf);
@@ -433,6 +503,8 @@ export class CanvasView extends ItemView {
     this.thumbObserver?.disconnect();
     this.thumbObserver = null;
     this.pdfImporter.clearCache();
+    this.pdfWords.clear();
+    this.pdfSelection = null;
     this.navBackStack = [];
     this.navForwardStack = [];
     this.hoveredPdfLinkId = null;
@@ -728,6 +800,9 @@ export class CanvasView extends ItemView {
       addToolBtn("eraser", "eraser", "Eraser (E)");
       addToolBtn("lasso", "lasso", "Lasso Select / Convert (L)");
       addToolBtn("shape", "shapes", "Auto-Shape");
+      if (page.pdfBackground) {
+        addToolBtn("pdf-text", "text-select", "Select PDF text — copy, highlight, underline or strike it out");
+      }
 
       const rulerBtn = centerPill.createEl("button", {
         cls: `ln-tool-btn ${this.rulerTool.getState().visible ? "is-active" : ""}`,
@@ -1769,6 +1844,22 @@ export class CanvasView extends ItemView {
       this.scheduleRender();
     });
 
+    const snipBtn = bar.createEl("button", {
+      cls: `ln-btn-sm ${this.activeTool === "snip" ? "is-active" : ""}`,
+      attr: { type: "button", title: "Drag a box around part of the page to save it as a picture and copy its link" },
+    });
+    appendIcon(snipBtn, "scan", 14);
+    snipBtn.createSpan({ text: "Snip" });
+    snipBtn.addEventListener("click", () => this.activateTool("snip"));
+
+    const fitBtn = bar.createEl("button", {
+      cls: "ln-btn-sm",
+      attr: { type: "button", title: "Zoom so everything written on this page is visible" },
+    });
+    appendIcon(fitBtn, "search", 14);
+    fitBtn.createSpan({ text: "Fit ink" });
+    fitBtn.addEventListener("click", () => this.fitInk(page));
+
     // PDF Links toggle
     const hasAnyPdf =
       Boolean(page.pdfBackground) ||
@@ -2282,7 +2373,7 @@ export class CanvasView extends ItemView {
     });
 
     const palette = isHl
-      ? ["#fde047", "#6ee7b7", "#93c5fd", "#fda4af", "#d8b4fe", "#fdba74", "#fef08a", "#a5f3fc"]
+      ? HIGHLIGHTER_COLORS
       : this.plugin.settings.favoriteColors;
 
     const swatchGrid = colorSec.createDiv({ cls: "ln-pen-swatch-grid" });
@@ -2393,17 +2484,35 @@ export class CanvasView extends ItemView {
         pivotY: (box.minY + box.maxY) * 0.5,
       });
     };
-    act("+15°", () => transformAroundCenter(1, (15 * Math.PI) / 180), "rotate");
-    act("Larger", () => transformAroundCenter(1.15, 0), "plus");
-    act("Smaller", () => transformAroundCenter(0.87, 0), "minus");
-    act("Duplicate", () => this.lassoTool.duplicateSelection(page), "duplicate");
-    act("Group", () => this.lassoTool.groupSelection(page));
+    const change = (label: string, fn: () => void) => () => {
+      const before = this.snapshotSelection(page);
+      fn();
+      this.pushSelectionChange(page, label, before);
+    };
+    act("Copy", () => this.copySelection(page), "duplicate");
+    act("Cut", () => this.cutSelection(page));
+    if (this.lassoTool.getClipboard()) act("Paste", () => void this.pasteSelection(page));
+    act("Snip", () => this.snipSelection(page), "scan");
+    act("+15°", change("Rotate selection", () => transformAroundCenter(1, (15 * Math.PI) / 180)), "rotate");
+    act("Larger", change("Resize selection", () => transformAroundCenter(1.15, 0)), "plus");
+    act("Smaller", change("Resize selection", () => transformAroundCenter(0.87, 0)), "minus");
+    act("Duplicate", () => {
+      this.lassoTool.duplicateSelection(page);
+      this.pushInsertedSelection(page, "Duplicate selection");
+    }, "duplicate");
+    act("Group", change("Group selection", () => this.lassoTool.groupSelection(page)));
     act("Save as stamp", () => this.saveSelectionAsStamp(page), "stamp");
 
     const recolor = bar.createEl("input", {
       attr: { type: "color", value: this.activeStyle.color, title: "Recolor selection" },
     });
+    let beforeRecolor: SelectionSnapshot | null = null;
+    recolor.addEventListener("change", () => {
+      if (beforeRecolor) this.pushSelectionChange(page, "Recolor selection", beforeRecolor);
+      beforeRecolor = null;
+    });
     recolor.addEventListener("input", () => {
+      beforeRecolor ??= this.snapshotSelection(page);
       this.lassoTool.recolorSelection(page, recolor.value);
       for (const el of this.lassoTool.getSelectedElements(page)) {
         if (el.type === "sticker") this.retintSticker(el, recolor.value);
@@ -2465,25 +2574,7 @@ export class CanvasView extends ItemView {
 
     act(
       "Delete",
-      () => {
-        const removed = this.lassoTool.deleteSelection(page);
-        this.undoManager.pushExecuted({
-          label: "Delete selection",
-          timestamp: Date.now(),
-          execute: () => {
-            const rIds = new Set(removed.removedStrokes.map((s) => s.id));
-            const eIds = new Set(removed.removedElements.map((e) => e.id));
-            page.strokes = page.strokes.filter((s) => !rIds.has(s.id));
-            page.elements = page.elements.filter((e) => !eIds.has(e.id));
-          },
-          undo: () => {
-            page.strokes.push(...removed.removedStrokes);
-            page.elements.push(...removed.removedElements);
-          },
-        });
-        this.buildWorkspaceDom();
-        this.resizeCanvas();
-      },
+      () => this.deleteSelection(page, "Delete selection"),
       "trash",
     );
   }
@@ -2711,12 +2802,7 @@ export class CanvasView extends ItemView {
     } else {
       return false;
     }
-    this.selectionGestureBefore = {
-      strokes: this.lassoTool.getSelectedStrokes(page).map((st) => JSON.parse(JSON.stringify(st)) as Stroke),
-      elements: this.lassoTool
-        .getSelectedElements(page)
-        .map((el) => JSON.parse(JSON.stringify(el)) as PageElement),
-    };
+    this.selectionGestureBefore = this.snapshotSelection(page);
     return true;
   }
 
@@ -2812,31 +2898,7 @@ export class CanvasView extends ItemView {
     this.selectionGesture = null;
     this.draggingSelection = false;
     this.selectionGestureBefore = null;
-    if (before) {
-      const after = {
-        strokes: this.lassoTool.getSelectedStrokes(page).map((st) => JSON.parse(JSON.stringify(st)) as Stroke),
-        elements: this.lassoTool
-          .getSelectedElements(page)
-          .map((el) => JSON.parse(JSON.stringify(el)) as PageElement),
-      };
-      const restore = (snap: { strokes: Stroke[]; elements: PageElement[] }) => {
-        for (const st of snap.strokes) {
-          const live = page.strokes.find((x) => x.id === st.id);
-          if (live) Object.assign(live, JSON.parse(JSON.stringify(st)));
-        }
-        for (const el of snap.elements) {
-          const live = page.elements.find((x) => x.id === el.id);
-          if (live) Object.assign(live, JSON.parse(JSON.stringify(el)));
-        }
-        this.tileRenderer.markDirty();
-      };
-      this.undoManager.pushExecuted({
-        label,
-        timestamp: Date.now(),
-        execute: () => restore(after),
-        undo: () => restore(before),
-      });
-    }
+    if (before) this.pushSelectionChange(page, label, before);
     this.tileRenderer.markDirty();
     this.queueAutosave();
   }
@@ -3714,6 +3776,22 @@ export class CanvasView extends ItemView {
 
     if (effectiveTool === "add-space") {
       this.addSpaceOriginY = world.y;
+      this.addSpaceItems = {
+        strokes: page.strokes.filter((s) => s.bbox.minY >= world.y),
+        // Marks on PDF text stay with the printed text
+        elements: page.elements.filter((el) => el.y >= world.y && el.type !== "pdf-annotation"),
+        totalDy: 0,
+      };
+      return;
+    }
+
+    if (effectiveTool === "pdf-text") {
+      this.beginPdfTextSelection(page, world);
+      return;
+    }
+
+    if (effectiveTool === "snip") {
+      this.snipDrag = { from: world, to: world };
       return;
     }
 
@@ -4017,6 +4095,17 @@ export class CanvasView extends ItemView {
       return;
     }
 
+    // The shape snapped and the pen is still down: keep moving to resize and turn it
+    if (this.snapAdjust) {
+      const adj = this.snapAdjust;
+      if (!adj.moved && Math.hypot(world.x - adj.grab.x, world.y - adj.grab.y) * this.viewport.zoom < 8) return;
+      adj.moved = true;
+      Object.assign(adj.live, adjustSnappedShape(adj.base, adj.grab, world), { updatedAt: Date.now() });
+      this.tileRenderer.markDirty();
+      this.scheduleRender();
+      return;
+    }
+
     // Mid-stroke S Pen / Wacom barrel button detection (Samsung Galaxy Tab Android WebView!)
     if (!this.readOnlyMode && latest.pointerType === "pen" && this.tempOverrideTool === null) {
       const midOverride = this.stylusManager.evaluateMidStrokeOverride(latest);
@@ -4041,20 +4130,23 @@ export class CanvasView extends ItemView {
       return;
     }
 
+    if (this.pdfSelection?.dragging) {
+      this.pdfSelection.to = world;
+      this.updatePdfTextSelection();
+      return;
+    }
+
+    if (this.snipDrag) {
+      this.snipDrag.to = world;
+      this.scheduleRender();
+      return;
+    }
+
     if (effectiveTool === "add-space" && this.addSpaceOriginY !== null && this.lastWorldPoint) {
       const dy = world.y - this.lastWorldPoint.y;
-      if (Math.abs(dy) > 0.5) {
-        const thresholdY = this.addSpaceOriginY;
-        for (const s of page.strokes) {
-          if (s.bbox.minY >= thresholdY) {
-            for (const pt of s.points) pt.y += dy;
-            s.bbox.minY += dy;
-            s.bbox.maxY += dy;
-          }
-        }
-        for (const el of page.elements) {
-          if (el.y >= thresholdY) el.y += dy;
-        }
+      if (Math.abs(dy) > 0.5 && this.addSpaceItems) {
+        this.shiftItemsDown(this.addSpaceItems, dy);
+        this.addSpaceItems.totalDy += dy;
         this.addSpaceOriginY += dy;
         this.lastWorldPoint = world;
         this.tileRenderer.markDirty();
@@ -4113,6 +4205,7 @@ export class CanvasView extends ItemView {
     }
 
     if (this.activePointerId !== sample.pointerId) return;
+    if (ev.type === "pointercancel") this.snipDrag = null; // interrupted, so not a finished box
     this.finalizeActivePointer(sample, page);
   }
 
@@ -4176,7 +4269,31 @@ export class CanvasView extends ItemView {
     const effectiveTool: ActiveTool = this.tempOverrideTool ?? this.activeTool;
     this.tempOverrideTool = null;
 
+    if (this.snapAdjust) {
+      this.snapAdjust = null;
+      this.rulerTool.endStroke();
+      this.queueAutosave();
+      this.scheduleRender();
+      return;
+    }
+
+    if (this.pdfSelection?.dragging) {
+      this.pdfSelection.dragging = false;
+      this.updatePdfTextSelection();
+      return;
+    }
+
+    const snip = this.snipDrag;
+    this.snipDrag = null;
     if (!page) return;
+
+    if (snip) {
+      this.scheduleRender();
+      const region = snipRegion(page, boxFromCorners(snip.from, snip.to));
+      if (region) void this.saveSnip(page, region);
+      else new Notice("Drag a box around the part you want to snip.");
+      return;
+    }
 
     if (effectiveTool === "laser") {
       this.scheduleRender();
@@ -4185,6 +4302,16 @@ export class CanvasView extends ItemView {
 
     if (effectiveTool === "add-space") {
       this.addSpaceOriginY = null;
+      const moved = this.addSpaceItems;
+      this.addSpaceItems = null;
+      if (moved && moved.totalDy !== 0 && moved.strokes.length + moved.elements.length > 0) {
+        this.undoManager.pushExecuted({
+          label: "Add space",
+          timestamp: Date.now(),
+          execute: () => this.shiftItemsDown(moved, moved.totalDy),
+          undo: () => this.shiftItemsDown(moved, -moved.totalDy),
+        });
+      }
       this.queueAutosave();
       return;
     }
@@ -4355,6 +4482,516 @@ export class CanvasView extends ItemView {
     this.scheduleRender();
   }
 
+  // ─── Selection Editing, Clipboard, Snips & Palette Commands ────────────────
+
+  private refreshAfterEdit(): void {
+    this.tileRenderer.markDirty();
+    this.queueAutosave();
+    this.buildWorkspaceDom();
+    this.resizeCanvas();
+    this.scheduleRender();
+  }
+
+  private snapshotSelection(page: PageData): SelectionSnapshot {
+    return {
+      strokes: this.lassoTool.getSelectedStrokes(page).map((st) => JSON.parse(JSON.stringify(st)) as Stroke),
+      elements: this.lassoTool.getSelectedElements(page).map((el) => JSON.parse(JSON.stringify(el)) as PageElement),
+    };
+  }
+
+  /** Records an edit already made to the selected items (same items, new values) as one undo step. */
+  private pushSelectionChange(page: PageData, label: string, before: SelectionSnapshot): void {
+    const after = this.snapshotSelection(page);
+    const put = (live: object, saved: object) => {
+      const copy = JSON.parse(JSON.stringify(saved)) as object;
+      for (const key of Object.keys(live)) if (!(key in copy)) Reflect.deleteProperty(live, key);
+      Object.assign(live, copy);
+    };
+    const restore = (snap: SelectionSnapshot) => {
+      const strokes = new Map(page.strokes.map((st) => [st.id, st]));
+      const elements = new Map(page.elements.map((el) => [el.id, el]));
+      for (const st of snap.strokes) {
+        const live = strokes.get(st.id);
+        if (live) put(live, st);
+      }
+      for (const el of snap.elements) {
+        const live = elements.get(el.id);
+        if (live) put(live, el);
+        if (el.type === "sticker") this.imageCache.delete(`sticker:${el.id}`);
+      }
+      this.tileRenderer.markDirty();
+    };
+    this.undoManager.pushExecuted({
+      label,
+      timestamp: Date.now(),
+      execute: () => restore(after),
+      undo: () => restore(before),
+    });
+  }
+
+  /** Records items just added to the page (and now selected) as one undo step. */
+  private pushInsertedSelection(page: PageData, label: string): void {
+    const strokes = this.lassoTool.getSelectedStrokes(page);
+    const elements = this.lassoTool.getSelectedElements(page);
+    const strokeIds = new Set(strokes.map((s) => s.id));
+    const elementIds = new Set(elements.map((e) => e.id));
+    this.undoManager.pushExecuted({
+      label,
+      timestamp: Date.now(),
+      execute: () => {
+        page.strokes.push(...strokes);
+        page.elements.push(...elements);
+      },
+      undo: () => {
+        page.strokes = page.strokes.filter((s) => !strokeIds.has(s.id));
+        page.elements = page.elements.filter((e) => !elementIds.has(e.id));
+        this.lassoTool.clearSelection();
+      },
+    });
+  }
+
+  private deleteSelection(page: PageData, label: string): void {
+    const strokesBefore = page.strokes;
+    const elementsBefore = page.elements;
+    const { removedStrokes, removedElements } = this.lassoTool.deleteSelection(page);
+    const strokeIds = new Set(removedStrokes.map((s) => s.id));
+    const elementIds = new Set(removedElements.map((e) => e.id));
+    this.undoManager.pushExecuted({
+      label,
+      timestamp: Date.now(),
+      execute: () => {
+        page.strokes = page.strokes.filter((s) => !strokeIds.has(s.id));
+        page.elements = page.elements.filter((e) => !elementIds.has(e.id));
+        this.lassoTool.clearSelection();
+      },
+      undo: () => {
+        page.strokes = putBack(strokesBefore, strokeIds, page.strokes);
+        page.elements = putBack(elementsBefore, elementIds, page.elements);
+      },
+    });
+    this.refreshAfterEdit();
+  }
+
+  private copySelection(page: PageData): void {
+    if (!this.lassoTool.copySelection(page, this.notebook?.handle.dirPath)) return;
+    new Notice("Copied. Paste it on any page or in another notebook.");
+    this.buildWorkspaceDom();
+    this.resizeCanvas();
+  }
+
+  private cutSelection(page: PageData): void {
+    if (!this.lassoTool.copySelection(page, this.notebook?.handle.dirPath)) return;
+    this.deleteSelection(page, "Cut selection");
+  }
+
+  private async pasteSelection(page: PageData): Promise<void> {
+    const nb = this.notebook;
+    const copied = this.lassoTool.getClipboard();
+    if (!nb || !copied) return;
+    const payload = copied.sourceDir === nb.handle.dirPath ? copied : await this.bringClipboardInto(nb.handle, copied);
+    // Copying pictures takes a moment; the reader may have turned the page meanwhile
+    if (this.getCurrentPage() !== page) return;
+    if (payload.strokes.length + payload.elements.length === 0) return;
+    const samePage = copied.sourcePageId === page.id;
+    if (!this.lassoTool.pasteClipboard(page, samePage ? undefined : this.getViewportCenterWorld(page), payload)) return;
+    this.pushInsertedSelection(page, "Paste");
+    this.activeTool = "lasso";
+    this.refreshAfterEdit();
+    void this.preloadCurrentPageAssets();
+  }
+
+  /** Makes a copy from another notebook self-contained: pictures are copied, recording links dropped. */
+  private async bringClipboardInto(handle: NotebookHandle, copied: ClipboardPayload): Promise<ClipboardPayload> {
+    const payload = JSON.parse(JSON.stringify(copied)) as ClipboardPayload;
+    for (const item of [...payload.strokes, ...payload.elements]) {
+      delete item.audioId;
+      delete item.audioStartMs;
+    }
+    for (const stroke of payload.strokes) {
+      delete stroke.audioEndMs;
+      for (const pt of stroke.points) delete pt.audioTimeMs;
+    }
+    const moved = new Map<string, string | null>();
+    for (const el of payload.elements) {
+      if (el.type !== "image") continue;
+      if (!moved.has(el.src)) {
+        try {
+          const bytes = await this.plugin.fsAdapter.readBinary(joinVaultPath(copied.sourceDir ?? "", el.src));
+          const name = `${generateId("paste")}-${el.src.split("/").pop() ?? "image.png"}`;
+          moved.set(el.src, await this.plugin.store.saveAttachment(handle.dirPath, name, bytes));
+        } catch {
+          moved.set(el.src, null);
+        }
+      }
+    }
+    const missing = payload.elements.filter((el) => el.type === "image" && !moved.get(el.src)).length;
+    if (missing > 0) new Notice(`${missing} picture(s) could not be read and were not pasted.`);
+    payload.elements = payload.elements.filter((el) => el.type !== "image" || moved.get(el.src));
+    for (const el of payload.elements) {
+      if (el.type === "image") el.src = moved.get(el.src) ?? el.src;
+    }
+    return payload;
+  }
+
+  // ─── PDF Text Selection ────────────────────────────────────────────────────
+
+  private loadPdfWords(page: PageData): Promise<PdfWord[] | null> {
+    const cached = this.pdfWords.get(page.id);
+    if (cached) return cached;
+    const nb = this.notebook;
+    const pdf = page.pdfBackground;
+    if (!nb || !pdf) return Promise.resolve(null);
+    const full = joinVaultPath(nb.handle.dirPath, pdf.pdfPath);
+    const loading = this.plugin.fsAdapter
+      .readBinary(full)
+      .then((bytes) => this.pdfImporter.readPageWords(bytes, pdf.pdfPageNumber, page.width, page.height, full))
+      .catch(() => null);
+    if (this.pdfWords.size >= 12) {
+      const oldest = this.pdfWords.keys().next().value;
+      if (oldest !== undefined) this.pdfWords.delete(oldest);
+    }
+    this.pdfWords.set(page.id, loading);
+    void loading.then((words) => {
+      if (words === null) this.pdfWords.delete(page.id); // allow another try
+    });
+    return loading;
+  }
+
+  private beginPdfTextSelection(page: PageData, world: Point2D): void {
+    if (!page.pdfBackground) {
+      new Notice("This page has no PDF text to select.");
+      return;
+    }
+    const selection = {
+      pageId: page.id,
+      from: world,
+      to: world,
+      dragging: true,
+      words: [] as PdfWord[],
+      range: null,
+      rects: [],
+    };
+    this.pdfSelection = selection;
+    this.scheduleRender();
+    void this.loadPdfWords(page).then((words) => {
+      if (this.pdfSelection !== selection) return;
+      if (!words || words.length === 0) {
+        this.pdfSelection = null;
+        new Notice(words ? "This PDF page has no selectable text. It may be a scan." : "The text of this PDF could not be read.");
+        return;
+      }
+      selection.words = words;
+      this.updatePdfTextSelection();
+    });
+  }
+
+  private updatePdfTextSelection(): void {
+    const sel = this.pdfSelection;
+    if (!sel) return;
+    if (sel.words.length > 0) {
+      const isTap = Math.hypot(sel.to.x - sel.from.x, sel.to.y - sel.from.y) * this.viewport.zoom < 5;
+      if (isTap) {
+        // A tap picks the word under it; a tap on empty paper clears the selection
+        const at = pdfWordAt(sel.words, sel.from, 4);
+        sel.range = at >= 0 ? joinPieces(sel.words, { from: at, to: at }) : null;
+      } else {
+        sel.range = selectPdfWords(sel.words, sel.from, sel.to);
+      }
+      sel.rects = sel.range ? pdfRangeRects(sel.words, sel.range) : [];
+      if (!sel.range && !sel.dragging) this.pdfSelection = null;
+    }
+    this.scheduleRender();
+  }
+
+  /** The text selection, if it belongs to what is on screen right now. */
+  private currentPdfSelection(page: PageData): CanvasView["pdfSelection"] {
+    return this.activeTool === "pdf-text" && this.pdfSelection?.pageId === page.id ? this.pdfSelection : null;
+  }
+
+  private copyPdfText(): void {
+    const sel = this.pdfSelection;
+    if (!sel?.range) return;
+    const text = pdfRangeText(sel.words, sel.range);
+    const failed = () => new Notice("The text could not be copied.");
+    if (!navigator.clipboard || typeof navigator.clipboard.writeText !== "function") {
+      failed();
+      return;
+    }
+    void navigator.clipboard.writeText(text).then(() => new Notice("Copied text."), failed);
+  }
+
+  private markPdfText(page: PageData, kind: "highlight" | "underline" | "strikeout", color?: string): void {
+    const sel = this.currentPdfSelection(page);
+    if (!sel?.range) return;
+    const el = this.pdfAnnotator.addAnnotation(page, kind, sel.rects, { color, opacity: kind === "highlight" ? 0.55 : 0.9 });
+    this.undoManager.pushExecuted({
+      label: `PDF ${kind}`,
+      timestamp: Date.now(),
+      execute: () => page.elements.push(el),
+      undo: () => {
+        page.elements = page.elements.filter((e) => e.id !== el.id);
+      },
+    });
+    this.finishPdfTextEdit();
+  }
+
+  /** Highlights, underlines and strikeouts that touch the selected text. */
+  private marksOnPdfSelection(page: PageData): PageElement[] {
+    const rects = this.currentPdfSelection(page)?.rects ?? [];
+    const inset = (r: BoundingBox) => ({ minX: r.minX + 1, minY: r.minY + 2, maxX: r.maxX - 1, maxY: r.maxY - 2 });
+    return page.elements.filter(
+      (el) => el.type === "pdf-annotation" && el.rects.some((r) => rects.some((s) => bboxIntersects(inset(r), inset(s)))),
+    );
+  }
+
+  private removePdfMarks(page: PageData): void {
+    const ids = new Set(this.marksOnPdfSelection(page).map((el) => el.id));
+    if (ids.size === 0) return;
+    const before = page.elements;
+    const remove = () => {
+      page.elements = page.elements.filter((e) => !ids.has(e.id));
+    };
+    this.undoManager.execute({
+      label: "Remove PDF marks",
+      timestamp: Date.now(),
+      execute: remove,
+      undo: () => {
+        page.elements = putBack(before, ids, page.elements);
+      },
+    });
+    this.finishPdfTextEdit();
+  }
+
+  private finishPdfTextEdit(): void {
+    this.pdfSelection = null;
+    this.tileRenderer.markDirty();
+    this.queueAutosave();
+    this.scheduleRender();
+  }
+
+  /** Shows the Copy / Highlight bar next to finished text selections and keeps it there while panning. */
+  private syncPdfTextBar(page: PageData): void {
+    const sel = this.currentPdfSelection(page);
+    if (!sel?.range || sel.dragging || !this.stageEl) {
+      this.pdfTextBarEl?.remove();
+      this.pdfTextBarEl = null;
+      return;
+    }
+    // Rebuilt for every new selection and whenever the workspace around it was rebuilt
+    if (!this.pdfTextBarEl || this.pdfTextBarEl.parentElement !== this.stageEl || this.pdfTextBarEl.dataset.range !== `${sel.range.from}-${sel.range.to}`) {
+      this.pdfTextBarEl?.remove();
+      this.pdfTextBarEl = this.buildPdfTextBar(this.stageEl, page);
+      this.pdfTextBarEl.dataset.range = `${sel.range.from}-${sel.range.to}`;
+    }
+    const bar = this.pdfTextBarEl;
+    const box = mergeBBoxes(sel.rects);
+    const top = this.viewport.worldToScreen(box.minX, box.minY);
+    const bottom = this.viewport.worldToScreen(box.maxX, box.maxY);
+    const maxLeft = Math.max(8, this.stageEl.clientWidth - bar.offsetWidth - 8);
+    const maxTop = Math.max(8, this.stageEl.clientHeight - bar.offsetHeight - 8);
+    const above = top.y - bar.offsetHeight - 10;
+    const wantedTop = above >= 8 ? above : bottom.y + 10;
+    const left = Math.min(maxLeft, Math.max(8, (top.x + bottom.x - bar.offsetWidth) * 0.5));
+    bar.style.left = `${left}px`;
+    bar.style.top = `${Math.min(maxTop, Math.max(8, wantedTop))}px`;
+  }
+
+  private buildPdfTextBar(stage: HTMLElement, page: PageData): HTMLElement {
+    const bar = stage.createDiv({ cls: "ln-pdf-text-bar", attr: { role: "toolbar", "aria-label": "Selected PDF text" } });
+    // Keep presses on the bar away from the canvas underneath
+    bar.addEventListener("pointerdown", (ev) => ev.stopPropagation());
+    const button = (label: string, title: string, run: () => void, icon?: IconName) => {
+      const btn = bar.createEl("button", { cls: "ln-btn-sm", attr: { type: "button", title } });
+      if (icon) appendIcon(btn, icon, 13);
+      btn.createSpan({ text: label });
+      btn.addEventListener("click", run);
+    };
+    button("Copy", "Copy text (Ctrl+C)", () => this.copyPdfText(), "duplicate");
+    for (const color of HIGHLIGHTER_COLORS.slice(0, 5)) {
+      const dot = bar.createEl("button", {
+        cls: "ln-lasso-hl-dot",
+        attr: { type: "button", title: "Highlight", "aria-label": `Highlight ${color}` },
+      });
+      dot.style.backgroundColor = color;
+      dot.addEventListener("click", () => this.markPdfText(page, "highlight", color));
+    }
+    button("Underline", "Underline this text", () => this.markPdfText(page, "underline"));
+    button("Strike", "Strike this text out", () => this.markPdfText(page, "strikeout"));
+    if (this.marksOnPdfSelection(page).length > 0) {
+      button("Remove", "Remove the marks on this text", () => this.removePdfMarks(page), "trash");
+    }
+    return bar;
+  }
+
+  private shiftItemsDown(items: { strokes: Stroke[]; elements: PageElement[] }, dy: number): void {
+    for (const s of items.strokes) {
+      for (const pt of s.points) pt.y += dy;
+      s.bbox.minY += dy;
+      s.bbox.maxY += dy;
+    }
+    for (const el of items.elements) el.y += dy;
+  }
+
+  private snipOutline(): Point2D[] | null {
+    if (!this.snipDrag) return null;
+    const { minX, minY, maxX, maxY } = boxFromCorners(this.snipDrag.from, this.snipDrag.to);
+    return [
+      { x: minX, y: minY },
+      { x: maxX, y: minY },
+      { x: maxX, y: maxY },
+      { x: minX, y: maxY },
+    ];
+  }
+
+  private snipSelection(page: PageData): void {
+    const box = this.lassoTool.getSelectionState(page).bbox;
+    const region = box ? snipRegion(page, box, 8) : null;
+    if (region) void this.saveSnip(page, region);
+    else new Notice("Select something with the lasso first.");
+  }
+
+  /** Saves part of the page as a PNG in the notebook's attachments and copies an embed link to it. */
+  private async saveSnip(page: PageData, region: BoundingBox): Promise<void> {
+    const nb = this.notebook;
+    if (!nb) return;
+    const pdf = page.pdfBackground;
+    try {
+      const bytes = await renderSnip(new PageRenderer(this.brushEngine), page, region, {
+        pdfBackgroundImage: pdf ? this.pdfCanvasCache.get(`${pdf.pdfPath}#${pdf.pdfPageNumber}`) ?? null : null,
+        coverBackgroundImage: page.template.kind === "cover" ? this.coverBgImage : null,
+        imageCache: this.imageCache,
+        hiddenStrokeIds: this.reveal && this.reveal.pageId === page.id ? this.reveal.hidden : null,
+      });
+      if (!bytes) throw new Error("the picture could not be drawn");
+      const name = snipFileName(new Date(), generateId("s").slice(-4));
+      const rel = await this.plugin.store.saveAttachment(nb.handle.dirPath, name, bytes);
+      this.copyLinkText(`![[${joinVaultPath(nb.handle.dirPath, rel)}]]`, "Snip saved, link copied");
+    } catch (err) {
+      new Notice(`Could not save the snip: ${err instanceof Error ? err.message : String(err)}`);
+    }
+  }
+
+  /** Zooms so all ink and elements on the page are visible (handy on infinite boards). */
+  private fitInk(page: PageData): void {
+    if (!this.stageEl) return;
+    const boxes = [
+      ...page.strokes.map((s) => s.bbox),
+      ...page.elements.map((e) => ({ minX: e.x, minY: e.y, maxX: e.x + e.width, maxY: e.y + e.height })),
+    ];
+    if (boxes.length === 0) {
+      new Notice("Nothing is written on this page yet.");
+      return;
+    }
+    this.viewport.fitToBounds(mergeBBoxes(boxes), this.stageEl.clientWidth, this.stageEl.clientHeight);
+    this.scheduleRender();
+  }
+
+  private clearInk(page: PageData): void {
+    if (page.strokes.length === 0) {
+      new Notice("There is no ink on this page.");
+      return;
+    }
+    this.lassoTool.selectByIds(page.strokes.map((s) => s.id), [], page);
+    this.deleteSelection(page, "Clear page ink");
+    new Notice("Cleared the ink on this page. Undo brings it back.");
+  }
+
+  private activateTool(tool: ActiveTool): void {
+    if (tool === "pen") this.activeStyle = { ...this.lastPenStyle };
+    if (tool === "highlighter") this.activeStyle = { ...this.lastHighlighterStyle };
+    if (tool !== "lasso") this.lassoTool.clearSelection();
+    this.activeTool = tool;
+    this.buildWorkspaceDom();
+    this.resizeCanvas();
+    this.scheduleRender();
+  }
+
+  /** Runs a command-palette action; with `checking`, only reports whether it applies right now. */
+  runCommand(command: CanvasCommand, checking: boolean): boolean {
+    const page = this.getCurrentPage();
+    if (!page || this.audienceOf || this.activePointerId !== null) return false;
+    const viewOnly = ["undo", "redo", "copy", "snip-selection", "fit-ink"].includes(command.kind);
+    if (this.readOnlyMode && !viewOnly) return false;
+    const needsSelection = command.kind === "copy" || command.kind === "cut" || command.kind === "snip-selection";
+    if (needsSelection && !this.lassoTool.hasSelection()) return false;
+    if (command.kind === "tool" && command.tool === "pdf-text" && !page.pdfBackground) return false;
+    if (command.kind === "paste" && !this.lassoTool.getClipboard()) return false;
+    const preset =
+      command.kind === "preset"
+        ? this.plugin.settings.penPresets.filter(
+            (p) => p.style.brush.startsWith("highlighter") === command.highlighter,
+          )[command.slot - 1]
+        : undefined;
+    if (command.kind === "preset" && !preset) return false;
+    if (checking) return true;
+
+    switch (command.kind) {
+      case "tool":
+        this.activateTool(command.tool);
+        break;
+      case "preset":
+        if (preset) this.selectPreset(preset);
+        this.lassoTool.clearSelection();
+        this.buildWorkspaceDom();
+        this.resizeCanvas();
+        this.scheduleRender();
+        break;
+      case "undo":
+        this.performUndo();
+        break;
+      case "redo":
+        this.performRedo();
+        break;
+      case "copy":
+        this.copySelection(page);
+        break;
+      case "cut":
+        this.cutSelection(page);
+        break;
+      case "paste":
+        void this.pasteSelection(page);
+        break;
+      case "snip-selection":
+        this.snipSelection(page);
+        break;
+      case "next-color":
+      case "next-size":
+        this.cycleInk(command.kind === "next-color");
+        break;
+      case "fit-ink":
+        this.fitInk(page);
+        break;
+      case "clear-ink":
+        this.clearInk(page);
+        break;
+    }
+    return true;
+  }
+
+  /** Steps the current pen (or highlighter) to its next favourite colour or next size. */
+  private cycleInk(color: boolean): void {
+    const isHl = this.activeStyle.brush.startsWith("highlighter");
+    if (color) {
+      const colors = isHl ? HIGHLIGHTER_COLORS : this.plugin.settings.favoriteColors;
+      if (colors.length === 0) return;
+      const at = this.activeStyle.effect
+        ? -1
+        : colors.findIndex((c) => c.toLowerCase() === this.activeStyle.color.toLowerCase());
+      this.activeStyle.color = colors[(at + 1) % colors.length];
+      this.activeStyle.effect = undefined;
+    } else {
+      const sizes = isHl ? HIGHLIGHTER_SIZES : PEN_SIZES;
+      this.activeStyle.width = sizes.find((w) => w > this.activeStyle.width + 0.01) ?? sizes[0];
+      new Notice(`${isHl ? "Highlighter" : "Pen"} size: ${this.activeStyle.width} pt`, 1000);
+    }
+    if (isHl) this.lastHighlighterStyle = { ...this.activeStyle };
+    else this.lastPenStyle = { ...this.activeStyle };
+    this.syncActivePreset();
+    this.buildWorkspaceDom();
+    this.resizeCanvas();
+    this.scheduleRender();
+  }
+
   private resetHoldToSnapTimer(page: PageData): void {
     this.clearHoldToSnapTimer();
     if (
@@ -4368,8 +5005,15 @@ export class CanvasView extends ItemView {
       if (!active || active.points.length < 8) return;
       const snapped = this.shapeRecognizer.recognize(active);
       if (snapped && snapped.confidence >= 0.84) {
+        const tip = active.points[active.points.length - 1];
         this.strokeEngine.cancelStroke();
         const el = snapped.element;
+        this.snapAdjust = {
+          live: el,
+          base: JSON.parse(JSON.stringify(el)) as ShapeElement,
+          grab: { x: tip.x, y: tip.y },
+          moved: false,
+        };
         el.zIndex = page.elements.length;
         this.undoManager.execute({
           label: `Snap ${snapped.kind}`,
@@ -6359,10 +7003,13 @@ export class CanvasView extends ItemView {
   /** Copies a native Obsidian wikilink to `page`, falling back to showing it in a notice. */
   private copyPageLink(handle: NotebookHandle, page: PageData): void {
     const sourcePath = this.plugin.app.workspace.getActiveFile()?.path ?? "";
-    const link = this.plugin.obsidianIntegration.pageMarkdownLink(handle, page, sourcePath);
+    this.copyLinkText(this.plugin.obsidianIntegration.pageMarkdownLink(handle, page, sourcePath), "Copied page link");
+  }
+
+  private copyLinkText(link: string, message: string): void {
     if (navigator.clipboard && typeof navigator.clipboard.writeText === "function") {
       void navigator.clipboard.writeText(link).then(
-        () => new Notice(`Copied page link: ${link}`),
+        () => new Notice(`${message}: ${link}`),
         () => new Notice(link, 6000),
       );
     } else {
@@ -6609,8 +7256,9 @@ export class CanvasView extends ItemView {
       {
         activeStroke: (this.audienceOf ?? this).strokeEngine.getActiveStroke(),
         draftTape: this.audienceOf ? null : this.draftTape,
-        lassoPath: this.audienceOf ? undefined : this.lassoTool.getLassoPath(),
+        lassoPath: this.audienceOf ? undefined : this.snipOutline() ?? this.lassoTool.getLassoPath(),
         selection: !this.audienceOf && this.lassoTool.hasSelection() ? this.lassoTool.getSelectionState(page) : null,
+        textSelection: this.audienceOf ? undefined : this.currentPdfSelection(page)?.rects,
         ruler: this.audienceOf ? this.audienceOf.rulerTool : this.rulerTool,
         searchHighlights: this.audienceOf ? [] : this.searchHighlights,
         audioPlayback: (this.audienceOf ?? this).playbackOverlay(),
@@ -6631,7 +7279,10 @@ export class CanvasView extends ItemView {
         skipElementId: this.activeEditorEl?.hasClass("is-onenote") ? this.editingElementId : null,
       },
     );
-    if (!this.audienceOf) this.syncInteractiveEditorPosition();
+    if (!this.audienceOf) {
+      this.syncInteractiveEditorPosition();
+      this.syncPdfTextBar(page);
+    }
     for (const v of this.audienceViews) v.syncFromPresenter(this);
 
     // Paint fading glowing Laser Pointer trail if active
@@ -6877,24 +7528,24 @@ export class CanvasView extends ItemView {
       this.showSearchBar = true;
       this.buildWorkspaceDom();
       this.resizeCanvas();
+    } else if (mod && ev.key.toLowerCase() === "c" && this.currentPdfSelection(page)?.range) {
+      ev.preventDefault();
+      this.copyPdfText();
     } else if (mod && ev.key.toLowerCase() === "c" && this.lassoTool.hasSelection()) {
       ev.preventDefault();
-      this.lassoTool.copySelection(page);
-      new Notice("Copied selection.");
-    } else if (mod && ev.key.toLowerCase() === "v") {
-      if (this.lassoTool.pasteClipboard(page)) {
+      this.copySelection(page);
+    } else if (mod && ev.key.toLowerCase() === "x" && this.lassoTool.hasSelection() && !this.readOnlyMode) {
+      ev.preventDefault();
+      this.cutSelection(page);
+    } else if (mod && ev.key.toLowerCase() === "v" && !this.readOnlyMode) {
+      if (this.lassoTool.getClipboard()) {
         ev.preventDefault();
-        this.tileRenderer.markDirty();
-        this.queueAutosave();
-        this.scheduleRender();
+        void this.pasteSelection(page);
       }
     } else if (ev.key === "Delete" || ev.key === "Backspace") {
-      if (this.lassoTool.hasSelection()) {
+      if (this.lassoTool.hasSelection() && !this.readOnlyMode) {
         ev.preventDefault();
-        this.lassoTool.deleteSelection(page);
-        this.tileRenderer.markDirty();
-        this.queueAutosave();
-        this.scheduleRender();
+        this.deleteSelection(page, "Delete selection");
       }
     } else if (!mod) {
       switch (ev.key.toLowerCase()) {
@@ -6921,6 +7572,8 @@ export class CanvasView extends ItemView {
             this.exitInstructorMode();
             return;
           }
+          this.pdfSelection = null;
+          this.scheduleRender();
           return;
         case "arrowleft":
           if (ev.altKey) void this.navigateHistoryBack();

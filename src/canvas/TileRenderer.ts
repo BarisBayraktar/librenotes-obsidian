@@ -117,6 +117,7 @@ export class TileRenderer {
       overlay.activeStroke ||
       overlay.draftTape ||
       overlay.selection?.bbox ||
+      (overlay.textSelection && overlay.textSelection.length > 0) ||
       (overlay.lassoPath && overlay.lassoPath.length >= 2) ||
       overlay.ruler?.getState().visible ||
       overlay.stylusHover?.active
@@ -160,6 +161,7 @@ export class TileRenderer {
         activeStroke: overlay.activeStroke,
         draftTape: overlay.draftTape,
         lassoPath: overlay.lassoPath,
+        textSelection: overlay.textSelection,
         selection: overlay.selection,
         ruler: overlay.ruler,
         stylusHover: overlay.stylusHover,

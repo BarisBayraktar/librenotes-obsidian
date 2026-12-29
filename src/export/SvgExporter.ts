@@ -11,6 +11,7 @@ import { INK_EFFECTS, getInkEffectDef } from "../ink/BrushEngine";
 import { resolvePaperPalette } from "../templates/TemplateRenderer";
 import { generateCoverSvg } from "../ui/CoverArt";
 import { escapeXml } from "../utils/sanitize";
+import { arrowheadPoints } from "../tools/ShapeGeometry";
 import { PAGE_HEADER } from "../canvas/PageHeader";
 
 /**
@@ -88,6 +89,11 @@ export class SvgExporter {
       if (el.type === "shape") {
         const stroke = escapeXml(el.strokeColor);
         const fill = el.fillColor && el.fillColor !== "transparent" ? escapeXml(el.fillColor) : "none";
+        const turned = Boolean(el.rotation);
+        if (turned) {
+          const deg = ((el.rotation * 180) / Math.PI).toFixed(3);
+          parts.push(`    <g transform="rotate(${deg} ${el.x + el.width * 0.5} ${el.y + el.height * 0.5})">`);
+        }
         if (el.shapeKind === "rectangle" || el.shapeKind === "rounded-rect") {
           const rx = el.shapeKind === "rounded-rect" ? 10 : 0;
           parts.push(
@@ -103,6 +109,32 @@ export class SvgExporter {
           parts.push(
             `    <${tag} points="${ptsStr}" fill="${fill}" stroke="${stroke}" stroke-width="${el.strokeWidth}" stroke-linecap="round" stroke-linejoin="round" opacity="${el.opacity}" />`,
           );
+          if (el.shapeKind === "arrow" || el.shapeKind === "double-arrow") {
+            const [a, b] = el.vertices.map((v) => ({ x: el.x + v.x, y: el.y + v.y }));
+            const size = Math.max(8, el.strokeWidth * 3.5);
+            for (const [from, to] of el.shapeKind === "arrow" ? [[a, b]] : [[a, b], [b, a]]) {
+              const [p, q] = arrowheadPoints(from, to, size);
+              const head = [p, to, q].map((v) => `${v.x.toFixed(2)},${v.y.toFixed(2)}`).join(" ");
+              parts.push(
+                `    <polyline points="${head}" fill="none" stroke="${stroke}" stroke-width="${el.strokeWidth}" stroke-linecap="round" stroke-linejoin="round" opacity="${el.opacity}" />`,
+              );
+            }
+          }
+        }
+        if (turned) parts.push(`    </g>`);
+      } else if (el.type === "pdf-annotation") {
+        const color = escapeXml(el.color);
+        for (const r of el.rects) {
+          if (el.annotationKind === "highlight") {
+            parts.push(
+              `    <rect x="${r.minX}" y="${r.minY}" width="${r.maxX - r.minX}" height="${r.maxY - r.minY}" fill="${color}" opacity="${el.opacity}" style="mix-blend-mode:multiply" />`,
+            );
+          } else if (el.annotationKind === "underline" || el.annotationKind === "strikeout") {
+            const y = el.annotationKind === "underline" ? r.maxY : (r.minY + r.maxY) * 0.5;
+            parts.push(
+              `    <line x1="${r.minX}" y1="${y}" x2="${r.maxX}" y2="${y}" stroke="${color}" stroke-width="1.6" opacity="${el.opacity}" />`,
+            );
+          }
         }
       } else if (el.type === "text") {
         const lines = (el.latex ? el.latex : el.content).split("\n");

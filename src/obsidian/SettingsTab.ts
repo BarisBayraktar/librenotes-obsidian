@@ -428,7 +428,7 @@ function renderWritingSection(containerEl: HTMLElement, plugin: LibreNotesPlugin
 
   new Setting(containerEl)
     .setName("Hold-to-snap geometric shapes")
-    .setDesc("Pause briefly at the end of a freehand stroke to snap it cleanly into a line, arrow, circle, rectangle, or triangle.")
+    .setDesc("Pause briefly at the end of a freehand stroke to snap it cleanly into a line, arrow, circle, ellipse, triangle, rectangle, pentagon, hexagon, octagon, or star. Keep the pen down and move to resize and turn it.")
     .addToggle((toggle) =>
       toggle.setValue(plugin.settings.stylus.holdToSnapShapes).onChange(async (v) => {
         plugin.settings.stylus.holdToSnapShapes = v;

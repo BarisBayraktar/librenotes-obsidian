@@ -108,6 +108,7 @@ export type IconName =
   | "laser"
   | "add-space"
   | "text"
+  | "text-select"
   | "sticky"
   | "tape"
   | "sticker"
@@ -190,6 +191,7 @@ const ICON_PATHS: Record<Exclude<IconName, "logo">, string> = {
   ruler: `<path d="M21.3 15.3a2.4 2.4 0 0 1 0 3.4l-2.6 2.6a2.4 2.4 0 0 1-3.4 0L2.7 8.7a2.4 2.4 0 0 1 0-3.4l2.6-2.6a2.4 2.4 0 0 1 3.4 0Z"/><path d="M14.5 12.5l2-2"/><path d="M11.5 9.5l2-2"/><path d="M8.5 6.5l2-2"/><path d="M17.5 15.5l2-2"/>`,
   laser: `<path d="M3 21l9-9"/><circle cx="15.5" cy="8.5" r="2.2" fill="currentColor"/><path d="M15.5 2.5v2"/><path d="M21.5 8.5h-2"/><path d="M19.8 4.2l-1.4 1.4"/><path d="M19.8 12.8l-1.4-1.4"/>`,
   "add-space": `<path d="M12 3v18"/><path d="M8 7l4-4 4 4"/><path d="M8 17l4 4 4-4"/><line x1="4" y1="12" x2="20" y2="12" stroke-dasharray="2 2"/>`,
+  "text-select": `<path d="M4 4h2M18 4h2M4 20h2M18 20h2"/><line x1="4" y1="9" x2="13" y2="9"/><line x1="4" y1="15" x2="11" y2="15"/><path d="M15 7h4M15 17h4M17 7v10"/>`,
   text: `<polyline points="4 7 4 4 20 4 20 7"/><line x1="9" y1="20" x2="15" y2="20"/><line x1="12" y1="4" x2="12" y2="20"/>`,
   sticky: `<path d="M15.5 3H5a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2V8.5L15.5 3Z"/><polyline points="14 3 14 9 20 9"/>`,
   tape: `<rect x="3" y="8" width="18" height="8" rx="1.5"/><path d="M7 8v8"/><path d="M17 8v8"/><path d="M10.5 12h3"/>`,

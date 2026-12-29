@@ -18,6 +18,12 @@ import {
 } from "../utils/math";
 import { sanitizeHexColor } from "../utils/sanitize";
 
+/** Copies of PDF text marks carry their line boxes along (boxes are in page coordinates). */
+function shiftMarkRects(el: PageElement, dx: number, dy: number): void {
+  if (el.type !== "pdf-annotation") return;
+  el.rects = el.rects.map((r) => ({ minX: r.minX + dx, minY: r.minY + dy, maxX: r.maxX + dx, maxY: r.maxY + dy }));
+}
+
 export type LassoMode = "freeform" | "rectangle";
 
 /** Selection transform handles (matches PageRenderer.renderSelectionBox layout). */
@@ -38,7 +44,13 @@ export interface ClipboardPayload {
   strokes: Stroke[];
   elements: PageElement[];
   originBBox: BoundingBox;
+  /** Where the copy came from, so pasting elsewhere can bring pictures along */
+  sourceDir?: string;
+  sourcePageId?: string;
 }
+
+/** One ink clipboard for every open notebook, so a copy can be pasted in another tab. */
+let sharedClipboard: ClipboardPayload | null = null;
 
 /**
  * Full-featured Lasso & Selection Transformation Tool:
@@ -52,7 +64,6 @@ export class LassoTool {
   private lassoPath: Point2D[] = [];
   private selectedStrokeIds = new Set<string>();
   private selectedElementIds = new Set<string>();
-  private clipboard: ClipboardPayload | null = null;
   public mode: LassoMode = "freeform";
 
   beginLasso(p: Point2D): void {
@@ -246,10 +257,20 @@ export class LassoTool {
 
     for (const el of page.elements) {
       if (!this.selectedElementIds.has(el.id)) continue;
+      if (el.type === "pdf-annotation") continue; // marks printed text, which does not move
       const center = { x: el.x + el.width * 0.5, y: el.y + el.height * 0.5 };
       const nextCenter = applyTransformToPoint(center, transform);
-      el.width = Math.max(8, el.width * Math.abs(transform.scaleX));
-      el.height = Math.max(8, el.height * Math.abs(transform.scaleY));
+      const vertices = el.type === "shape" ? el.vertices : undefined;
+      // Shapes drawn from vertices may be flat (a horizontal line), and their vertices scale along
+      const minSize = vertices ? 1 : 8;
+      const oldWidth = el.width;
+      const oldHeight = el.height;
+      el.width = Math.max(minSize, el.width * Math.abs(transform.scaleX));
+      el.height = Math.max(minSize, el.height * Math.abs(transform.scaleY));
+      for (const v of vertices ?? []) {
+        v.x *= el.width / oldWidth;
+        v.y *= el.height / oldHeight;
+      }
       el.x = nextCenter.x - el.width * 0.5;
       el.y = nextCenter.y - el.height * 0.5;
       el.rotation = (el.rotation ?? 0) + transform.rotation;
@@ -274,7 +295,7 @@ export class LassoTool {
         }
       }
       else if (el.type === "connector") el.strokeColor = safe;
-      else if (el.type === "wikilink") el.color = safe;
+      else if (el.type === "wikilink" || el.type === "pdf-annotation") el.color = safe;
       el.updatedAt = Date.now();
     }
   }
@@ -340,6 +361,7 @@ export class LassoTool {
         updatedAt: Date.now(),
       };
       delete copy.groupId;
+      shiftMarkRects(copy, offsetX, offsetY);
       page.elements.push(copy);
       newElementIds.push(copy.id);
     }
@@ -347,7 +369,11 @@ export class LassoTool {
     return this.selectByIds(newStrokeIds, newElementIds, page);
   }
 
-  copySelection(page: PageData): ClipboardPayload | null {
+  getClipboard(): ClipboardPayload | null {
+    return sharedClipboard;
+  }
+
+  copySelection(page: PageData, sourceDir?: string): ClipboardPayload | null {
     const sel = this.getSelectionState(page);
     if (!sel.bbox) return null;
     const strokes = page.strokes
@@ -356,23 +382,36 @@ export class LassoTool {
     const elements = page.elements
       .filter((e) => this.selectedElementIds.has(e.id))
       .map((e) => JSON.parse(JSON.stringify(e)) as PageElement);
-    this.clipboard = { strokes, elements, originBBox: { ...sel.bbox } };
-    return this.clipboard;
+    sharedClipboard = { strokes, elements, originBBox: { ...sel.bbox }, sourceDir, sourcePageId: page.id };
+    return sharedClipboard;
   }
 
-  pasteClipboard(page: PageData, targetCenter?: Point2D): SelectionState | null {
-    if (!this.clipboard) return null;
-    const origCx = (this.clipboard.originBBox.minX + this.clipboard.originBBox.maxX) * 0.5;
-    const origCy = (this.clipboard.originBBox.minY + this.clipboard.originBBox.maxY) * 0.5;
+  pasteClipboard(
+    page: PageData,
+    targetCenter?: Point2D,
+    payload: ClipboardPayload | null = sharedClipboard,
+  ): SelectionState | null {
+    if (!payload) return null;
+    const origCx = (payload.originBBox.minX + payload.originBBox.maxX) * 0.5;
+    const origCy = (payload.originBBox.minY + payload.originBBox.maxY) * 0.5;
     const dx = targetCenter ? targetCenter.x - origCx : 24;
     const dy = targetCenter ? targetCenter.y - origCy : 24;
 
     const newStrokeIds: string[] = [];
     const newElementIds: string[] = [];
+    // Pasted groups get their own ids, or selecting the copy would select the original too
+    const groupIds = new Map<string, string>();
+    const regroup = (item: { groupId?: string }) => {
+      if (!item.groupId) return;
+      const next = groupIds.get(item.groupId) ?? generateId("grp");
+      groupIds.set(item.groupId, next);
+      item.groupId = next;
+    };
 
-    for (const s of this.clipboard.strokes) {
+    for (const s of payload.strokes) {
       const cloned = JSON.parse(JSON.stringify(s)) as Stroke;
       cloned.id = generateId("str");
+      regroup(cloned);
       for (const pt of cloned.points) {
         pt.x += dx;
         pt.y += dy;
@@ -382,11 +421,13 @@ export class LassoTool {
       newStrokeIds.push(cloned.id);
     }
 
-    for (const e of this.clipboard.elements) {
+    for (const e of payload.elements) {
       const cloned = JSON.parse(JSON.stringify(e)) as PageElement;
       cloned.id = generateId("el");
+      regroup(cloned);
       cloned.x += dx;
       cloned.y += dy;
+      shiftMarkRects(cloned, dx, dy);
       page.elements.push(cloned);
       newElementIds.push(cloned.id);
     }

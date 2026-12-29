@@ -9,6 +9,7 @@ import { PDFDocument } from "pdf-lib";
 import type { LoadedNotebook, NotebookHandle, NotebookStore } from "../notebook/NotebookStore";
 import type { PageData, PageOrientation, PdfLinkRegion, PdfOutlineNode } from "../types/notebook";
 import { sanitizeFilename } from "../utils/sanitize";
+import { buildPdfWords, type PdfTextContent, type PdfWord } from "./PdfTextLayer";
 import { extractPdfMacrosFromDocument, type ExtractedPdfMacros } from "./PdfMacroParser";
 
 function orientationOf(width: number, height: number): PageOrientation {
@@ -32,7 +33,8 @@ export interface PdfInspectionResult {
 }
 
 interface PdfJsPageProxy {
-  getViewport: (opts: { scale: number }) => { width: number; height: number };
+  getViewport: (opts: { scale: number }) => { width: number; height: number; transform: number[] };
+  getTextContent: () => Promise<PdfTextContent>;
   render: (opts: {
     canvasContext: CanvasRenderingContext2D;
     viewport: { width: number; height: number };
@@ -234,6 +236,40 @@ export class PdfImporter {
       // PDF.js unavailable in headless/test environment
     }
     return null;
+  }
+
+  /**
+   * The words printed on a PDF page, positioned on a notebook page of the given size.
+   * Empty when the page has no text (a scan); null when the PDF could not be read.
+   */
+  async readPageWords(
+    pdfBytes: Uint8Array,
+    pageNumber: number,
+    pageWidth: number,
+    pageHeight: number,
+    cacheKey: string,
+  ): Promise<PdfWord[] | null> {
+    const pdfjs = await this.resolvePdfJs();
+    if (!pdfjs) return null;
+    try {
+      let pdfDoc = this.pdfJsDocCache.get(cacheKey);
+      if (!pdfDoc) {
+        pdfDoc = await pdfjs.getDocument({ data: pdfBytes.slice() }).promise;
+        this.rememberPdfDoc(cacheKey, pdfDoc);
+      }
+      const page = await pdfDoc.getPage(pageNumber);
+      const content = await page.getTextContent();
+      const ctx = createEl("canvas").getContext("2d");
+      const measure = ctx
+        ? (text: string, family: string) => {
+            ctx.font = `100px ${family}`;
+            return ctx.measureText(text).width;
+          }
+        : undefined;
+      return buildPdfWords(content, page.getViewport({ scale: 1 }), pageWidth, pageHeight, measure);
+    } catch {
+      return null;
+    }
   }
 
   /**
