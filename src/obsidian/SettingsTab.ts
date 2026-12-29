@@ -4,6 +4,7 @@
  * SPDX-License-Identifier: GPL-3.0-or-later
  */
 
+import { addCollabSettings } from "../ui/CollabModal";
 import {
   App,
   Modal,
@@ -16,9 +17,10 @@ import {
 import type LibreNotesPlugin from "../main";
 import type { EraserMode } from "../types/ink";
 import type { PageMode, PageOrientation, PageSizePreset, PaperTint } from "../types/notebook";
-import type { StylusButtonAction } from "../types/settings";
+import { DEFAULT_SETTINGS, type LibreNotesSettings, type StylusButtonAction } from "../types/settings";
 import { TEMPLATE_CATALOG } from "../templates/TemplateRenderer";
 import { appendIcon, type IconName } from "../ui/Icons";
+import { twoStepClick } from "../ui/CreateItemModal";
 import { HandwritingTrainerModal } from "../ui/Modals";
 import { styleDestructive } from "../ui/ObsidianCompat";
 
@@ -135,6 +137,22 @@ const SECTIONS: SectionMeta[] = [
     },
   },
 ];
+
+/** Default settings, keeping what the user made or chose for their files: root folder, stamps, folder looks. */
+export function resetSettingsToDefaults(current: LibreNotesSettings): LibreNotesSettings {
+  return {
+    ...DEFAULT_SETTINGS,
+    notebooksRoot: current.notebooksRoot,
+    myStamps: current.myStamps,
+    folderColors: current.folderColors ?? {},
+    folderStyles: current.folderStyles ?? {},
+    favoriteColors: [...DEFAULT_SETTINGS.favoriteColors],
+    stylus: { ...DEFAULT_SETTINGS.stylus },
+    defaultTemplate: { ...DEFAULT_SETTINGS.defaultTemplate },
+    speechToText: { ...DEFAULT_SETTINGS.speechToText },
+    penPresets: DEFAULT_SETTINGS.penPresets.map((p) => ({ ...p, style: { ...p.style } })),
+  };
+}
 
 /**
  * Shared FineNotes-inspired categorized Settings renderer used by both
@@ -693,6 +711,9 @@ function renderTroubleshootingSection(containerEl: HTMLElement, plugin: LibreNot
       }),
     );
 
+  new Setting(containerEl).setName("Collaboration").setHeading();
+  addCollabSettings(containerEl, plugin);
+
   new Setting(containerEl)
     .setName("Re-index offline search library")
     .setDesc("Rescans all notebooks in your vault to refresh full-text, tag, LaTeX, and handwriting search.")
@@ -718,24 +739,22 @@ function renderTroubleshootingSection(containerEl: HTMLElement, plugin: LibreNot
 
   new Setting(containerEl)
     .setName("Reset settings to defaults")
-    .setDesc("Restores default pen presets, palm rejection, and paper settings without touching any notebooks.")
+    .setDesc("Restores default pen presets, palm rejection, and paper settings without touching notebooks, your stamps or folder styles.")
     .addButton((btn) =>
       styleDestructive(btn)
         .setButtonText("Reset Defaults")
-        .onClick(async () => {
-          const root = plugin.settings.notebooksRoot;
-          const { DEFAULT_SETTINGS } = await import("../types/settings");
-          plugin.settings = {
-            ...DEFAULT_SETTINGS,
-            notebooksRoot: root,
-            stylus: { ...DEFAULT_SETTINGS.stylus },
-            defaultTemplate: { ...DEFAULT_SETTINGS.defaultTemplate },
-            speechToText: { ...DEFAULT_SETTINGS.speechToText },
-            penPresets: DEFAULT_SETTINGS.penPresets.map((p) => ({ ...p, style: { ...p.style } })),
-          };
-          await plugin.saveSettings();
-          new Notice("LibreNotes settings reset to defaults.");
-        }),
+        .onClick(
+          twoStepClick(
+            (text) => btn.setButtonText(text),
+            { idle: "Reset Defaults", confirm: "Click again to reset" },
+            async () => {
+              plugin.settings = resetSettingsToDefaults(plugin.settings);
+              plugin.store.versionHistory.setMaxSnapshots(plugin.settings.maxVersionSnapshotsPerPage);
+              await plugin.saveSettings();
+              new Notice("LibreNotes settings reset to defaults.");
+            },
+          ),
+        ),
     );
 }
 

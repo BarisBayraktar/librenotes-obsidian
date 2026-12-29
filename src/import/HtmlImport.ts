@@ -28,7 +28,13 @@ function joinPath(base: string, rel: string): string {
   const parts = base.split("/").slice(0, -1);
   for (const seg of rel.split("#")[0].split("/")) {
     if (seg === "..") parts.pop();
-    else if (seg && seg !== ".") parts.push(decodeURIComponent(seg));
+    else if (seg && seg !== ".") {
+      try {
+        parts.push(decodeURIComponent(seg));
+      } catch {
+        parts.push(seg); // a literal "%" in a file name
+      }
+    }
   }
   return parts.join("/");
 }
@@ -131,7 +137,10 @@ export function htmlToBlocks(root: XmlNode, path: string, files: Files): FlowBlo
         push(ann ? textContent(ann) : textContent(c), { ...style, italic: true }, template);
       } else if (BLOCK.has(name) || name === "li") {
         const a = align(c);
-        startPara({ ...template, ...(a ? { align: a } : {}) });
+        // <li><p>…</p></li>: the item's first block keeps the bullet or number
+        const pending: RichTextParagraph | null = cur;
+        if (pending?.list && !pending.runs.some((r) => r.text.trim())) cur = { ...pending, runs: [], ...(a ? { align: a } : {}) };
+        else startPara({ ...template, ...(a ? { align: a } : {}) });
         walk(c, style, template, listDepth);
         endPara();
       } else {

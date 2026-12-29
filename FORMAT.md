@@ -94,3 +94,12 @@ Each `pages/<NNN>.ink` file is UTF-8 formatted JSON:
 ## Portable `.librenote` Archive
 
 A `.librenote` file is a standard ZIP archive containing `notebook.json`, `pages/*.ink`, `index/`, `attachments/`, `audio/`, and `templates/` (excluding transient `.recovery/`, `.history/`, and `.trash/`).
+
+## Collaboration files (`collab/`, optional)
+
+Written only while collaboration is on. Each device writes only its own files, so a sync tool never has to merge them.
+
+- `collab/devices/<deviceId>.json`: `{ id, name, color, lastSeen, pageId? }`
+- `collab/<pageId>/<deviceId>.json`: `{ device, items: { <itemId>: { t, kind, v } } }`, the newest change this device made to each item. `kind` is `stroke`, `element` or `meta` (key `@meta`: page settings), `t` is the time in ms, and `v` is the item, or `null` when it was deleted.
+
+For each item the change with the highest `t` wins (then the highest device id). Strokes and elements carry an optional `by`: the id of the device that added them. The `.ink` files stay complete on their own and can be read without this folder.

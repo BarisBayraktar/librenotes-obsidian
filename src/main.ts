@@ -5,10 +5,10 @@
  */
 
 import { sanitizeMyStamps } from "./tools/Stamps";
-import { addIcon, Notice, Plugin, TFile, WorkspaceLeaf } from "obsidian";
+import { addIcon, Notice, Platform, Plugin, TFile, WorkspaceLeaf } from "obsidian";
 import { DEFAULT_SETTINGS, type LibreNotesSettings } from "./types/settings";
 import { ObsidianFileSystemAdapter } from "./notebook/FileSystemAdapter";
-import { NotebookStore } from "./notebook/NotebookStore";
+import { NotebookStore, type CollabDevice } from "./notebook/NotebookStore";
 import { isLibreNotesMarkdown } from "./notebook/MarkdownBridge";
 import { HandwritingRecognizer, type HandwritingProfileData } from "./recognition/HandwritingRecognizer";
 import { SearchEngine } from "./search/SearchEngine";
@@ -21,8 +21,11 @@ import { TipsView, VIEW_TYPE_LIBRENOTES_TIPS } from "./ui/TipsView";
 import { CreateNotebookModal, ImportFileModal } from "./ui/Modals";
 import { LIBRENOTES_RIBBON_ICON_INNER } from "./ui/Icons";
 import { joinVaultPath } from "./utils/sanitize";
+import { generateId } from "./utils/id";
 import { CreateItemModal } from "./ui/CreateItemModal";
 import { CourseMarkersModal } from "./ui/LectureModals";
+
+const DEVICE_KEY = "librenotes-device";
 
 /** What a just-created lecture should do once it opens (enter instructor mode, record, play). */
 export interface PendingLectureStart {
@@ -53,6 +56,7 @@ export default class LibreNotesPlugin extends Plugin {
       this.settings.notebooksRoot,
       this.settings.maxVersionSnapshotsPerPage,
     );
+    this.loadDevice();
     this.searchEngine = new SearchEngine();
     this.recognizer = new HandwritingRecognizer(await this.loadHandwritingProfile());
     this.obsidianIntegration = new ObsidianIntegration(
@@ -334,13 +338,94 @@ export default class LibreNotesPlugin extends Plugin {
     await this.fsAdapter.writeText(this.profilePath(), JSON.stringify(profile, null, 2));
   }
 
+  // ─── Collaboration: this device ────────────────────────────────────────────
+
+  /** Name and color of this device. Kept outside data.json, which sync tools copy to every device. */
+  public device: CollabDevice = { id: "", name: "", color: "#8b5cf6" };
+
+  defaultDeviceName(): string {
+    return Platform.isTablet ? "Tablet" : Platform.isPhone ? "Phone" : "Computer";
+  }
+
+  /** Obsidian made its per-vault local storage public in 1.8.7; older versions get the browser's. */
+  private readDevice(): Partial<CollabDevice> | null {
+    try {
+      if (typeof this.app.loadLocalStorage === "function") {
+        return this.app.loadLocalStorage(DEVICE_KEY) as Partial<CollabDevice> | null;
+      }
+      return JSON.parse(window.localStorage.getItem(DEVICE_KEY) ?? "null") as Partial<CollabDevice> | null;
+    } catch {
+      return null;
+    }
+  }
+
+  private storeDevice(): void {
+    if (typeof this.app.saveLocalStorage === "function") this.app.saveLocalStorage(DEVICE_KEY, this.device);
+    else window.localStorage.setItem(DEVICE_KEY, JSON.stringify(this.device));
+  }
+
+  private loadDevice(): void {
+    const saved = this.readDevice();
+    const id = typeof saved?.id === "string" && saved.id ? saved.id : generateId("dev");
+    const colors = ["#8b5cf6", "#0ea5e9", "#10b981", "#f59e0b", "#ec4899", "#ef4444"];
+    const sum = [...id].reduce((n, ch) => n + ch.charCodeAt(0), 0);
+    this.device = {
+      id,
+      name: typeof saved?.name === "string" && saved.name ? saved.name : this.defaultDeviceName(),
+      color: typeof saved?.color === "string" && saved.color ? saved.color : colors[sum % colors.length],
+    };
+    if (saved?.id !== id) this.storeDevice();
+    this.applyCollab();
+  }
+
+  updateDevice(change: Partial<Pick<CollabDevice, "name" | "color">>): void {
+    this.device = { ...this.device, ...change };
+    this.storeDevice();
+    this.applyCollab();
+  }
+
+  applyCollab(): void {
+    this.store.collabDevice = this.settings.collabEnabled ? { ...this.device } : null;
+  }
+
+  // ─── Renaming, moving and trashing notebooks that are open ─────────────────
+
+  /**
+   * Runs a rename, move or delete of the notebook or folder at `dir`. Open views save first, then
+   * follow their notebook to its new place, or close when it is gone.
+   */
+  async movingNotebooks<T>(dir: string, change: () => Promise<T>): Promise<T> {
+    const views = this.app.workspace
+      .getLeavesOfType(VIEW_TYPE_LIBRENOTES_CANVAS)
+      .map((leaf) => leaf.view)
+      .filter((view): view is CanvasView => view instanceof CanvasView)
+      .flatMap((view) => {
+        const open = view.getNotebookDir();
+        return open && (open === dir || open.startsWith(`${dir}/`)) ? [{ view, open, id: view.getNotebookId() }] : [];
+      });
+    for (const { view } of views) await view.settleNotebook();
+    try {
+      return await change();
+    } finally {
+      if (views.length > 0) {
+        const all = await this.store.listNotebooks();
+        for (const { view, open, id } of views) {
+          const now = all.find((nb) => nb.dirPath === open) ?? all.find((nb) => nb.metadata.id === id);
+          if (now) await view.relocateNotebook(now.dirPath);
+          else if (!(await this.fsAdapter.exists(open))) view.leaf.detach();
+        }
+      }
+    }
+  }
+
   async loadSettings(): Promise<void> {
     const loaded = (await this.loadData()) as (Partial<LibreNotesSettings> & { localAi?: unknown }) | null;
     const saved = loaded ?? {};
     // The local AI bridge was removed; drop its stale settings block from older data.json files.
     delete saved.localAi;
     this.settings = {
-      ...DEFAULT_SETTINGS,
+      // A copy: editing a pen must not change the defaults that Reset Defaults goes back to
+      ...(JSON.parse(JSON.stringify(DEFAULT_SETTINGS)) as LibreNotesSettings),
       ...saved,
       stylus: { ...DEFAULT_SETTINGS.stylus, ...(saved.stylus ?? {}) },
       defaultTemplate: { ...DEFAULT_SETTINGS.defaultTemplate, ...(saved.defaultTemplate ?? {}) },

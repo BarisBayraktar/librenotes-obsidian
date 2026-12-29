@@ -160,7 +160,9 @@ function linesOf(words: readonly PdfWord[], range: PdfWordRange): PdfWord[][] {
     const prev = line?.[line.length - 1];
     const height = word.box.maxY - word.box.minY;
     // Side by side but far apart is the next column (or table cell), not the same line
-    if (prev && sameLine(prev.box, word.box) && Math.abs(word.box.minX - prev.box.maxX) < height * 3) line.push(word);
+    // (in either direction, since right-to-left text continues to the left)
+    const gap = prev ? Math.max(word.box.minX - prev.box.maxX, prev.box.minX - word.box.maxX) : Infinity;
+    if (prev && sameLine(prev.box, word.box) && gap < height * 3) line.push(word);
     else lines.push([word]);
   }
   return lines;

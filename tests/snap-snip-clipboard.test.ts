@@ -310,6 +310,35 @@ describe("pointer gestures on the canvas", () => {
     };
   }
 
+  it("keeps the gradient of a special effect ink when the shape snaps, and in exports", () => {
+    vi.useFakeTimers();
+    vi.stubGlobal("window", globalThis);
+    try {
+      const p = page();
+      const v = openView("A", p, new Map());
+      const style = (v as unknown as { activeStyle: Stroke["style"] }).activeStyle;
+      style.effect = "galaxy";
+      const pen = drive(v);
+      const path = handDrawn(regularPolygon(C, R, 4, 0.3), 3, 0.8);
+      pen.down(path[0]);
+      for (const q of path.slice(1)) pen.move(q);
+      vi.advanceTimersByTime(600);
+      pen.up(path[path.length - 1]);
+      const el = p.elements[0] as ShapeElement;
+      expect(el.effect).toBe("galaxy");
+      const svg = new SvgExporter().exportPageToSvg(p);
+      expect(svg).toContain(`stroke="url(#ln-shape-${el.id})"`);
+      expect(svg).toContain(`<linearGradient id="ln-shape-${el.id}" gradientUnits="userSpaceOnUse"`);
+
+      v.lassoTool.selectByIds([], [el.id], p);
+      v.lassoTool.recolorSelection(p, "#ff0000");
+      expect(new SvgExporter().exportPageToSvg(p)).not.toContain("ln-shape-");
+    } finally {
+      vi.unstubAllGlobals();
+      vi.useRealTimers();
+    }
+  });
+
   it("offers copy, cut and paste on a right-click with the lasso, but not on a right-drag", async () => {
     const p = page();
     const s = stroke([{ x: 10, y: 10 }, { x: 40, y: 40 }]);

@@ -25,6 +25,19 @@ import {
   serializePageData,
   type ParseResult,
 } from "./FormatSchema";
+import {
+  applyChanges,
+  differsFromBaseline,
+  fingerprint,
+  mergePageInto,
+  META_KEY,
+  recordChanges,
+  takeBaseline,
+  winningChanges,
+  type DeviceChanges,
+  type ItemChange,
+  type PageBaseline,
+} from "./PageMerge";
 import { RecoveryJournal, type JournalRecoveryReport } from "./RecoveryJournal";
 import { renderNotebookMarkdown } from "./MarkdownBridge";
 import { VersionHistoryManager } from "../history/VersionHistory";
@@ -53,6 +66,19 @@ export interface NotebookHandle {
   dirPath: string;
   /** Vault-relative path to `<Name>.note.md` */
   markdownPath: string;
+}
+
+/** This device, when collaboration through a synced vault is on. */
+export interface CollabDevice {
+  id: string;
+  name: string;
+  color: string;
+}
+
+/** What a device last told the others about itself (`collab/devices/<id>.json`). */
+export interface DevicePresence extends CollabDevice {
+  lastSeen: number;
+  pageId?: string;
 }
 
 export interface LoadedNotebook {
@@ -85,6 +111,15 @@ export interface LoadedNotebook {
 export class NotebookStore {
   public readonly journal: RecoveryJournal;
   public readonly versionHistory: VersionHistoryManager;
+  /** Set while collaboration is on */
+  public collabDevice: CollabDevice | null = null;
+
+  /** Per open page: its content when last read/written, and the fingerprint of that file (null: never saved cleanly) */
+  private readonly baselines = new WeakMap<PageData, PageBaseline & { disk: string | null }>();
+  /** Per metadata object: the pages and recordings it has known, to tell "removed here" from "added elsewhere" */
+  private readonly knownIds = new WeakMap<NotebookMetadata, { pages: Set<string>; audio: Set<string> }>();
+  private readonly locks = new Map<string, Promise<unknown>>();
+  private readonly changeLogCache = new Map<string, { stamp: string; log: DeviceChanges }>();
 
   constructor(
     private readonly fs: FileSystemAdapter,
@@ -101,6 +136,59 @@ export class NotebookStore {
 
   getNotebooksRoot(): string {
     return this.notebooksRoot;
+  }
+
+  /** Folder a notebook really lives in, relative to the notebooks root. */
+  private folderOf(dirPath: string): string {
+    const parent = dirPath.slice(0, Math.max(0, dirPath.lastIndexOf("/")));
+    const prefix = `${this.notebooksRoot}/`;
+    return parent.startsWith(prefix) ? parent.slice(prefix.length) : "";
+  }
+
+  /** Runs `job` after earlier jobs with the same key, so two saves of one file cannot interleave. */
+  private async exclusive<T>(key: string, job: () => Promise<T>): Promise<T> {
+    const before = this.locks.get(key) ?? Promise.resolve();
+    const run = before.catch(() => undefined).then(job);
+    this.locks.set(key, run);
+    try {
+      return await run;
+    } finally {
+      if (this.locks.get(key) === run) this.locks.delete(key);
+    }
+  }
+
+  private remember(page: PageData, raw: string | null): void {
+    this.baselines.set(page, { ...takeBaseline(page), disk: raw === null ? null : fingerprint(raw) });
+  }
+
+  private rememberIds(metadata: NotebookMetadata): void {
+    const known = this.knownIds.get(metadata) ?? { pages: new Set<string>(), audio: new Set<string>() };
+    for (const id of metadata.pageOrder) known.pages.add(id);
+    for (const rec of metadata.audioRecordings) known.audio.add(rec.id);
+    this.knownIds.set(metadata, known);
+  }
+
+  /** True when the page changed since it was last read from or written to disk. */
+  hasUnsavedChanges(page: PageData): boolean {
+    const base = this.baselines.get(page);
+    return !base || differsFromBaseline(page, base);
+  }
+
+  /** Keeps the raw text of a damaged file before something else is written in its place. */
+  private async keepDamagedCopy(dir: string, name: string, raw: string): Promise<void> {
+    if (!raw.trim()) return;
+    const copy = joinVaultPath(dir, ".recovery", `damaged-${fingerprint(raw).replace(":", "-")}-${name}.txt`);
+    if (!(await this.fs.exists(copy))) await this.fs.writeText(copy, raw);
+  }
+
+  /** First free path for `name` in `dir`: "photo.png", "photo 2.png"… */
+  private async freePath(dir: string, name: string): Promise<string> {
+    const dot = name.lastIndexOf(".");
+    const stem = dot > 0 ? name.slice(0, dot) : name;
+    const ext = dot > 0 ? name.slice(dot) : "";
+    let path = joinVaultPath(dir, name);
+    for (let n = 2; await this.fs.exists(path); n++) path = joinVaultPath(dir, `${stem} ${n}${ext}`);
+    return path;
   }
 
   private trashRoot(): string {
@@ -232,9 +320,12 @@ export class NotebookStore {
 
     for (const page of pages) {
       const pPath = joinVaultPath(baseDir, "pages", pageFiles[page.id]);
-      await this.fs.writeText(pPath, serializePageData(page));
+      const raw = serializePageData(page);
+      await this.fs.writeText(pPath, raw);
+      this.remember(page, raw);
     }
     await this.fs.writeText(this.notebookMetadataPath(baseDir), JSON.stringify(metadata, null, 2));
+    this.rememberIds(metadata);
     await this.fs.writeText(this.notebookIndexPath(baseDir), JSON.stringify(index, null, 2));
 
     const markdownPath = this.notebookMarkdownPath(baseDir, finalTitle);
@@ -265,6 +356,7 @@ export class NotebookStore {
         try {
           const raw = await this.fs.readText(metaPath);
           const parsed = parseNotebookMetadata(raw, dir.split("/").pop() || "Notebook");
+          parsed.data.folder = this.folderOf(dir); // Where it is, not where it once was
           results.push({
             metadata: parsed.data,
             dirPath: dir,
@@ -304,7 +396,7 @@ export class NotebookStore {
    */
   async moveNotebookToFolder(handle: NotebookHandle, targetFolder: string): Promise<NotebookHandle> {
     const cleanFolder = targetFolder ? sanitizeVaultPath(targetFolder) : "";
-    if (cleanFolder === handle.metadata.folder) {
+    if (cleanFolder === this.folderOf(handle.dirPath)) {
       return handle;
     }
 
@@ -321,8 +413,7 @@ export class NotebookStore {
     }
     await this.fs.rename(handle.dirPath, destDir);
 
-    handle.metadata.folder = cleanFolder;
-    await this.saveMetadata(destDir, handle.metadata);
+    await this.updateMetadata(destDir, (m) => (m.folder = cleanFolder), handle.metadata);
     return {
       metadata: handle.metadata,
       dirPath: destDir,
@@ -343,9 +434,7 @@ export class NotebookStore {
       return handle;
     }
 
-    const parentDir = handle.metadata.folder
-      ? joinVaultPath(this.notebooksRoot, handle.metadata.folder)
-      : this.notebooksRoot;
+    const parentDir = handle.dirPath.slice(0, Math.max(0, handle.dirPath.lastIndexOf("/"))) || this.notebooksRoot;
     let destDir = joinVaultPath(parentDir, cleanTitle);
     let suffix = 1;
     while (destDir !== handle.dirPath && (await this.fs.exists(destDir))) {
@@ -365,9 +454,8 @@ export class NotebookStore {
       await this.fs.rename(oldMdInNewDir, newMdPath);
     }
 
-    handle.metadata.title = finalTitle;
-    handle.metadata.updatedAt = Date.now();
-    await this.saveMetadata(destDir, handle.metadata);
+    // On top of what is on disk: the caller's copy may be older (the Library caches its list)
+    await this.updateMetadata(destDir, (m) => (m.title = finalTitle), handle.metadata);
 
     const updatedHandle: NotebookHandle = {
       metadata: handle.metadata,
@@ -425,16 +513,10 @@ export class NotebookStore {
       await this.fs.mkdir(newFull);
     }
 
-    // Update `metadata.folder` inside all notebooks that lived under `cleanOld`
-    const all = await this.listNotebooks();
-    const oldPrefix = `${cleanOld}/`;
-    for (const nb of all) {
-      if (nb.metadata.folder === cleanOld) {
-        nb.metadata.folder = newFolderPath;
-        await this.saveMetadata(nb.dirPath, nb.metadata);
-      } else if (nb.metadata.folder.startsWith(oldPrefix)) {
-        nb.metadata.folder = `${newFolderPath}/${nb.metadata.folder.slice(oldPrefix.length)}`;
-        await this.saveMetadata(nb.dirPath, nb.metadata);
+    // listNotebooks reads the folder from the notebook's location, so only the stored copy needs updating
+    for (const nb of await this.listNotebooks()) {
+      if (nb.metadata.folder === newFolderPath || nb.metadata.folder.startsWith(`${newFolderPath}/`)) {
+        await this.updateMetadata(nb.dirPath, (m) => (m.folder = nb.metadata.folder));
       }
     }
 
@@ -449,7 +531,7 @@ export class NotebookStore {
   async deleteFolder(
     folderPath: string,
     mode: "keep-notebooks" | "trash-notebooks" = "keep-notebooks",
-  ): Promise<{ movedCount: number; trashedCount: number; parentFolder: string }> {
+  ): Promise<{ movedCount: number; trashedCount: number; parentFolder: string; folderKept: boolean }> {
     const clean = sanitizeVaultPath(folderPath);
     if (!clean) {
       throw new Error("Invalid folder path.");
@@ -477,11 +559,21 @@ export class NotebookStore {
     }
 
     const fullPath = joinVaultPath(this.notebooksRoot, clean);
-    if (await this.fs.exists(fullPath)) {
+    // Anything still in there is not a notebook this method dealt with (other notes, a damaged
+    // notebook): never delete it along with the folder.
+    const folderKept = await this.holdsFiles(fullPath);
+    if (!folderKept && (await this.fs.exists(fullPath))) {
       await this.fs.rmdir(fullPath, true);
     }
 
-    return { movedCount, trashedCount, parentFolder };
+    return { movedCount, trashedCount, parentFolder, folderKept };
+  }
+
+  private async holdsFiles(dir: string): Promise<boolean> {
+    const listed = await this.fs.list(dir);
+    if (listed.files.some((f) => !/(^|\/)(\.DS_Store|Thumbs\.db|desktop\.ini)$/i.test(f))) return true;
+    for (const sub of listed.folders) if (await this.holdsFiles(sub)) return true;
+    return false;
   }
 
   /**
@@ -542,9 +634,11 @@ export class NotebookStore {
   }
 
   /**
-   * Opens a notebook from disk, running crash recovery, schema migration, and malformed-file salvage.
+   * Reads a notebook from disk, running crash recovery, schema migration, and malformed-file salvage.
+   * Repairs are written back only with `opened` (the user opened it), never when it is just being
+   * indexed or embedded: a half-synced file must not be replaced behind the user's back.
    */
-  async loadNotebook(dirPath: string): Promise<LoadedNotebook> {
+  async loadNotebook(dirPath: string, opts: { opened?: boolean } = {}): Promise<LoadedNotebook> {
     const warnings: string[] = [];
     const recoveryReport = await this.journal.recoverPendingWrites(dirPath);
     if (recoveryReport.recoveredPages.length > 0) {
@@ -557,7 +651,10 @@ export class NotebookStore {
     const metaRaw = await this.fs.readText(metaPath);
     const metaParsed = parseNotebookMetadata(metaRaw, dirPath.split("/").pop() || "Notebook");
     const metadata = metaParsed.data;
+    metadata.folder = this.folderOf(dirPath);
+    this.rememberIds(metadata); // Also the entries dropped below, so saving does not bring them back
     warnings.push(...metaParsed.warnings);
+    if (metaParsed.recovered && opts.opened) await this.keepDamagedCopy(dirPath, "notebook.json", metaRaw);
 
     // Load pages in order; also discover any orphaned .ink files in pages/
     const pagesDir = joinVaultPath(dirPath, "pages");
@@ -603,13 +700,16 @@ export class NotebookStore {
           id: pageId,
           pageNumber: pageNum,
         });
+        parsed.data.id = pageId;
         parsed.data.pageNumber = pageNum;
         pages.push(parsed.data);
         warnings.push(...parsed.warnings);
+        // A file that did not read back whole counts as "not saved", so a copy is kept before it is replaced
+        this.remember(parsed.data, parsed.recovered || parsed.warnings.length > 0 ? null : raw);
       } else {
         warnings.push(`Missing page file ${filename}; recreated empty placeholder page.`);
         const dims = resolvePageDimensions(metadata.defaultPageSize, metadata.defaultOrientation);
-        pages.push({
+        const placeholder: PageData = {
           formatVersion: FORMAT_VERSION,
           id: pageId,
           pageNumber: pageNum,
@@ -623,13 +723,16 @@ export class NotebookStore {
           elements: [],
           createdAt: Date.now(),
           updatedAt: Date.now(),
-        });
+        };
+        pages.push(placeholder);
+        this.remember(placeholder, null);
       }
       pageNum++;
     }
 
     if (metadataRepaired) metadata.pageOrder = keptOrder;
 
+    const mergedCopies: { path: string; page: PageData }[] = [];
     // Salvage any untracked .ink files in pages/ (e.g. from sync conflict or manual copy)
     for (const fPath of existingFiles.files) {
       const name = fPath.split("/").pop() ?? "";
@@ -637,8 +740,19 @@ export class NotebookStore {
       try {
         const raw = await this.fs.readText(fPath);
         const parsed = parsePageData(raw, { pageNumber: pageNum });
+        const twin = pages.find((p) => p.id === parsed.data.id);
+        if (twin && /conflict/i.test(name)) {
+          // A sync tool kept two versions of one page: put the ink of both on it
+          mergedCopies.push({ path: fPath, page: twin });
+          if (mergePageInto(twin, parsed.data, null)) {
+            warnings.push(`Merged the ink of ${name} into page ${twin.pageNumber}.`);
+          }
+          continue;
+        }
+        if (twin) parsed.data.id = generateId("pg");
         parsed.data.pageNumber = pageNum;
         pages.push(parsed.data);
+        this.remember(parsed.data, parsed.recovered || parsed.warnings.length > 0 ? null : raw);
         metadata.pageOrder.push(parsed.data.id);
         metadata.pageFiles[parsed.data.id] = name;
         warnings.push(`Discovered & attached untracked page file: ${name}`);
@@ -672,15 +786,28 @@ export class NotebookStore {
     }
 
     const index = await this.loadHandwritingIndex(dirPath, metadata.id);
-    metadata.lastOpenedAt = Date.now();
-    await this.saveMetadata(dirPath, metadata);
+    this.rememberIds(metadata);
+    const handle: NotebookHandle = {
+      metadata,
+      dirPath,
+      markdownPath: this.notebookMarkdownPath(dirPath, metadata.title),
+    };
+    if (this.collabDevice) {
+      for (const page of pages) await this.pullChanges(handle, page, true);
+    }
+    if (opts.opened) {
+      metadata.lastOpenedAt = Date.now();
+      // A damaged notebook.json may still be on its way from another device: leave it until something is edited
+      if (!metaParsed.recovered) await this.saveMetadata(dirPath, metadata);
+      for (const copy of mergedCopies) {
+        await this.savePage(handle, copy.page);
+        const name = copy.path.split("/").pop() ?? "page.ink";
+        await this.fs.rename(copy.path, await this.freePath(joinVaultPath(dirPath, ".recovery"), `merged-${name}`));
+      }
+    }
 
     return {
-      handle: {
-        metadata,
-        dirPath,
-        markdownPath: this.notebookMarkdownPath(dirPath, metadata.title),
-      },
+      handle,
       pages,
       index,
       recoveryReport,
@@ -697,8 +824,61 @@ export class NotebookStore {
   }
 
   async saveMetadata(dirPath: string, metadata: NotebookMetadata): Promise<void> {
-    metadata.updatedAt = Date.now();
-    await this.fs.writeText(this.notebookMetadataPath(dirPath), JSON.stringify(metadata, null, 2));
+    await this.exclusive(this.notebookMetadataPath(dirPath), async () => {
+      metadata.updatedAt = Date.now();
+      const merged = await this.withAdditionsFromDisk(dirPath, metadata);
+      await this.fs.writeText(this.notebookMetadataPath(dirPath), JSON.stringify(merged, null, 2));
+      this.rememberIds(metadata);
+    });
+  }
+
+  /**
+   * Pages and recordings another device added since `metadata` was read stay in the file. New pages
+   * are not put into `metadata` itself, whose order must match the pages in memory (see pullPages).
+   */
+  private async withAdditionsFromDisk(dirPath: string, metadata: NotebookMetadata): Promise<NotebookMetadata> {
+    const known = this.knownIds.get(metadata);
+    const path = this.notebookMetadataPath(dirPath);
+    if (!known || !(await this.fs.exists(path))) return metadata;
+    const raw = await this.fs.readText(path);
+    const disk = parseNotebookMetadata(raw);
+    if (disk.recovered) {
+      await this.keepDamagedCopy(dirPath, "notebook.json", raw);
+      return metadata;
+    }
+    if (disk.data.id !== metadata.id) return metadata;
+    for (const rec of disk.data.audioRecordings) {
+      if (rec?.id && !known.audio.has(rec.id) && !metadata.audioRecordings.some((r) => r.id === rec.id)) {
+        metadata.audioRecordings.push(rec);
+      }
+    }
+    const added = this.pagesAddedOnDisk(metadata, disk.data, known.pages);
+    if (added.length === 0) return metadata;
+    const merged = { ...metadata, pageOrder: [...metadata.pageOrder], pageFiles: { ...metadata.pageFiles } };
+    for (const { id, after } of added) {
+      merged.pageOrder.splice(after ? merged.pageOrder.indexOf(after) + 1 : 0, 0, id);
+      merged.pageFiles[id] = disk.data.pageFiles[id];
+    }
+    return merged;
+  }
+
+  private pagesAddedOnDisk(
+    metadata: NotebookMetadata,
+    disk: NotebookMetadata,
+    known: ReadonlySet<string>,
+  ): { id: string; after: string | null }[] {
+    const order = new Set(metadata.pageOrder);
+    const files = new Set(Object.values(metadata.pageFiles));
+    const added: { id: string; after: string | null }[] = [];
+    let after: string | null = null;
+    for (const id of disk.pageOrder) {
+      if (order.has(id)) after = id;
+      else if (!known.has(id) && disk.pageFiles[id] && !files.has(disk.pageFiles[id])) {
+        added.push({ id, after });
+        after = id;
+      }
+    }
+    return added;
   }
 
   /** Page id → filename for `.ink` files in pages/ that notebook.json does not reference. */
@@ -751,9 +931,13 @@ export class NotebookStore {
     cached?: NotebookMetadata,
   ): Promise<NotebookMetadata> {
     const metaPath = this.notebookMetadataPath(dirPath);
-    const fresh = (await this.fs.exists(metaPath))
-      ? parseNotebookMetadata(await this.fs.readText(metaPath), dirPath.split("/").pop() || "Notebook").data
-      : cached;
+    let fresh = cached;
+    if (await this.fs.exists(metaPath)) {
+      const raw = await this.fs.readText(metaPath);
+      const parsed = parseNotebookMetadata(raw, dirPath.split("/").pop() || "Notebook");
+      if (parsed.recovered) await this.keepDamagedCopy(dirPath, "notebook.json", raw);
+      if (!parsed.recovered || !fresh) fresh = parsed.data;
+    }
     if (!fresh) throw new Error(`Notebook metadata not found: ${metaPath}`);
     mutate(fresh);
     await this.saveMetadata(dirPath, fresh);
@@ -772,12 +956,7 @@ export class NotebookStore {
     index?: HandwritingIndex,
     options?: { createSnapshot?: boolean; snapshotLabel?: string; syncMarkdown?: boolean },
   ): Promise<void> {
-    page.updatedAt = Date.now();
-    const filename = handle.metadata.pageFiles[page.id] ?? formatPageFilename(page.pageNumber);
-    handle.metadata.pageFiles[page.id] = filename;
-    const targetPath = joinVaultPath(handle.dirPath, "pages", filename);
-
-    await this.journal.safeWritePage(handle.dirPath, targetPath, page);
+    await this.exclusive(`${handle.metadata.id}/${page.id}`, () => this.writePage(handle, page));
 
     if (options?.createSnapshot) {
       await this.versionHistory.createSnapshot(
@@ -790,6 +969,185 @@ export class NotebookStore {
     if (options?.syncMarkdown !== false && allPages) {
       await this.syncMarkdownBridge(handle, allPages, index);
     }
+  }
+
+  private async writePage(handle: NotebookHandle, page: PageData): Promise<void> {
+    let filename = handle.metadata.pageFiles[page.id];
+    if (!filename) {
+      const free = await this.freePath(joinVaultPath(handle.dirPath, "pages"), formatPageFilename(page.pageNumber));
+      filename = free.split("/").pop()!;
+      handle.metadata.pageFiles[page.id] = filename;
+    }
+    const targetPath = joinVaultPath(handle.dirPath, "pages", filename);
+
+    const known = this.baselines.get(page);
+    const onDisk = (await this.fs.exists(targetPath)) ? await this.fs.readText(targetPath) : null;
+    if (onDisk !== null && known && known.disk === fingerprint(onDisk) && !differsFromBaseline(page, known)) {
+      return; // Already saved exactly like this
+    }
+    if (onDisk !== null && (!known || known.disk !== fingerprint(onDisk))) {
+      // Not the file this page was read from: another device or program wrote it meanwhile
+      const theirs = parsePageData(onDisk, { id: page.id });
+      if (theirs.recovered || theirs.warnings.length > 0) {
+        await this.keepDamagedCopy(handle.dirPath, filename, onDisk);
+      } else if (theirs.data.id === page.id && known) {
+        mergePageInto(page, theirs.data, known);
+      } else {
+        await this.versionHistory.createSnapshot(handle.dirPath, theirs.data, "Replaced file");
+      }
+    }
+
+    if (this.collabDevice) await this.publishChanges(handle, page);
+
+    page.updatedAt = Date.now();
+    const written = this.journal.safeWritePage(handle.dirPath, targetPath, page);
+    // Taken in the same tick as the text being written; edits made while it is written stay "unsaved"
+    const raw = serializePageData(page);
+    const base = takeBaseline(page);
+    await written;
+    this.baselines.set(page, { ...base, disk: fingerprint(raw) });
+  }
+
+  // ─── Collaboration through a synced vault ──────────────────────────────────
+
+  private changesDir(dirPath: string, pageId: string): string {
+    return joinVaultPath(dirPath, "collab", sanitizeFilename(pageId, "page"));
+  }
+
+  /** Every device's change log for a page. Unchanged files are not read again. */
+  private async readChangeLogs(dirPath: string, pageId: string): Promise<DeviceChanges[]> {
+    const dir = this.changesDir(dirPath, pageId);
+    if (!(await this.fs.exists(dir))) return [];
+    const logs: DeviceChanges[] = [];
+    for (const file of (await this.fs.list(dir)).files) {
+      const name = file.split("/").pop() ?? "";
+      if (!name.endsWith(".json")) continue;
+      const stat = await this.fs.stat(file);
+      const stamp = `${stat?.mtime}:${stat?.size}`;
+      const cached = this.changeLogCache.get(file);
+      if (cached && cached.stamp === stamp) {
+        logs.push(cached.log);
+        continue;
+      }
+      try {
+        const log = this.parseChangeLog(await this.fs.readText(file));
+        if (!log) continue;
+        this.changeLogCache.set(file, { stamp, log });
+        logs.push(log);
+      } catch {
+        // Half-synced: it is read again once the rest has arrived
+      }
+    }
+    return logs;
+  }
+
+  /** Change logs come from other people's devices, so their items pass the same checks as page files. */
+  private parseChangeLog(raw: string): DeviceChanges | null {
+    const data = JSON.parse(raw) as { device?: unknown; items?: unknown } | null;
+    if (!data || typeof data.device !== "string" || typeof data.items !== "object" || !data.items) return null;
+    const log: DeviceChanges = { device: data.device, items: {} };
+    for (const [id, value] of Object.entries(data.items as Record<string, Partial<ItemChange> | null>)) {
+      if (!value || typeof value.t !== "number" || !Number.isFinite(value.t)) continue;
+      // A device whose clock is far ahead must not win forever
+      const t = Math.min(value.t, Date.now() + 86_400_000);
+      if (value.v === null) {
+        log.items[id] = { t, kind: "stroke", v: null };
+      } else if (value.kind === "meta" && id === META_KEY) {
+        const { strokes: _s, elements: _e, checksum: _c, updatedAt: _u, pageNumber: _n, formatVersion: _f, ...meta } =
+          parsePageData(JSON.stringify({ ...value.v, formatVersion: FORMAT_VERSION })).data;
+        log.items[id] = { t, kind: "meta", v: JSON.parse(JSON.stringify(meta)) as Partial<PageData> };
+      } else if (value.kind === "stroke" || value.kind === "element") {
+        const key = value.kind === "stroke" ? "strokes" : "elements";
+        const item = parsePageData(JSON.stringify({ formatVersion: FORMAT_VERSION, [key]: [value.v] })).data[key][0];
+        if (item && item.id === id) log.items[id] = { t, kind: value.kind, v: item };
+      }
+    }
+    return log;
+  }
+
+  /** Brings other devices' changes onto `page`. Unsaved edits made here are left alone. */
+  async pullChanges(handle: NotebookHandle, page: PageData, includeOwn = false): Promise<boolean> {
+    const base = this.baselines.get(page);
+    if (!base || !this.collabDevice) return false;
+    const logs = await this.readChangeLogs(handle.dirPath, page.id);
+    if (logs.length === 0) return false;
+    return applyChanges(page, winningChanges(logs), base, includeOwn ? undefined : this.collabDevice.id);
+  }
+
+  private async publishChanges(handle: NotebookHandle, page: PageData): Promise<void> {
+    const device = this.collabDevice;
+    const base = this.baselines.get(page);
+    if (!device || !base) return;
+    await this.pullChanges(handle, page);
+    const logs = await this.readChangeLogs(handle.dirPath, page.id);
+    let newest = 0;
+    for (const log of logs) for (const change of Object.values(log.items)) newest = Math.max(newest, change.t);
+    const own = logs.find((l) => l.device === device.id);
+    const next: DeviceChanges = { device: device.id, items: { ...own?.items } };
+    if (!recordChanges(page, base, next, newest)) return;
+    const file = joinVaultPath(this.changesDir(handle.dirPath, page.id), `${sanitizeFilename(device.id, "device")}.json`);
+    await this.fs.writeText(file, JSON.stringify(next));
+    this.changeLogCache.delete(file);
+  }
+
+  /** Adds pages other devices created to the open notebook. Returns how many arrived. */
+  async pullPages(handle: NotebookHandle, pages: PageData[]): Promise<number> {
+    const known = this.knownIds.get(handle.metadata);
+    const path = this.notebookMetadataPath(handle.dirPath);
+    if (!known || !(await this.fs.exists(path))) return 0;
+    const disk = parseNotebookMetadata(await this.fs.readText(path));
+    if (disk.recovered || disk.data.id !== handle.metadata.id) return 0;
+    let count = 0;
+    for (const { id, after } of this.pagesAddedOnDisk(handle.metadata, disk.data, known.pages)) {
+      const filename = disk.data.pageFiles[id];
+      const file = joinVaultPath(handle.dirPath, "pages", filename);
+      if (!(await this.fs.exists(file))) continue; // Its file has not synced yet
+      const raw = await this.fs.readText(file);
+      const parsed = parsePageData(raw, { id });
+      if (parsed.recovered) continue;
+      parsed.data.id = id;
+      this.remember(parsed.data, parsed.warnings.length > 0 ? null : raw);
+      await this.pullChanges(handle, parsed.data, true);
+      if (pages.some((p) => p.id === id)) continue;
+      const at = after ? pages.findIndex((p) => p.id === after) + 1 : 0;
+      pages.splice(at, 0, parsed.data);
+      handle.metadata.pageOrder.splice(at, 0, id);
+      handle.metadata.pageFiles[id] = filename;
+      known.pages.add(id);
+      count++;
+    }
+    if (count > 0) this.renumberPages(pages);
+    return count;
+  }
+
+  /** Tells the other devices this one's name, and where it is. */
+  async writePresence(handle: NotebookHandle, pageId?: string): Promise<void> {
+    const device = this.collabDevice;
+    if (!device) return;
+    const file = joinVaultPath(handle.dirPath, "collab", "devices", `${sanitizeFilename(device.id, "device")}.json`);
+    const presence: DevicePresence = { ...device, lastSeen: Date.now(), ...(pageId ? { pageId } : {}) };
+    await this.fs.writeText(file, JSON.stringify(presence));
+  }
+
+  async listDevices(dirPath: string): Promise<DevicePresence[]> {
+    const devices: DevicePresence[] = [];
+    for (const file of (await this.fs.list(joinVaultPath(dirPath, "collab", "devices"))).files) {
+      try {
+        const raw = JSON.parse(await this.fs.readText(file)) as Partial<DevicePresence> | null;
+        if (!raw || typeof raw.id !== "string" || typeof raw.name !== "string") continue;
+        if (devices.some((d) => d.id === raw.id)) continue; // Sync conflict copy
+        devices.push({
+          id: raw.id,
+          name: raw.name.trim().slice(0, 40) || "Unnamed device",
+          color: /^#[0-9a-f]{6}$/i.test(raw.color ?? "") ? raw.color! : "#8b5cf6",
+          lastSeen: typeof raw.lastSeen === "number" ? raw.lastSeen : 0,
+          ...(typeof raw.pageId === "string" ? { pageId: raw.pageId } : {}),
+        });
+      } catch {
+        // Half-synced
+      }
+    }
+    return devices.sort((a, b) => b.lastSeen - a.lastSeen);
   }
 
   async syncMarkdownBridge(
@@ -875,7 +1233,11 @@ export class NotebookStore {
         ? Math.max(0, Math.min(pages.length, insertIndex))
         : pages.length;
 
+    // Also skip files notebook.json does not list (yet), such as a page another device just added
     const usedFiles = new Set(Object.values(handle.metadata.pageFiles));
+    for (const file of (await this.fs.list(joinVaultPath(handle.dirPath, "pages"))).files) {
+      usedFiles.add(file.split("/").pop() ?? "");
+    }
     let fileNum = pages.length + 1;
     const created: PageData[] = [];
 
@@ -924,7 +1286,10 @@ export class NotebookStore {
     for (const page of created) {
       const filename = handle.metadata.pageFiles[page.id];
       const pPath = joinVaultPath(handle.dirPath, "pages", filename);
-      await this.fs.writeText(pPath, serializePageData(page));
+      const raw = serializePageData(page);
+      const base = takeBaseline(page);
+      await this.fs.writeText(pPath, raw);
+      this.baselines.set(page, { ...base, disk: fingerprint(raw) });
     }
 
     await this.saveMetadata(handle.dirPath, handle.metadata);
@@ -1101,32 +1466,50 @@ export class NotebookStore {
 
     if (entry.kind === "notebook") {
       let target = entry.originalPath;
-      if (await this.fs.exists(target)) {
-        target = `${target} (Restored)`;
+      for (let n = 1; await this.fs.exists(target); n++) {
+        target = `${entry.originalPath} (Restored${n > 1 ? ` ${n}` : ""})`;
       }
       await this.fs.rename(entry.trashPath, target);
     } else if (entry.kind === "page") {
-      // Restore page file and re-attach to parent notebook metadata
-      await this.fs.rename(entry.trashPath, entry.originalPath);
-      const parentDir = entry.originalPath.replace(/\/pages\/[^/]+$/, "");
-      const metaPath = this.notebookMetadataPath(parentDir);
-      if (await this.fs.exists(metaPath)) {
-        const metaRaw = await this.fs.readText(metaPath);
-        const meta = parseNotebookMetadata(metaRaw).data;
-        const pageRaw = await this.fs.readText(entry.originalPath);
-        const page = parsePageData(pageRaw).data;
-        const filename = entry.originalPath.split("/").pop() ?? formatPageFilename(meta.pageOrder.length + 1);
-        if (!meta.pageOrder.includes(page.id)) {
-          meta.pageOrder.push(page.id);
-        }
-        meta.pageFiles[page.id] = filename;
-        await this.saveMetadata(parentDir, meta);
-      }
+      await this.restorePage(entry);
     }
 
     entries.splice(idx, 1);
-    await this.fs.writeText(this.trashManifestPath(), JSON.stringify(entries, null, 2));
+    await this.writeTrashManifest(entries);
     return entry;
+  }
+
+  private async restorePage(entry: TrashEntry): Promise<void> {
+    // The notebook may have been renamed or moved since
+    let parentDir = entry.originalPath.replace(/\/pages\/[^/]+$/, "");
+    const owner = (await this.listNotebooks()).find((nb) => nb.metadata.id === entry.parentNotebookId);
+    if (owner) parentDir = owner.dirPath;
+    if (!(await this.fs.exists(this.notebookMetadataPath(parentDir)))) {
+      throw new Error("The notebook this page belongs to is not in the Library. Restore the notebook first.");
+    }
+    const raw = await this.fs.readText(entry.trashPath);
+    const page = parsePageData(raw).data;
+    const target = await this.freePath(joinVaultPath(parentDir, "pages"), entry.originalPath.split("/").pop() ?? "page.ink");
+    await this.fs.rename(entry.trashPath, target);
+    await this.updateMetadata(parentDir, (meta) => {
+      const id = meta.pageOrder.includes(page.id) ? generateId("pg") : page.id;
+      meta.pageOrder.push(id);
+      meta.pageFiles[id] = target.split("/").pop()!;
+    });
+  }
+
+  /** Writes the Trash list, keeping a copy of the current file when it cannot be read. */
+  private async writeTrashManifest(entries: readonly TrashEntry[]): Promise<void> {
+    const path = this.trashManifestPath();
+    if (await this.fs.exists(path)) {
+      const raw = await this.fs.readText(path);
+      try {
+        if (!Array.isArray(JSON.parse(raw))) throw new Error("not a list");
+      } catch {
+        await this.keepDamagedCopy(this.trashRoot(), "manifest.json", raw);
+      }
+    }
+    await this.fs.writeText(path, JSON.stringify(entries, null, 2));
   }
 
   /**
@@ -1143,11 +1526,12 @@ export class NotebookStore {
       await this.fs.remove(entry.trashPath);
     }
     entries.splice(idx, 1);
-    await this.fs.writeText(this.trashManifestPath(), JSON.stringify(entries, null, 2));
+    await this.writeTrashManifest(entries);
   }
 
   /**
-   * Saves a binary attachment (image, PDF, sticker) inside `<notebook>/attachments/`.
+   * Saves a binary attachment (image, PDF, sticker) inside `<notebook>/attachments/` and returns its
+   * path. A different file that already has this name is kept; the new one gets a number.
    */
   async saveAttachment(
     dirPath: string,
@@ -1155,10 +1539,15 @@ export class NotebookStore {
     data: Uint8Array,
   ): Promise<string> {
     const safeName = sanitizeFilename(filename, "attachment.bin");
-    const relPath = joinVaultPath("attachments", safeName);
-    const fullPath = joinVaultPath(dirPath, relPath);
+    const dir = joinVaultPath(dirPath, "attachments");
+    const wanted = joinVaultPath(dir, safeName);
+    if ((await this.fs.exists(wanted)) && (await this.fs.stat(wanted))?.size === data.byteLength) {
+      const same = await this.fs.readBinary(wanted);
+      if (same.every((byte, i) => byte === data[i])) return joinVaultPath("attachments", safeName);
+    }
+    const fullPath = await this.freePath(dir, safeName);
     await this.fs.writeBinary(fullPath, data);
-    return relPath;
+    return joinVaultPath("attachments", fullPath.split("/").pop()!);
   }
 
   /**
@@ -1171,8 +1560,8 @@ export class NotebookStore {
     extension = "webm",
   ): Promise<AudioRecordingMeta> {
     const safeName = sanitizeFilename(`${recordingMeta.title || recordingMeta.id}.${extension}`);
-    const relPath = joinVaultPath("audio", safeName);
-    const fullPath = joinVaultPath(handle.dirPath, relPath);
+    const fullPath = await this.freePath(joinVaultPath(handle.dirPath, "audio"), safeName);
+    const relPath = joinVaultPath("audio", fullPath.split("/").pop()!);
     await this.fs.writeBinary(fullPath, audioBytes);
 
     const fullMeta: AudioRecordingMeta = {
@@ -1187,7 +1576,7 @@ export class NotebookStore {
   private async appendTrashEntry(entry: TrashEntry): Promise<void> {
     const list = await this.listTrash();
     list.unshift(entry);
-    await this.fs.writeText(this.trashManifestPath(), JSON.stringify(list, null, 2));
+    await this.writeTrashManifest(list);
   }
 
   private renumberPages(pages: PageData[]): void {

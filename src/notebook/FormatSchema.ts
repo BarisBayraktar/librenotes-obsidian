@@ -119,10 +119,7 @@ function sanitizeStroke(raw: unknown, warnings: string[]): Stroke | null {
       width,
       color,
       effect:
-        typeof rawStyle.effect === "string" &&
-        ["solid", "rainbow", "galaxy", "maroon-black", "lava", "ocean", "gold", "silver", "bronze"].includes(
-          rawStyle.effect,
-        )
+        typeof rawStyle.effect === "string" && INK_EFFECT_IDS.has(rawStyle.effect)
           ? (rawStyle.effect as Stroke["style"]["effect"])
           : undefined,
       opacity,
@@ -157,8 +154,11 @@ function sanitizeStroke(raw: unknown, warnings: string[]): Stroke | null {
   if (typeof raw.groupId === "string" && raw.groupId.length > 0) {
     stroke.groupId = raw.groupId;
   }
+  if (typeof raw.by === "string" && raw.by) stroke.by = raw.by.slice(0, 64);
   return stroke;
 }
+
+const INK_EFFECT_IDS = new Set(["solid", "rainbow", "galaxy", "maroon-black", "nova", "lava", "ocean", "gold", "silver", "bronze"]);
 
 function sanitizeElements(rawElements: unknown, warnings: string[]): PageElement[] {
   if (!Array.isArray(rawElements)) return [];
@@ -192,6 +192,18 @@ function sanitizeElements(rawElements: unknown, warnings: string[]): PageElement
       createdAt: asFiniteNumber(item.createdAt, Date.now()),
       updatedAt: asFiniteNumber(item.updatedAt, Date.now()),
     };
+    const el = base as Record<string, unknown>;
+    if ("opacity" in el) el.opacity = Math.max(0, Math.min(1, asFiniteNumber(el.opacity, 1)));
+    if ("strokeWidth" in el) el.strokeWidth = Math.max(0, Math.min(200, asFiniteNumber(el.strokeWidth, 2)));
+    if ("effect" in el && !(typeof el.effect === "string" && INK_EFFECT_IDS.has(el.effect))) delete el.effect;
+    if (item.type === "pdf-annotation") {
+      el.rects = (Array.isArray(item.rects) ? item.rects : []).filter(isRecord).map((r) => ({
+        minX: asFiniteNumber(r.minX, 0),
+        minY: asFiniteNumber(r.minY, 0),
+        maxX: asFiniteNumber(r.maxX, 0),
+        maxY: asFiniteNumber(r.maxY, 0),
+      }));
+    }
     valid.push(base as unknown as PageElement);
   }
   return valid;
@@ -591,8 +603,17 @@ export function parseNotebookMetadata(
       paperTint: (typeof rawTemplate.paperTint === "string"
         ? rawTemplate.paperTint
         : "cream") as PageTemplateConfig["paperTint"],
-      lineSpacingPt: asFiniteNumber(rawTemplate.lineSpacingPt, 24),
+      ...(typeof rawTemplate.customPaperColor === "string"
+        ? { customPaperColor: sanitizeHexColor(rawTemplate.customPaperColor, "#ffffff") }
+        : {}),
+      ...(typeof rawTemplate.lineColor === "string"
+        ? { lineColor: sanitizeHexColor(rawTemplate.lineColor, "#cbd5e1") }
+        : {}),
+      lineSpacingPt: Math.max(8, Math.min(200, asFiniteNumber(rawTemplate.lineSpacingPt, 24))),
       marginLeftPt: asFiniteNumber(rawTemplate.marginLeftPt, 64),
+      ...(typeof rawTemplate.customBackgroundPath === "string"
+        ? { customBackgroundPath: rawTemplate.customBackgroundPath }
+        : {}),
     },
     tags: Array.isArray(rec.tags)
       ? rec.tags.filter((t): t is string => typeof t === "string" && t.trim().length > 0)

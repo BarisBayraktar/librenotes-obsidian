@@ -100,7 +100,7 @@ export const TIP_SECTIONS: TipSection[] = [
       {
         id: "pen-effects",
         title: "Special-effect inks",
-        body: "Rainbow, Galaxy, Lava, Ocean and Metallic Gold, Silver and Bronze inks have multi-colour gradients and shimmer. They export to SVG as real gradients, not pictures.",
+        body: "Rainbow, Galaxy, Nova, Lava, Ocean and Metallic Gold, Silver and Bronze inks have multi-colour gradients and shimmer. They export to SVG as real gradients, not pictures.",
         level: "pro",
       },
       {
@@ -671,6 +671,11 @@ export const TIP_SECTIONS: TipSection[] = [
         title: "After a crash",
         body: "Unsaved strokes are recovered from the recovery journal the next time the notebook opens, and damaged page files are repaired from what can be read. A note at the top tells you when this happened.",
         level: "pro",
+      },
+      {
+        id: "priv-collab",
+        title: "Work together on one notebook",
+        body: "Share the vault with Obsidian Sync, Syncthing or similar, then turn on Settings → Collaboration on every device and name each one. Ink from all devices is merged after each sync, and Page options → Collaborate shows who wrote what.",
       },
       {
         id: "priv-reindex",

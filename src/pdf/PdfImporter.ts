@@ -5,7 +5,7 @@
  */
 
 import { loadPdfJs } from "obsidian";
-import { PDFDocument } from "pdf-lib";
+import { PDFDocument, type PDFPage } from "pdf-lib";
 import type { LoadedNotebook, NotebookHandle, NotebookStore } from "../notebook/NotebookStore";
 import type { PageData, PageOrientation, PdfLinkRegion, PdfOutlineNode } from "../types/notebook";
 import { sanitizeFilename } from "../utils/sanitize";
@@ -16,11 +16,37 @@ function orientationOf(width: number, height: number): PageOrientation {
   return width > height ? "landscape" : "portrait";
 }
 
+/** The visible part of a PDF page in PDF units, and how far viewers turn it clockwise. */
+export interface PdfViewBox {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+  rotation: 0 | 90 | 180 | 270;
+}
+
+/** Same rule as PDF.js: the crop box, limited to the media box. */
+export function pdfViewBox(page: PDFPage): PdfViewBox {
+  const media = page.getMediaBox();
+  const crop = page.getCropBox();
+  const x = Math.max(media.x, crop.x);
+  const y = Math.max(media.y, crop.y);
+  const width = Math.min(media.x + media.width, crop.x + crop.width) - x;
+  const height = Math.min(media.y + media.height, crop.y + crop.height) - y;
+  const turns = ((Math.round((page.getRotation().angle || 0) / 90) % 4) + 4) % 4;
+  const rotation = (turns * 90) as PdfViewBox["rotation"];
+  return width > 0 && height > 0 ? { x, y, width, height, rotation } : { ...media, rotation };
+}
+
 export interface PdfPageInfo {
   pageNumber: number;
+  /** Size of the whole sheet, before the page's own rotation */
   width: number;
   height: number;
   rotation: number;
+  /** Size as shown on screen: cropped, and turned by the page's own rotation */
+  viewWidth: number;
+  viewHeight: number;
   links: PdfLinkRegion[];
 }
 
@@ -70,11 +96,15 @@ export class PdfImporter {
       const { width, height } = p.getSize();
       const rot = p.getRotation().angle || 0;
       const pageNumber = idx + 1;
+      const view = pdfViewBox(p);
+      const sideways = view.rotation % 180 === 90;
       return {
         pageNumber,
         width: Math.max(100, width),
         height: Math.max(100, height),
         rotation: ((rot % 360) + 360) % 360,
+        viewWidth: Math.max(100, sideways ? view.height : view.width),
+        viewHeight: Math.max(100, sideways ? view.width : view.height),
         links: macros.linksByPage.get(pageNumber) ?? [],
       };
     });
@@ -109,7 +139,7 @@ export class PdfImporter {
     }
 
     const first = info.pages[0];
-    const orientation = first.width > first.height ? "landscape" : "portrait";
+    const orientation = orientationOf(first.viewWidth, first.viewHeight);
 
     const loaded = await store.createNotebook({
       title: cleanBase,
@@ -143,8 +173,8 @@ export class PdfImporter {
 
     // Configure page 1 (including extracted PDF navigation links/macros)
     const p1 = loaded.pages[0];
-    p1.width = first.width;
-    p1.height = first.height;
+    p1.width = first.viewWidth;
+    p1.height = first.viewHeight;
     p1.orientation = orientation;
     p1.sizePreset = "custom";
     p1.template = { kind: "pdf", paperTint: "white" };
@@ -162,8 +192,8 @@ export class PdfImporter {
     if (info.pages.length > 1) {
       const specs = info.pages.slice(1).map((pi) => ({
         sizePreset: "custom" as const,
-        orientation: orientationOf(pi.width, pi.height),
-        customDimensions: { width: pi.width, height: pi.height },
+        orientation: orientationOf(pi.viewWidth, pi.viewHeight),
+        customDimensions: { width: pi.viewWidth, height: pi.viewHeight },
         template: { kind: "pdf" as const, paperTint: "white" as const },
         pdfBackground: {
           pdfPath: relPdfPath,
@@ -203,8 +233,8 @@ export class PdfImporter {
 
     const specs = info.pages.map((pi) => ({
       sizePreset: "custom" as const,
-      orientation: orientationOf(pi.width, pi.height),
-      customDimensions: { width: pi.width, height: pi.height },
+      orientation: orientationOf(pi.viewWidth, pi.viewHeight),
+      customDimensions: { width: pi.viewWidth, height: pi.viewHeight },
       template: { kind: "pdf" as const, paperTint: "white" as const },
       pdfBackground: {
         pdfPath: relPdfPath,

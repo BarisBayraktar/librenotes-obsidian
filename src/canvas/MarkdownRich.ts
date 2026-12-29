@@ -59,7 +59,7 @@ export function parseInlineMarkdown(text: string, base: Partial<RichTextRun> = {
     else runs.push(run);
   };
   const patterns: { re: RegExp; apply: (m: RegExpExecArray) => void }[] = [
-    { re: /^\\([\\`*_{}[\]()#+\-.!~=>|])/, apply: (m) => push(m[1]) },
+    { re: /^\\([\\`*_{}[\]()#+\-.!~=<>|$])/, apply: (m) => push(m[1]) },
     { re: /^`([^`\n]+)`/, apply: (m) => push(m[1], { highlight: CODE_HIGHLIGHT }) },
     { re: /^\*\*\*(?=\S)([\s\S]*?\S)\*\*\*/, apply: (m) => runs.push(...parseInlineMarkdown(m[1], { ...base, bold: true, italic: true })) },
     { re: /^(\*\*|__)(?=\S)([\s\S]*?\S)\1/, apply: (m) => runs.push(...parseInlineMarkdown(m[2], { ...base, bold: true })) },
@@ -122,16 +122,18 @@ function indentLevel(spaces: string): number {
 export function markdownToParagraphs(md: string): RichTextParagraph[] {
   const lines = md.replace(/\r\n?/g, "\n").split("\n");
   const out: RichTextParagraph[] = [];
-  let inFence = false;
+  let fence = ""; // the marker that opened the current code block
   let lastWasText = false; // consecutive plain lines join into one paragraph (soft wraps)
 
   for (const raw of lines) {
-    if (/^\s*(```|~~~)/.test(raw)) {
-      inFence = !inFence;
+    const marker = /^\s*(`{3,}|~{3,})(.*)$/.exec(raw);
+    // A block ends at the same marker, at least as long and alone on its line
+    if (marker && (!fence || (marker[1].startsWith(fence) && !marker[2].trim()))) {
+      fence = fence ? "" : marker[1];
       lastWasText = false;
       continue;
     }
-    if (inFence) {
+    if (fence) {
       out.push({ runs: raw ? [{ text: raw }] : [], style: "code" });
       continue;
     }
@@ -319,13 +321,52 @@ export function applyRange(runs: readonly RichTextRun[], from: number, to: numbe
 
 // ─── Back to Markdown ───────────────────────────────────────────────────────
 
+/**
+ * Makes text safe inside the companion note: Obsidian renders HTML and remote images there, so a
+ * literal `<img src="https://…">` (say, from an imported document) would load from the internet.
+ * Only what would start an HTML tag or a remote image is escaped; "x < y" and [[links]] stay.
+ */
+export function neutralizeMarkup(text: string): string {
+  const escape = (_m: string, slashes: string, rest: string): string => (slashes.length % 2 ? slashes : `${slashes}\\`) + rest;
+  return text
+    .replace(/(\\*)(<(?:[!?]|\/?[A-Za-z][A-Za-z0-9-]*(?=[\s/>]|$)|$))/g, escape)
+    .replace(/!(\\*)(\[(?!\[))/g, (m: string, slashes: string, rest: string) => `!${escape(m, slashes, rest)}`)
+    .replace(/^([\s>]*(?:`{3,}|~{3,})\s*)dataviewjs\b/gim, "$1text");
+}
+
+/** LaTeX for a `$$…$$` block that nothing inside can close early. */
+export function safeDisplayMath(latex: string): string {
+  const body = latex
+    .trim()
+    .replace(/^\$\$([\s\S]*)\$\$$/, "$1")
+    .replace(/\n\s*\n/g, "\n")
+    .replace(/\${2,}/g, (m) => m.split("").join(" "))
+    .replace(/!\[/g, "! [")
+    .replace(/<(?=[A-Za-z/!?])/g, "< ")
+    .replace(/\\$/, "\\ ");
+  return `$$${body}$$`;
+}
+
+/** `text` between backtick runs longer than any inside it. */
+function codeSpan(text: string): string {
+  const t = text.replace(/\s*\n\s*/g, " ").trim();
+  const ticks = longestBacktickRun(t);
+  if (ticks === 0) return `\`${t}\``;
+  const mark = "`".repeat(ticks + 1);
+  return `${mark} ${t} ${mark}`;
+}
+
+function longestBacktickRun(text: string): number {
+  return (text.match(/`+/g) ?? []).reduce((n, m) => Math.max(n, m.length), 0);
+}
+
 function runToMarkdown(r: RichTextRun): string {
-  let t = r.text.replace(/([\\`*~=[\]])/g, "\\$1");
+  let t = neutralizeMarkup(r.text.replace(/([\\`*~=[\]])/g, "\\$1"));
   if (!t.trim()) return t;
   const lead = /^\s*/.exec(t)![0];
   const trail = /\s*$/.exec(t)![0];
   t = t.trim();
-  if (r.highlight === CODE_HIGHLIGHT) t = `\`${r.text.trim()}\``;
+  if (r.highlight === CODE_HIGHLIGHT) t = codeSpan(r.text);
   else {
     if (r.highlight) t = `==${t}==`;
     if (r.strike) t = `~~${t}~~`;
@@ -340,18 +381,19 @@ export function paragraphsToMarkdown(paragraphs: readonly RichTextParagraph[], h
   const h = (level: number): string => "#".repeat(Math.min(6, level + headingOffset));
   const out: string[] = [];
   let n = 0;
-  let inCode = false;
+  let code: string[] = [];
+  const flushCode = (): void => {
+    if (code.length === 0) return;
+    const fence = "`".repeat(Math.max(3, longestBacktickRun(code.join("\n")) + 1));
+    out.push(fence, ...code, fence);
+    code = [];
+  };
   for (const p of paragraphs) {
     if (p.style === "code") {
-      if (!inCode) out.push("```");
-      inCode = true;
-      out.push(p.runs.map((r) => r.text).join(""));
+      code.push(p.runs.map((r) => r.text).join(""));
       continue;
     }
-    if (inCode) {
-      out.push("```");
-      inCode = false;
-    }
+    flushCode();
     const body = p.runs.map(runToMarkdown).join("");
     const pad = "  ".repeat(p.indent ?? 0);
     if (p.list === "number") n++;
@@ -367,6 +409,6 @@ export function paragraphsToMarkdown(paragraphs: readonly RichTextParagraph[], h
     if (p.style === "quote") line = `> ${line}`;
     out.push(line);
   }
-  if (inCode) out.push("```");
+  flushCode();
   return out.join("\n");
 }

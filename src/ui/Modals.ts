@@ -18,7 +18,7 @@ import { StrokeEngine } from "../ink/StrokeEngine";
 import { joinVaultPath, sanitizeFilename } from "../utils/sanitize";
 import { COVER_CATALOG } from "./CoverArt";
 import { appendFolderIcon, appendIcon, FOLDER_ICON_OPTIONS } from "./Icons";
-import { CreateItemModal } from "./CreateItemModal";
+import { CreateItemModal, twoStepClick } from "./CreateItemModal";
 import type { FolderIconId, FolderPattern, FolderStyle } from "../types/settings";
 
 export const COVER_OPTIONS = COVER_CATALOG;
@@ -406,13 +406,23 @@ export class VersionHistoryModal extends Modal {
         .setName(`${snap.label} — ${new Date(snap.timestamp).toLocaleString()}`)
         .setDesc(`${snap.strokeCount} stroke(s), ${snap.elementCount} element(s)`)
         .addButton((btn) =>
-          btn.setButtonText("Restore").onClick(async () => {
-            const restored = await this.plugin.store.versionHistory.loadSnapshot(snap);
-            restored.pageNumber = this.page.pageNumber;
-            this.onRestore(restored);
-            new Notice("Restored page snapshot.");
-            this.close();
-          }),
+          btn.setButtonText("Restore").onClick(
+            twoStepClick(
+              (text) => btn.setButtonText(text),
+              { idle: "Restore", confirm: "Replace current page?" },
+              async () => {
+                try {
+                  const restored = await this.plugin.store.versionHistory.loadSnapshot(snap);
+                  restored.pageNumber = this.page.pageNumber;
+                  this.onRestore(restored);
+                  new Notice("Restored page snapshot.");
+                  this.close();
+                } catch (err) {
+                  new Notice(`Restore failed: ${err instanceof Error ? err.message : String(err)}`);
+                }
+              },
+            ),
+          ),
         );
     }
   }
@@ -445,18 +455,32 @@ export class TrashRecoveryModal extends Modal {
         .setDesc(`Deleted ${new Date(item.deletedAt).toLocaleString()}`)
         .addButton((btn) =>
           btn.setCta().setButtonText("Restore").onClick(async () => {
-            await this.plugin.store.restoreFromTrash(item.id);
-            new Notice(`Restored "${item.title}".`);
+            try {
+              await this.plugin.store.restoreFromTrash(item.id);
+              new Notice(`Restored "${item.title}".`);
+            } catch (err) {
+              new Notice(`Restore failed: ${err instanceof Error ? err.message : String(err)}`);
+            }
             this.onChanged();
             void this.onOpen();
           }),
         )
         .addButton((btn) =>
-          styleDestructive(btn).setButtonText("Delete Permanently").onClick(async () => {
-            await this.plugin.store.emptyTrashItem(item.id);
-            this.onChanged();
-            void this.onOpen();
-          }),
+          styleDestructive(btn).setButtonText("Delete Permanently").onClick(
+            twoStepClick(
+              (text) => btn.setButtonText(text),
+              { idle: "Delete Permanently", confirm: "Click again to delete forever" },
+              async () => {
+                try {
+                  await this.plugin.store.emptyTrashItem(item.id);
+                } catch (err) {
+                  new Notice(`Delete failed: ${err instanceof Error ? err.message : String(err)}`);
+                }
+                this.onChanged();
+                void this.onOpen();
+              },
+            ),
+          ),
         );
     }
   }

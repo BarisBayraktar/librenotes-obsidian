@@ -5,14 +5,46 @@
  */
 
 import type { NotebookCover, PageData } from "../types/notebook";
-import type { Stroke } from "../types/ink";
+import type { PageElement } from "../types/elements";
+import type { BoundingBox, Stroke } from "../types/ink";
 import { StrokeEngine } from "../ink/StrokeEngine";
 import { INK_EFFECTS, getInkEffectDef } from "../ink/BrushEngine";
 import { resolvePaperPalette } from "../templates/TemplateRenderer";
 import { generateCoverSvg } from "../ui/CoverArt";
 import { escapeXml } from "../utils/sanitize";
-import { arrowheadPoints } from "../tools/ShapeGeometry";
+import { arrowheadPoints, roundedRectRadius } from "../tools/ShapeGeometry";
 import { PAGE_HEADER } from "../canvas/PageHeader";
+
+/** Numbers go into the markup as they are, so anything else in a damaged page file becomes 0. */
+function num(value: unknown, fallback = 0): number {
+  const n = Number(value ?? fallback);
+  return Number.isFinite(n) ? n : fallback;
+}
+
+function safeBoxes(value: unknown): BoundingBox[] {
+  if (!Array.isArray(value)) return [];
+  return value
+    .filter((r): r is Record<string, unknown> => typeof r === "object" && r !== null)
+    .map((r) => ({ minX: num(r.minX), minY: num(r.minY), maxX: num(r.maxX), maxY: num(r.maxY) }));
+}
+
+/** A copy whose numeric fields are certain to be numbers. */
+function withSafeNumbers(el: PageElement): PageElement {
+  const safe = { ...el, x: num(el.x), y: num(el.y), width: num(el.width), height: num(el.height), rotation: num(el.rotation) };
+  if (safe.type === "shape") {
+    safe.strokeWidth = num(safe.strokeWidth, 1);
+    safe.opacity = num(safe.opacity, 1);
+    safe.vertices = Array.isArray(safe.vertices)
+      ? safe.vertices.map((v) => ({ x: num(v?.x), y: num(v?.y) }))
+      : undefined;
+  } else if (safe.type === "pdf-annotation") {
+    safe.opacity = num(safe.opacity, 1);
+    safe.rects = safeBoxes(safe.rects);
+  } else if (safe.type === "text") {
+    safe.fontSize = num(safe.fontSize, 16);
+  }
+  return safe;
+}
 
 /**
  * Crisp standalone SVG Vector Exporter for any LibreNotes page.
@@ -85,9 +117,25 @@ export class SvgExporter {
 
     // Elements
     parts.push(`  <g id="layer-elements">`);
-    for (const el of page.elements) {
+    const gradientIds = new Set<string>();
+    for (const raw of page.elements) {
+      const el = withSafeNumbers(raw);
       if (el.type === "shape") {
-        const stroke = escapeXml(el.strokeColor);
+        const effect = getInkEffectDef(el.effect);
+        // The shape's own id only if it can stand inside url(#…) and is not taken yet
+        const ownId = /^[\w-]+$/.test(el.id) && !gradientIds.has(el.id) ? el.id : `n${gradientIds.size + 1}`;
+        if (effect) gradientIds.add(ownId);
+        const gradientId = `ln-shape-${ownId}`;
+        const stroke = effect ? `url(#${gradientId})` : escapeXml(el.strokeColor);
+        if (effect) {
+          // In page units: a gradient relative to the shape's own box disappears on straight lines
+          const stops = effect.stops.map(
+            (color, i) => `<stop offset="${Math.round((i / (effect.stops.length - 1)) * 100)}%" stop-color="${color}" />`,
+          );
+          parts.push(
+            `    <linearGradient id="${gradientId}" gradientUnits="userSpaceOnUse" x1="${el.x}" y1="${el.y}" x2="${el.x + Math.max(40, el.width)}" y2="${el.y + Math.max(40, el.height)}">${stops.join("")}</linearGradient>`,
+          );
+        }
         const fill = el.fillColor && el.fillColor !== "transparent" ? escapeXml(el.fillColor) : "none";
         const turned = Boolean(el.rotation);
         if (turned) {
@@ -95,7 +143,7 @@ export class SvgExporter {
           parts.push(`    <g transform="rotate(${deg} ${el.x + el.width * 0.5} ${el.y + el.height * 0.5})">`);
         }
         if (el.shapeKind === "rectangle" || el.shapeKind === "rounded-rect") {
-          const rx = el.shapeKind === "rounded-rect" ? 10 : 0;
+          const rx = el.shapeKind === "rounded-rect" ? roundedRectRadius(el) : 0;
           parts.push(
             `    <rect x="${el.x}" y="${el.y}" width="${el.width}" height="${el.height}" rx="${rx}" fill="${fill}" stroke="${stroke}" stroke-width="${el.strokeWidth}" opacity="${el.opacity}" />`,
           );
@@ -174,7 +222,7 @@ export class SvgExporter {
       const d = stroke.points
         .map((p, i) => `${i === 0 ? "M" : "L"}${p.x.toFixed(2)} ${p.y.toFixed(2)}`)
         .join(" ");
-      return `    <path d="${d}" fill="none" stroke="${escapeXml(stroke.style.color)}" stroke-width="${stroke.style.width}" stroke-opacity="${stroke.style.opacity}" stroke-linecap="round" stroke-linejoin="round" />`;
+      return `    <path d="${d}" fill="none" stroke="${escapeXml(stroke.style.color)}" stroke-width="${num(stroke.style.width, 1)}" stroke-opacity="${num(stroke.style.opacity, 1)}" stroke-linecap="round" stroke-linejoin="round" />`;
     }
 
     const { polygon } = this.strokeEngine.buildStrokeOutline(stroke);
@@ -185,7 +233,7 @@ export class SvgExporter {
         .join(" ") + " Z";
     const eff = getInkEffectDef(stroke.style.effect);
     const fillAttr = eff ? `url(#ln-eff-${eff.id})` : escapeXml(stroke.style.color);
-    return `    <path d="${d}" fill="${fillAttr}" fill-opacity="${stroke.style.opacity}" />`;
+    return `    <path d="${d}" fill="${fillAttr}" fill-opacity="${num(stroke.style.opacity, 1)}" />`;
   }
 
   private renderTemplateSvg(page: PageData, lineColor: string, accentColor: string): string[] {

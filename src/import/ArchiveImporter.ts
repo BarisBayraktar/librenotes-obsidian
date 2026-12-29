@@ -11,9 +11,9 @@ import { parseNotebookMetadata, parsePageData, serializePageData } from "../note
 import { PdfImporter } from "../pdf/PdfImporter";
 import { generateId } from "../utils/id";
 import { computeBBox } from "../utils/math";
-import { joinVaultPath, sanitizeFilename } from "../utils/sanitize";
+import { joinVaultPath, sanitizeFilename, sanitizeVaultPath } from "../utils/sanitize";
 import type { Stroke, StrokePoint } from "../types/ink";
-import type { PageData, PageOrientation, PageTemplateConfig } from "../types/notebook";
+import type { HandwritingIndex, NotebookMetadata, PageData, PageOrientation, PageTemplateConfig } from "../types/notebook";
 import { parsePlist, type PlistValue } from "./PlistParser";
 import { importOneNoteSection } from "./onenote/OneNoteImporter";
 import { convertNoteshelfAnnotations, type NoteshelfPageConversion } from "./NoteshelfAnnotations";
@@ -155,6 +155,55 @@ function xournalBackgroundTemplate(bgAttrs: string): PageTemplateConfig {
   }
 }
 
+function isJsonObject(v: unknown): v is Record<string, unknown> {
+  return typeof v === "object" && v !== null && !Array.isArray(v);
+}
+
+/** LibreNotes' own page format (strokes carry a `style`), as opposed to other apps' flat stroke JSON. */
+function isNativePage(page: Record<string, unknown>): boolean {
+  const strokes = Array.isArray(page.strokes) ? page.strokes : [];
+  if (strokes.length > 0) return strokes.some((s) => isJsonObject(s) && isJsonObject(s.style));
+  return typeof page.formatVersion === "number" || Array.isArray(page.elements);
+}
+
+/** Page files of a .librenote archive in notebook order; pages the notebook doesn't list come last. */
+function orderedPageKeys(keys: readonly string[], files: Record<string, Uint8Array>, meta: NotebookMetadata): string[] {
+  const rest = new Set(
+    keys
+      .filter((k) => k.startsWith("pages/") && k.endsWith(".ink"))
+      .sort((a, b) => a.localeCompare(b, "en", { numeric: true })),
+  );
+  const ordered: string[] = [];
+  let byId: Map<string, string> | null = null;
+  for (const id of meta.pageOrder) {
+    let key: string | undefined = `pages/${meta.pageFiles[id] ?? ""}`;
+    if (!rest.has(key)) {
+      // The file was renamed: find it by the page id inside
+      byId ??= new Map([...rest].map((k) => [parsePageData(strFromU8(files[k])).data.id, k]));
+      key = byId.get(id);
+    }
+    if (key && rest.delete(key)) ordered.push(key);
+  }
+  return [...ordered, ...rest];
+}
+
+/** Recognized-handwriting index of a .librenote archive; malformed entries are dropped. */
+function readHandwritingPages(data: Uint8Array | undefined): HandwritingIndex["pages"] | null {
+  if (!data) return null;
+  try {
+    const raw: unknown = JSON.parse(strFromU8(data));
+    if (!isJsonObject(raw) || !isJsonObject(raw.pages)) return null;
+    const pages: HandwritingIndex["pages"] = {};
+    for (const [id, regions] of Object.entries(raw.pages)) {
+      if (!Array.isArray(regions)) continue;
+      pages[id] = regions.filter((r) => isJsonObject(r) && typeof r.text === "string") as unknown as HandwritingIndex["pages"][string];
+    }
+    return pages;
+  } catch {
+    return null;
+  }
+}
+
 export interface ImportReport {
   notebook: LoadedNotebook;
   detectedFormat:
@@ -235,6 +284,39 @@ export class ArchiveImporter {
     filename: string,
     bytes: Uint8Array,
     folder = "",
+  ): Promise<ImportReport> {
+    // Remember the folder this import creates, so a failed import doesn't leave half a notebook
+    const created: string[] = [];
+    const tracked = Object.create(store) as NotebookStore;
+    tracked.createNotebook = async (opts) => {
+      const parent = joinVaultPath(store.getNotebooksRoot(), opts.folder ? sanitizeVaultPath(opts.folder) : "");
+      const nameOf = (path: string): string => (path.split("/").pop() ?? "").toLowerCase();
+      const before = new Set((await fs.exists(parent)) ? (await fs.list(parent)).folders.map(nameOf) : []);
+      const loaded = await store.createNotebook(opts);
+      // A folder that was already there may hold the user's own files: never remove that one
+      if (!before.has(nameOf(loaded.handle.dirPath))) created.push(loaded.handle.dirPath);
+      return loaded;
+    };
+    try {
+      return await this.importInto(tracked, fs, filename, bytes, folder);
+    } catch (err) {
+      for (const dir of created) {
+        try {
+          await fs.rmdir(dir, true);
+        } catch {
+          // The import error matters more than the leftover folder
+        }
+      }
+      throw err;
+    }
+  }
+
+  private async importInto(
+    store: NotebookStore,
+    fs: FileSystemAdapter,
+    filename: string,
+    bytes: Uint8Array,
+    folder: string,
   ): Promise<ImportReport> {
     const lower = filename.toLowerCase();
     const baseName = sanitizeFilename(filename.replace(/\.[^.]+$/, ""), "Imported Notebook");
@@ -412,16 +494,17 @@ export class ArchiveImporter {
     let declaredTotal = 0;
     let oversized: string | null = null;
     try {
-      files = unzipSync(bytes, {
-        // Reject zip bombs before inflating: fflate reports each entry's declared size up front.
+      // First pass reads only the entry list, so an oversized archive is rejected before any copying.
+      unzipSync(bytes, {
         filter: (entry) => {
-          declaredTotal += entry.originalSize;
-          if (entry.originalSize > MAX_ARCHIVE_ENTRY_BYTES || declaredTotal > MAX_ARCHIVE_TOTAL_BYTES) {
-            oversized ??= entry.name;
-          }
-          return oversized === null;
+          // Stored entries are copied by their compressed size, whatever original size they claim
+          const size = Math.max(entry.size, entry.originalSize);
+          declaredTotal += size;
+          if (size > MAX_ARCHIVE_ENTRY_BYTES || declaredTotal > MAX_ARCHIVE_TOTAL_BYTES) oversized ??= entry.name;
+          return false;
         },
       });
+      files = oversized === null ? unzipSync(bytes) : {};
     } catch (err) {
       throw new Error(
         `Invalid or corrupted ZIP archive "${filename}": ${err instanceof Error ? err.message : String(err)}`,
@@ -462,7 +545,7 @@ export class ArchiveImporter {
       } catch (err) {
         throw new Error(`Could not read "${filename}": ${err instanceof Error ? err.message : String(err)}`, { cause: err });
       }
-      return this.importDocumentBlocks(store, docx.title || baseName, folder, docx.blocks, "docx", filename);
+      return this.importDocumentBlocks(store, docx.title || baseName, folder, docx.blocks, "docx", filename, docx.notes);
     }
 
     // Case A: Native .librenote open archive
@@ -471,6 +554,7 @@ export class ArchiveImporter {
       const meta = parseNotebookMetadata(metaRaw, baseName).data;
       const loaded = await store.createNotebook({
         title: meta.title || baseName,
+        description: meta.description,
         folder: folder || meta.folder,
         cover: meta.cover,
         pageMode: meta.pageMode,
@@ -490,7 +574,7 @@ export class ArchiveImporter {
       }
 
       // Restore .ink pages
-      const inkKeys = keys.filter((k) => k.startsWith("pages/") && k.endsWith(".ink")).sort();
+      const inkKeys = orderedPageKeys(keys, files, meta);
       if (inkKeys.length > 0) {
         loaded.pages = [];
         loaded.handle.metadata.pageOrder = [];
@@ -506,6 +590,8 @@ export class ArchiveImporter {
           let fname = `${stem}.ink`;
           for (let n = 2; usedNames.has(fname.toLowerCase()); n++) fname = `${stem}-${n}.ink`;
           usedNames.add(fname.toLowerCase());
+          // Two copies of one page must stay two pages
+          if (loaded.handle.metadata.pageFiles[parsed.data.id]) parsed.data.id = generateId("pg");
           loaded.pages.push(parsed.data);
           loaded.handle.metadata.pageOrder.push(parsed.data.id);
           loaded.handle.metadata.pageFiles[parsed.data.id] = fname;
@@ -514,7 +600,20 @@ export class ArchiveImporter {
         }
       }
 
-      loaded.handle.metadata.audioRecordings = meta.audioRecordings ?? [];
+      const restored = loaded.handle.metadata;
+      restored.audioRecordings = meta.audioRecordings ?? [];
+      restored.isFavorite = meta.isFavorite;
+      if (meta.isArchived) restored.isArchived = true;
+      if (meta.lecture) restored.lecture = meta.lecture;
+      if (meta.pdfOutline) restored.pdfOutline = meta.pdfOutline;
+      restored.createdAt = meta.createdAt;
+      restored.lastPageId =
+        meta.lastPageId && restored.pageOrder.includes(meta.lastPageId) ? meta.lastPageId : restored.pageOrder[0];
+      const indexed = readHandwritingPages(files["index/handwriting.json"]);
+      if (indexed) {
+        loaded.index.pages = indexed;
+        await store.saveHandwritingIndex(loaded.handle.dirPath, loaded.index);
+      }
       await store.saveMetadata(loaded.handle.dirPath, loaded.handle.metadata);
       await store.syncMarkdownBridge(loaded.handle, loaded.pages, loaded.index);
 
@@ -756,7 +855,7 @@ export class ArchiveImporter {
       const db = e.uuid ? files[`${root}Annotations/${e.uuid}`] : undefined;
       if (!db) continue;
       const pi = pdfInfo.get(e.pdfName)!.info.pages[e.pageIndex - 1];
-      const shownWidth = pi.rotation % 180 === 90 ? pi.height : pi.width;
+      const shownWidth = pi.viewWidth;
       const scale = shownWidth / (e.rect?.width || 1200);
       try {
         const conv = await convertNoteshelfAnnotations(db, scale, findResource, saveImage, (data, widthPx) =>
@@ -774,14 +873,14 @@ export class ArchiveImporter {
     const now = Date.now();
     const specs = usable.map((e, i) => {
       const pi = pdfInfo.get(e.pdfName)!.info.pages[e.pageIndex - 1];
-      const orientation: PageOrientation = pi.width > pi.height ? "landscape" : "portrait";
+      const orientation: PageOrientation = pi.viewWidth > pi.viewHeight ? "landscape" : "portrait";
       const conv = annotations.get(i);
       return {
         strokes: conv?.strokes,
         elements: conv?.elements,
         sizePreset: "custom" as const,
         orientation,
-        customDimensions: { width: pi.width, height: pi.height },
+        customDimensions: { width: pi.viewWidth, height: pi.viewHeight },
         template: { kind: "pdf" as const, paperTint: "white" as const },
         pdfBackground: { pdfPath: relPaths.get(e.pdfName)!, pdfPageNumber: e.pageIndex, rotation: pi.rotation },
         pdfLinks: pi.links.length > 0 ? pi.links : undefined,
@@ -977,12 +1076,16 @@ export class ArchiveImporter {
     rawText: string,
     folder: string,
   ): Promise<ImportReport> {
-    let parsed: Record<string, unknown>;
+    let json: unknown;
     try {
-      parsed = JSON.parse(rawText) as Record<string, unknown>;
+      json = JSON.parse(rawText);
     } catch {
       throw new Error("File is not valid JSON.");
     }
+    if (!isJsonObject(json)) throw new Error("This JSON file has no note pages.");
+    const parsed = json;
+    const rawPages = (Array.isArray(parsed.pages) ? parsed.pages : [parsed]).filter(isJsonObject);
+    if (rawPages.length === 0) throw new Error("This JSON file has no note pages.");
 
     const loaded = await store.createNotebook({
       title: typeof parsed.title === "string" ? parsed.title : baseName,
@@ -991,10 +1094,24 @@ export class ArchiveImporter {
       initialPageCount: 1,
     });
 
-    const rawPages = Array.isArray(parsed.pages) ? parsed.pages : [parsed];
+    let missingFiles = false;
     for (let i = 0; i < rawPages.length; i++) {
       const page = i === 0 ? loaded.pages[0] : await store.addPage(loaded.handle, loaded.pages);
-      const rp = rawPages[i] as Record<string, unknown>;
+      const rp = rawPages[i];
+      if (isNativePage(rp)) {
+        // A LibreNotes page (.ink): styles, text boxes and shapes come along as they are
+        const native = parsePageData(JSON.stringify(rp)).data;
+        if (native.pdfBackground) {
+          missingFiles = true;
+          delete native.pdfBackground;
+          delete native.pdfLinks;
+          if (native.template.kind === "pdf") native.template = { ...native.template, kind: "blank" };
+        }
+        if (native.elements.some((el) => el.type === "image" && !el.src.startsWith("data:"))) missingFiles = true;
+        Object.assign(page, native, { id: page.id, pageNumber: page.pageNumber });
+        await store.savePage(loaded.handle, page, loaded.pages, loaded.index, { syncMarkdown: false });
+        continue;
+      }
       const rawStrokes = Array.isArray(rp.strokes) ? rp.strokes : [];
 
       const converted: Stroke[] = [];
@@ -1056,10 +1173,13 @@ export class ArchiveImporter {
       detectedFormat: "finenotes-json",
       importedPages: loaded.pages.length,
       importedAudioCount: 0,
-      preservation: "editable-ink",
+      preservation: missingFiles ? "partial" : "editable-ink",
       importedEditableStrokeCount: loaded.pages.reduce((n, p) => n + p.strokes.length, 0),
       flattenedItemCount: 0,
-      notes: [`Imported ${loaded.pages.length} vector ink page(s) from JSON.`],
+      notes: [
+        `Imported ${loaded.pages.length} vector ink page(s) from JSON.`,
+        ...(missingFiles ? ["Pictures or PDF backgrounds are separate files and are not part of a single page file; export the notebook as .librenote to keep them."] : []),
+      ],
     };
   }
 

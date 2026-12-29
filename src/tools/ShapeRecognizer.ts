@@ -59,6 +59,7 @@ export class ShapeRecognizer {
     const base = {
       id: generateId("shp"),
       strokeColor: stroke.style.color,
+      ...(stroke.style.effect && stroke.style.effect !== "solid" ? { effect: stroke.style.effect } : {}),
       strokeWidth: stroke.style.width,
       fillColor: options?.fillColor ?? "transparent",
       opacity: stroke.style.opacity,

@@ -95,7 +95,7 @@ describe("NotebookStore, Open Format & Trash/History", () => {
     stale.pageFiles[trashedPage.id] = "003.ink";
     await fs.writeText(`${dir}/notebook.json`, JSON.stringify(stale));
 
-    const reopened = await store.loadNotebook(dir);
+    const reopened = await store.loadNotebook(dir, { opened: true });
     expect(reopened.pages).toHaveLength(2);
     expect(reopened.warnings.some((w) => w.includes("recreated empty placeholder"))).toBe(false);
     // The repair is persisted: the next open is clean
@@ -116,7 +116,7 @@ describe("NotebookStore, Open Format & Trash/History", () => {
     await fs.writeText(`${dir}/pages/003 (conflict).ink`, await fs.readText(`${dir}/pages/003.ink`));
     await fs.remove(`${dir}/pages/003.ink`);
 
-    const reopened = await store.loadNotebook(dir);
+    const reopened = await store.loadNotebook(dir, { opened: true });
     expect(reopened.pages).toHaveLength(3); // not 4 (no duplicate) and not blank
     expect(reopened.pages[2].id).toBe(p3.id);
     expect(reopened.pages[2].strokes).toHaveLength(1);

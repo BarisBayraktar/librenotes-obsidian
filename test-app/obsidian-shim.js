@@ -46,6 +46,7 @@ Object.assign(Element.prototype, {
   setText(t) { this.textContent = t; },
   getText() { return this.textContent; },
   setAttr(k, v) { if (v === null) this.removeAttribute(k); else this.setAttribute(k, String(v)); },
+  setAttrs(o) { for (const [k, v] of Object.entries(o)) this.setAttr(k, v); },
   setCssStyles(s) { Object.assign(this.style, s); },
   setCssProps(p) { for (const [k, v] of Object.entries(p)) this.style.setProperty(k, v); },
   show() { this.style.display = ""; },

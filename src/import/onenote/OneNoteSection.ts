@@ -295,8 +295,13 @@ export function decodeInkPath(input: Uint8Array): number[] {
 
 // ─── Section walker ───────────────────────────────────────────────────────────
 
-class Walker {
+/** Content belongs to one parent; a malformed file may repeat a node (or nest it in itself) */
+const MAX_NODE_VISITS = 4;
+const CONTENT_PROPS = new Set<number>([P.ElementChildNodes, P.ContentChildNodes, P.InkStrokes]);
+
+export class Walker {
   warnings: string[] = [];
+  private readonly visits = new Map<OneObject, number>();
   constructor(private readonly space: ObjectSpace) {}
 
   obj(id: string): OneObject | undefined {
@@ -305,7 +310,13 @@ class Walker {
   children(o: OneObject, id: number): OneObject[] {
     return propRefs(o, id)
       .map((ref) => this.obj(ref))
-      .filter((x): x is OneObject => x !== undefined);
+      .filter((x): x is OneObject => {
+        if (x === undefined) return false;
+        if (!CONTENT_PROPS.has(id)) return true;
+        const n = (this.visits.get(x) ?? 0) + 1;
+        this.visits.set(x, n);
+        return n <= MAX_NODE_VISITS;
+      });
   }
 
   outline(o: OneObject): OneOutline {

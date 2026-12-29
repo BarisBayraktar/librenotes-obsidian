@@ -4,7 +4,7 @@
  * SPDX-License-Identifier: GPL-3.0-or-later
  */
 
-import type { Point2D } from "../types/ink";
+import type { Point2D, Stroke } from "../types/ink";
 import type { ShapeElement } from "../types/elements";
 import { clamp, computeBBox } from "../utils/math";
 
@@ -39,6 +39,96 @@ export function arrowheadPoints(from: Point2D, to: Point2D, size: number): [Poin
     { x: to.x - size * Math.cos(a - Math.PI / 6), y: to.y - size * Math.sin(a - Math.PI / 6) },
     { x: to.x - size * Math.cos(a + Math.PI / 6), y: to.y - size * Math.sin(a + Math.PI / 6) },
   ];
+}
+
+/** Corner radius of a "rounded-rect" shape. */
+export function roundedRectRadius(el: ShapeElement): number {
+  return Math.max(0, Math.min(14, el.width * 0.2, el.height * 0.2));
+}
+
+/** Closed outline of a "rounded-rect" shape, in page coordinates before its own rotation. */
+function roundedRectOutline(el: ShapeElement): Point2D[] {
+  const r = roundedRectRadius(el);
+  const [right, bottom] = [el.x + el.width, el.y + el.height];
+  const centres = [
+    { x: right - r, y: el.y + r },
+    { x: right - r, y: bottom - r },
+    { x: el.x + r, y: bottom - r },
+    { x: el.x + r, y: el.y + r },
+  ];
+  const steps = 8;
+  const out = centres.flatMap((c, corner) =>
+    Array.from({ length: steps + 1 }, (_, i) => {
+      const a = ((corner - 1 + i / steps) * Math.PI) / 2;
+      return { x: c.x + Math.cos(a) * r, y: c.y + Math.sin(a) * r };
+    }),
+  );
+  return [...out, out[0]];
+}
+
+/**
+ * The outline of a shape as ink, for special effect inks (gradient and sparkles): the outline
+ * first, then any arrowheads. In page coordinates, before the element's own rotation.
+ */
+export function shapeInkStrokes(el: ShapeElement): Stroke[] {
+  const cx = el.x + el.width * 0.5;
+  const cy = el.y + el.height * 0.5;
+  const verts = (el.vertices ?? []).map((v) => ({ x: el.x + v.x, y: el.y + v.y }));
+  const lines: Point2D[][] = [];
+  if (el.shapeKind === "circle" || el.shapeKind === "ellipse") {
+    const steps = 96;
+    lines.push(
+      Array.from({ length: steps + 1 }, (_, i) => ({
+        x: cx + Math.cos((i / steps) * TAU) * el.width * 0.5,
+        y: cy + Math.sin((i / steps) * TAU) * el.height * 0.5,
+      })),
+    );
+  } else if (el.shapeKind === "rounded-rect") {
+    lines.push(roundedRectOutline(el));
+  } else if (el.shapeKind === "rectangle") {
+    const [r, b] = [el.x + el.width, el.y + el.height];
+    lines.push([{ x: el.x, y: el.y }, { x: r, y: el.y }, { x: r, y: b }, { x: el.x, y: b }, { x: el.x, y: el.y }]);
+  } else if (isLineShape(el) && verts.length >= 2) {
+    const size = Math.max(8, el.strokeWidth * 3.5);
+    const head = (from: Point2D, to: Point2D) => {
+      const [p, q] = arrowheadPoints(from, to, size);
+      lines.push([p, to, q]);
+    };
+    lines.push([verts[0], verts[1]]);
+    if (el.shapeKind !== "line") head(verts[0], verts[1]);
+    if (el.shapeKind === "double-arrow") head(verts[1], verts[0]);
+  } else if (verts.length >= 3) {
+    lines.push([...verts, verts[0]]);
+  }
+  return lines.map((line, i) => ({
+    id: `${el.id}-${i}`,
+    points: resample(line, 3).map((p) => ({ ...p, pressure: 0.5, tiltX: 0, tiltY: 0, timestamp: 0 })),
+    style: {
+      brush: "ballpoint",
+      width: el.strokeWidth,
+      color: el.strokeColor,
+      effect: el.effect,
+      opacity: el.opacity,
+      smoothing: 0,
+      pressureSensitivity: 0,
+      tiltSensitivity: 0,
+    },
+    // One gradient spans the whole shape, arrowheads included
+    bbox: { minX: el.x, minY: el.y, maxX: el.x + el.width, maxY: el.y + el.height },
+    layer: "ink",
+    createdAt: el.createdAt,
+  }));
+}
+
+/** Adds points so that no two neighbours are more than `gap` apart; the corners stay exact. */
+function resample(line: readonly Point2D[], gap: number): Point2D[] {
+  const out: Point2D[] = [line[0]];
+  for (let i = 1; i < line.length; i++) {
+    const [a, b] = [line[i - 1], line[i]];
+    const steps = Math.max(1, Math.ceil(Math.hypot(b.x - a.x, b.y - a.y) / gap));
+    for (let s = 1; s <= steps; s++) out.push({ x: a.x + ((b.x - a.x) * s) / steps, y: a.y + ((b.y - a.y) * s) / steps });
+  }
+  return out;
 }
 
 /** Outline of a regular polygon, or of a star when `innerRatio` is given. `phase` points at a tip. */

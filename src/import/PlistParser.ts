@@ -193,14 +193,30 @@ function parseBinaryPlist(bytes: Uint8Array): PlistValue {
   const offsets: number[] = [];
   for (let i = 0; i < numObjects; i++) offsets.push(readUInt(tableOffset + i * offsetSize, offsetSize));
 
-  const readLength = (pos: number, info: number): [number, number] => {
-    if (info !== 0x0f) return [info, pos + 1];
-    const marker = bytes[pos + 1];
-    const size = 1 << (marker & 0x0f);
-    return [readUInt(pos + 2, size), pos + 2 + size];
+  /** [length, start] of a variable-length object whose items take `itemSize` bytes each */
+  const readLength = (pos: number, info: number, itemSize: number): [number, number] => {
+    let len = info;
+    let start = pos + 1;
+    if (info === 0x0f) {
+      const size = 1 << (bytes[pos + 1] & 0x0f);
+      len = readUInt(pos + 2, size);
+      start = pos + 2 + size;
+    }
+    if (!(start + len * itemSize <= trailer)) throw new Error("Truncated binary property list.");
+    return [len, start];
   };
 
+  // Each object is decoded once: files may share objects, and nested sharing would otherwise
+  // multiply without limit
+  const cache = new Map<number, PlistValue>();
   const read = (ref: number, depth: number): PlistValue => {
+    const hit = cache.get(ref);
+    if (hit !== undefined) return hit;
+    const value = decode(ref, depth);
+    cache.set(ref, value);
+    return value;
+  };
+  const decode = (ref: number, depth: number): PlistValue => {
     if (depth > MAX_DEPTH) throw new Error("Property list nesting is too deep.");
     const pos = offsets[ref];
     if (pos === undefined || pos >= trailer) throw new Error("Invalid object reference in property list.");
@@ -220,17 +236,17 @@ function parseBinaryPlist(bytes: Uint8Array): PlistValue {
       case 0x3:
         return new Date((view.getFloat64(pos + 1) + 978307200) * 1000);
       case 0x4: {
-        const [len, start] = readLength(pos, info);
+        const [len, start] = readLength(pos, info, 1);
         return bytes.slice(start, start + len);
       }
       case 0x5: {
-        const [len, start] = readLength(pos, info);
+        const [len, start] = readLength(pos, info, 1);
         let s = "";
         for (let i = 0; i < len; i++) s += String.fromCharCode(bytes[start + i]);
         return s;
       }
       case 0x6: {
-        const [len, start] = readLength(pos, info);
+        const [len, start] = readLength(pos, info, 2);
         let s = "";
         for (let i = 0; i < len; i++) s += String.fromCharCode(view.getUint16(start + i * 2));
         return s;
@@ -238,13 +254,13 @@ function parseBinaryPlist(bytes: Uint8Array): PlistValue {
       case 0x8:
         return readUInt(pos + 1, info + 1); // UID
       case 0xa: {
-        const [len, start] = readLength(pos, info);
+        const [len, start] = readLength(pos, info, refSize);
         const arr: PlistValue[] = [];
         for (let i = 0; i < len; i++) arr.push(read(readUInt(start + i * refSize, refSize), depth + 1));
         return arr;
       }
       case 0xd: {
-        const [len, start] = readLength(pos, info);
+        const [len, start] = readLength(pos, info, 2 * refSize);
         const obj: { [k: string]: PlistValue } = {};
         for (let i = 0; i < len; i++) {
           const key = read(readUInt(start + i * refSize, refSize), depth + 1);

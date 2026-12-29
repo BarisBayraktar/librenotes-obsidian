@@ -93,6 +93,8 @@ export interface FolderStyle {
 }
 
 export interface LibreNotesSettings {
+  /** Merge changes from other devices that sync this vault */
+  collabEnabled: boolean;
   /** Root folder in Obsidian vault where notebooks are stored */
   notebooksRoot: string;
   /** Automatically sync recognized text, headings, tags, and wikilinks into <Notebook>.note.md */
@@ -357,4 +359,5 @@ export const DEFAULT_SETTINGS: LibreNotesSettings = {
   leftHandedMode: false,
   folderColors: {},
   folderStyles: {},
+  collabEnabled: false,
 };

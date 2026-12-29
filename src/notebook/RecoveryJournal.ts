@@ -77,37 +77,47 @@ export class RecoveryJournal {
     const listed = await this.fs.list(dir);
     for (const file of listed.files) {
       if (!file.endsWith(".journal.json")) continue;
+      let raw: string;
       try {
-        const raw = await this.fs.readText(file);
-        const envelope = JSON.parse(raw) as {
-          targetPath?: string;
-          pageId?: string;
-          payload?: string;
-        };
-        if (
-          typeof envelope.targetPath === "string" &&
-          typeof envelope.payload === "string" &&
-          envelope.targetPath.startsWith(notebookDir)
-        ) {
-          const parsed = parsePageData(envelope.payload);
-          if (parsed.checksumValid && !parsed.recovered) {
-            await this.fs.writeText(envelope.targetPath, envelope.payload);
-            report.recoveredPages.push({
-              pageId: parsed.data.id,
-              targetPath: envelope.targetPath,
-              strokeCount: parsed.data.strokes.length,
-            });
-          } else {
-            report.discardedEntries.push(file);
-          }
-        } else {
-          report.discardedEntries.push(file);
-        }
+        raw = await this.fs.readText(file);
       } catch {
-        report.discardedEntries.push(file);
-      } finally {
-        await this.fs.remove(file);
+        continue; // Unreadable right now: keep it for the next time
       }
+      let envelope: { targetPath?: unknown; payload?: unknown } = {};
+      try {
+        envelope = (JSON.parse(raw) ?? {}) as typeof envelope;
+      } catch {
+        // The crash hit the journal itself, so the page file was never touched
+      }
+      const name = typeof envelope.targetPath === "string" ? envelope.targetPath.split("/").pop() ?? "" : "";
+      const payload = typeof envelope.payload === "string" ? envelope.payload : "";
+      const parsed = name.endsWith(".ink") && payload ? parsePageData(payload) : null;
+      if (!parsed || !parsed.checksumValid || parsed.recovered) {
+        report.discardedEntries.push(file);
+        await this.fs.remove(file);
+        continue;
+      }
+      // Always inside this notebook, also when it was renamed or moved after the crash
+      const targetPath = joinVaultPath(notebookDir, "pages", name);
+      if (await this.fs.exists(targetPath)) {
+        const current = parsePageData(await this.fs.readText(targetPath));
+        if (!current.recovered && current.checksumValid && current.data.updatedAt >= parsed.data.updatedAt) {
+          report.discardedEntries.push(file); // Saved again since (here or on another device)
+          await this.fs.remove(file);
+          continue;
+        }
+      }
+      try {
+        await this.fs.writeText(targetPath, payload);
+      } catch {
+        continue; // Keep the entry: it may be the only good copy
+      }
+      report.recoveredPages.push({
+        pageId: parsed.data.id,
+        targetPath,
+        strokeCount: parsed.data.strokes.length,
+      });
+      await this.fs.remove(file);
     }
     return report;
   }

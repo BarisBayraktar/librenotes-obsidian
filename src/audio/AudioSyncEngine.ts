@@ -41,6 +41,14 @@ export class AudioSyncEngine {
   private recordingStartMs = 0;
   private recordingTitle = "";
   private recordingStartPageId = "";
+  /** Set when capture ended without Stop (microphone unplugged, permission revoked) */
+  private recordingEndedMs: number | null = null;
+  /** Resolves once the MediaRecorder has delivered its last chunk */
+  private recorderDone: Promise<void> = Promise.resolve();
+  private starting = false;
+  private stopping = false;
+  /** Bumped by destroy(), so a microphone granted afterwards is released again */
+  private generation = 0;
   /** Lossless capture: raw microphone samples, written as WAV on stop */
   private pcm: {
     ctx: AudioContext;
@@ -55,8 +63,12 @@ export class AudioSyncEngine {
   private activeObjectUrl: string | null = null;
   private preferredOutputDeviceId = "default";
 
+  /**
+   * True until stopRecording() has handed the recording over. A microphone that ends by itself leaves
+   * this true, so what was captured can still be stopped and saved, never overwritten.
+   */
   isRecording(): boolean {
-    return (this.recorder !== null && this.recorder.state === "recording") || this.pcm !== null;
+    return this.recorder !== null || this.pcm !== null;
   }
 
   /** True while a lossless (WAV) recording runs */
@@ -70,14 +82,14 @@ export class AudioSyncEngine {
 
   getRecordingElapsedMs(): number {
     if (!this.isRecording()) return 0;
-    return Math.max(0, Date.now() - this.recordingStartMs);
+    return Math.max(0, (this.recordingEndedMs ?? Date.now()) - this.recordingStartMs);
   }
 
   /**
    * Returns a live AudioBinding for StrokeEngine while recording is active.
    */
   getLiveStrokeBinding(): AudioBinding | null {
-    if (!this.isRecording() || !this.recordingId) return this.getPlaybackStrokeBinding();
+    if (!this.isRecording() || !this.recordingId || this.recordingEndedMs !== null) return this.getPlaybackStrokeBinding();
     const id = this.recordingId;
     return {
       audioId: id,
@@ -104,7 +116,7 @@ export class AudioSyncEngine {
     startPageId: string,
     options?: { audioDeviceId?: string; lossless?: boolean },
   ): Promise<string> {
-    if (this.isRecording()) {
+    if (this.isRecording() || this.starting || this.stopping) {
       throw new Error("An audio recording is already in progress.");
     }
     if (
@@ -124,11 +136,35 @@ export class AudioSyncEngine {
         ? { deviceId: { ideal: options.audioDeviceId }, ...processing }
         : { ...processing };
 
-    this.stream = await navigator.mediaDevices.getUserMedia({ audio: audioConstraints });
+    const generation = this.generation;
+    this.starting = true;
+    try {
+      const stream = await navigator.mediaDevices.getUserMedia({ audio: audioConstraints });
+      if (generation !== this.generation) {
+        for (const track of stream.getTracks()) track.stop();
+        throw new Error("The recording was cancelled.");
+      }
+      this.stream = stream;
+      return this.beginCapture(stream, title, startPageId, options?.lossless === true);
+    } catch (err) {
+      if (!this.isRecording()) this.cleanupStream();
+      throw err;
+    } finally {
+      this.starting = false;
+    }
+  }
 
-    if (options?.lossless) {
+  private beginCapture(stream: MediaStream, title: string, startPageId: string, lossless: boolean): string {
+    this.recordingEndedMs = null;
+    for (const track of stream.getTracks()) {
+      track.addEventListener("ended", () => {
+        if (this.stream === stream) this.recordingEndedMs ??= Date.now();
+      });
+    }
+
+    if (lossless) {
       const ctx = new AudioContext();
-      const source = ctx.createMediaStreamSource(this.stream);
+      const source = ctx.createMediaStreamSource(stream);
       const proc = ctx.createScriptProcessor(4096, 1, 1);
       const chunks: Float32Array[] = [];
       proc.onaudioprocess = (ev) => {
@@ -150,43 +186,59 @@ export class AudioSyncEngine {
         ? preferredTypes.find((t) => MediaRecorder.isTypeSupported(t)) ?? ""
         : "";
 
-    this.chunks = [];
+    const recorder = mimeType ? new MediaRecorder(stream, { mimeType }) : new MediaRecorder(stream);
+    const chunks: Blob[] = [];
+    recorder.ondataavailable = (ev) => {
+      if (ev.data && ev.data.size > 0) chunks.push(ev.data);
+    };
+    this.recorderDone = new Promise<void>((resolve) => {
+      recorder.onstop = () => {
+        if (this.recorder === recorder) this.recordingEndedMs ??= Date.now();
+        resolve();
+      };
+    });
+    recorder.start(500);
+
+    this.recorder = recorder;
+    this.chunks = chunks;
     this.recordingId = generateId("aud");
     this.recordingTitle = title.trim() || `Lecture ${new Date().toLocaleTimeString()}`;
     this.recordingStartPageId = startPageId;
     this.recordingStartMs = Date.now();
-
-    this.recorder = mimeType
-      ? new MediaRecorder(this.stream, { mimeType })
-      : new MediaRecorder(this.stream);
-    this.recorder.ondataavailable = (ev) => {
-      if (ev.data && ev.data.size > 0) this.chunks.push(ev.data);
-    };
-    this.recorder.start(500);
     return this.recordingId;
   }
 
   /**
    * Stops active recording and returns raw encoded bytes ready to save into `<notebook>/audio/`.
+   * Also returns what was captured when the microphone ended by itself. A second call while the
+   * first is still finishing returns null, so one recording is never saved twice.
    */
   async stopRecording(): Promise<CompletedRecording | null> {
-    if (this.pcm && this.recordingId) return this.stopLosslessRecording();
+    if (this.stopping) return null;
+    this.stopping = true;
+    try {
+      return this.pcm && this.recordingId ? await this.stopLosslessRecording() : await this.stopCompressedRecording();
+    } finally {
+      this.stopping = false;
+    }
+  }
+
+  private async stopCompressedRecording(): Promise<CompletedRecording | null> {
     const rec = this.recorder;
     const id = this.recordingId;
     if (!rec || !id) return null;
 
-    const durationMs = Math.max(100, Date.now() - this.recordingStartMs);
+    const durationMs = Math.max(100, (this.recordingEndedMs ?? Date.now()) - this.recordingStartMs);
     const mimeType = rec.mimeType || "audio/webm";
+    const chunks = this.chunks;
 
-    await new Promise<void>((resolve) => {
-      rec.onstop = () => resolve();
-      if (rec.state !== "inactive") rec.stop();
-      else resolve();
-    });
+    if (rec.state !== "inactive") rec.stop();
+    // The last chunk arrives before "stop"; the timeout only guards against a recorder that never reports it
+    await Promise.race([this.recorderDone, new Promise<void>((resolve) => setTimeout(resolve, 2000))]);
 
     this.cleanupStream();
 
-    const blob = new Blob(this.chunks, { type: mimeType });
+    const blob = new Blob(chunks, { type: mimeType });
     const bytes = new Uint8Array(await blob.arrayBuffer());
     const extension = mimeType.includes("ogg")
       ? "ogg"
@@ -323,7 +375,9 @@ export class AudioSyncEngine {
     this.activePlaybackAudioId = null;
   }
 
+  /** Releases the microphone and playback. Call stopRecording() first to keep a running recording. */
   destroy(): void {
+    this.generation++;
     this.stopPlayback();
     this.cleanupStream();
   }

@@ -49,6 +49,40 @@ import { STANDARD_PAGE_SIZES } from "../types/notebook";
 import { generateId } from "../utils/id";
 import type { IconName } from "./Icons";
 
+/**
+ * Two-step click for destructive actions: the first click only changes the label, a second click
+ * within a few seconds runs the action. Clicks while it runs are ignored.
+ */
+export function twoStepClick(
+  setLabel: (text: string, armed: boolean) => void,
+  labels: { idle: string; confirm: string },
+  run: () => unknown,
+  resetAfterMs = 4000,
+): () => Promise<void> {
+  let timer: ReturnType<typeof setTimeout> | null = null;
+  let busy = false;
+  const disarm = (): void => {
+    if (timer !== null) clearTimeout(timer);
+    timer = null;
+    setLabel(labels.idle, false);
+  };
+  return async () => {
+    if (busy) return;
+    if (timer === null) {
+      setLabel(labels.confirm, true);
+      timer = setTimeout(disarm, resetAfterMs);
+      return;
+    }
+    disarm();
+    busy = true;
+    try {
+      await run();
+    } finally {
+      busy = false;
+    }
+  };
+}
+
 export type CreateTab = "notebook" | "lecture" | "planner" | "folder";
 
 export interface CreateItemOptions {
@@ -1064,9 +1098,24 @@ export class CreateItemModal extends Modal {
       b.addEventListener("click", () => void this.useMyCover(c));
       const del = b.createSpan({ cls: "ln-create-mycover-del", attr: { role: "button", title: `Remove "${c.name}" from My covers`, "aria-label": `Remove ${c.name}` } });
       del.setText("✕");
+      const remove = twoStepClick(
+        (text, armed) => {
+          del.setText(text);
+          del.toggleClass("is-confirming", armed);
+        },
+        { idle: "✕", confirm: "Delete?" },
+        async () => {
+          try {
+            await this.plugin.fsAdapter.remove(c.path);
+          } catch (err) {
+            new Notice(`Could not delete the cover: ${err instanceof Error ? err.message : String(err)}`);
+          }
+          await this.loadMyCovers();
+        },
+      );
       del.addEventListener("click", (ev) => {
         ev.stopPropagation();
-        void this.plugin.fsAdapter.remove(c.path).then(() => this.loadMyCovers());
+        void remove();
       });
     }
     const add = mine.createEl("label", { cls: "ln-create-pattern ln-create-mycover-add", attr: { title: "Add pictures or PDFs to My covers (kept in your vault, used as they are)" } });

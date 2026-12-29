@@ -413,8 +413,11 @@ function parseActionDict(
   pageBoxes: readonly PageBoxInfo[],
   namedDests: Map<string, PDFObject>,
   depth: number,
+  seen: Set<PDFDict> = new Set(),
 ): PdfLinkAction | null {
-  if (depth > 6) return null;
+  // Each action is tried once: /Next arrays may refer back to themselves
+  if (depth > 6 || seen.has(actionDict)) return null;
+  seen.add(actionDict);
   const actionType = decodePdfName(actionDict.get(PDFName.of("S")));
 
   if (actionType === "GoTo") {
@@ -464,13 +467,13 @@ function parseActionDict(
   // Check chained /Next action if primary action wasn't supported (e.g. SetOCGState -> GoTo)
   const nextObj = actionDict.lookup(PDFName.of("Next"));
   if (nextObj instanceof PDFDict) {
-    return parseActionDict(nextObj, ctx, pageRefToNum, pageBoxes, namedDests, depth + 1);
+    return parseActionDict(nextObj, ctx, pageRefToNum, pageBoxes, namedDests, depth + 1, seen);
   }
   if (nextObj instanceof PDFArray) {
     for (let i = 0; i < nextObj.size(); i++) {
       const item = nextObj.lookup(i);
       if (item instanceof PDFDict) {
-        const res = parseActionDict(item, ctx, pageRefToNum, pageBoxes, namedDests, depth + 1);
+        const res = parseActionDict(item, ctx, pageRefToNum, pageBoxes, namedDests, depth + 1, seen);
         if (res) return res;
       }
     }

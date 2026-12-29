@@ -4,7 +4,7 @@
  * SPDX-License-Identifier: GPL-3.0-or-later
  */
 
-import type { BoundingBox, Point2D } from "./ink";
+import type { BoundingBox, Point2D, InkEffect } from "./ink";
 
 export type ShapeKind =
   | "line"
@@ -32,12 +32,16 @@ export interface BaseElement {
   locked?: boolean;
   audioId?: string;
   audioStartMs?: number;
+  /** Collaboration: id of the device that added it */
+  by?: string;
 }
 
 export interface ShapeElement extends BaseElement {
   type: "shape";
   shapeKind: ShapeKind;
   strokeColor: string;
+  /** Special effect ink of the pen that drew it (rainbow, galaxy…); drawn instead of `strokeColor` */
+  effect?: InkEffect;
   strokeWidth: number;
   fillColor: string; // "transparent" or hex
   opacity: number;

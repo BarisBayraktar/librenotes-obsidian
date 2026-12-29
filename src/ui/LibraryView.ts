@@ -699,7 +699,7 @@ export class LibraryView extends ItemView {
     }
     body.createSpan({ cls: "ln-folder-count-badge", text: String(itemCount) });
 
-    visual.addEventListener("click", () => {
+    this.makeOpenable(visual, `Open folder ${name}`, () => {
       this.filterMode = "folder";
       this.activeFolder = folderPath;
       this.render();
@@ -747,6 +747,17 @@ export class LibraryView extends ItemView {
     delFolderBtn.addEventListener("click", (e) => {
       e.stopPropagation();
       this.promptDeleteFolder(folderPath);
+    });
+  }
+
+  /** Click, Enter or Space opens the card. */
+  private makeOpenable(el: HTMLElement, label: string, open: () => void): void {
+    el.setAttrs({ role: "button", tabindex: "0", "aria-label": label });
+    el.addEventListener("click", open);
+    el.addEventListener("keydown", (ev) => {
+      if (ev.target !== el || ev.repeat || (ev.key !== "Enter" && ev.key !== " ")) return;
+      ev.preventDefault();
+      open();
     });
   }
 
@@ -805,7 +816,7 @@ export class LibraryView extends ItemView {
       void this.backfillPdfCover(nb, coverEl, artLayer, coverBody);
     }
 
-    coverEl.addEventListener("click", () => {
+    this.makeOpenable(coverEl, `Open notebook ${nb.metadata.title}`, () => {
       void this.plugin.openNotebook(nb.dirPath);
     });
 
@@ -832,7 +843,7 @@ export class LibraryView extends ItemView {
         nb.metadata.title,
         async (newTitle) => {
           try {
-            const updated = await this.plugin.store.renameNotebook(nb, newTitle);
+            const updated = await this.plugin.movingNotebooks(nb.dirPath, () => this.plugin.store.renameNotebook(nb, newTitle));
             new Notice(`Renamed to "${updated.metadata.title}".`);
             await this.refresh();
           } catch (err) {
@@ -856,7 +867,7 @@ export class LibraryView extends ItemView {
         nb.metadata.title,
         (targetFolder) => void (async () => {
           try {
-            await this.plugin.store.moveNotebookToFolder(nb, targetFolder);
+            await this.plugin.movingNotebooks(nb.dirPath, () => this.plugin.store.moveNotebookToFolder(nb, targetFolder));
             new Notice(
               targetFolder
                 ? `Moved "${nb.metadata.title}" to "${targetFolder}".`
@@ -889,7 +900,12 @@ export class LibraryView extends ItemView {
     appendIcon(delBtn, "trash", 14);
     delBtn.addEventListener("click", (e) => void (async () => {
       e.stopPropagation();
-      await this.plugin.store.trashNotebook(nb);
+      try {
+        await this.plugin.movingNotebooks(nb.dirPath, () => this.plugin.store.trashNotebook(nb));
+      } catch (err) {
+        new Notice(`Could not move it to Trash: ${err instanceof Error ? err.message : String(err)}`);
+        return;
+      }
       this.plugin.searchEngine.removeNotebook(nb.metadata.id);
       new Notice(`Moved "${nb.metadata.title}" to Recoverable Trash.`);
       await this.refresh();
@@ -948,7 +964,10 @@ export class LibraryView extends ItemView {
       leaf,
       async (newName) => {
         try {
-          const newPath = await this.plugin.store.renameFolder(folderPath, newName);
+          const newPath = await this.plugin.movingNotebooks(
+            joinVaultPath(this.plugin.store.getNotebooksRoot(), folderPath),
+            () => this.plugin.store.renameFolder(folderPath, newName),
+          );
           // Migrate custom folder colors & styles for this folder and nested subfolders
           const oldPrefix = `${folderPath}/`;
           const colors = this.plugin.settings.folderColors;
@@ -997,7 +1016,15 @@ export class LibraryView extends ItemView {
 
     new DeleteFolderModal(this.app, folderPath, count, async (mode) => {
       try {
-        const res = await this.plugin.store.deleteFolder(folderPath, mode);
+        const res = await this.plugin.movingNotebooks(
+          joinVaultPath(this.plugin.store.getNotebooksRoot(), folderPath),
+          () => this.plugin.store.deleteFolder(folderPath, mode),
+        );
+        if (res.folderKept) {
+          new Notice(`"${folderPath}" still holds other files, so the folder was kept.`, 8000);
+          await this.refresh();
+          return;
+        }
 
         // Clean up saved folder styles & colors for deleted folder and subfolders
         if (this.plugin.settings.folderColors) {

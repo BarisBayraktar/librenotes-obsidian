@@ -49,6 +49,7 @@ export type InkEffect =
   | "rainbow"
   | "galaxy"
   | "maroon-black"
+  | "nova"
   | "lava"
   | "ocean"
   | "gold"
@@ -97,6 +98,8 @@ export interface Stroke {
   layer: "under-ink" | "ink";
   /** Optional pointer type that produced this stroke */
   inputKind?: PointerInputKind;
+  /** Collaboration: id of the device that wrote it */
+  by?: string;
 }
 
 export interface PenPreset {

@@ -186,14 +186,14 @@ export function evaluateExpression(expr: string, ctx: CalcContext): number {
   };
 
   const parseMulDiv = (): number => {
-    let left = parsePower();
+    let left = parseUnary();
     while (
       (peek()?.type === "op" && ["*", "/", "%"].includes((peek() as { value: string }).value)) ||
       (peek()?.type === "id" && (peek() as { value: string }).value === "mod")
     ) {
       const tok = consume();
       const op = tok.type === "id" ? "mod" : (tok as { value: string }).value;
-      const right = parsePower();
+      const right = parseUnary();
       if (op === "*") left *= right;
       else if (op === "/") {
         if (right === 0) throw new Error("Division by zero");
@@ -206,25 +206,22 @@ export function evaluateExpression(expr: string, ctx: CalcContext): number {
   };
 
   const parsePower = (): number => {
-    const base = parseUnary();
+    const base = parsePostfix();
     if (peek()?.type === "op" && (peek() as { value: string }).value === "^") {
       consume();
-      const exp = parsePower(); // right-associative
+      const exp = parseUnary(); // right-associative; the exponent may have its own sign
       return Math.pow(base, exp);
     }
     return base;
   };
 
-  const parseUnary = (): number => {
-    if (peek()?.type === "op" && (peek() as { value: string }).value === "+") {
-      consume();
-      return parseUnary();
-    }
-    if (peek()?.type === "op" && (peek() as { value: string }).value === "-") {
-      consume();
-      return -parseUnary();
-    }
-    return parsePostfix();
+  /** Signs bind looser than powers: -2^2 is -(2^2). */
+  const parseUnary = (operand: () => number = parsePower): number => {
+    const sign = peek()?.type === "op" ? (peek() as { value: string }).value : "";
+    if (sign !== "+" && sign !== "-") return operand();
+    consume();
+    const val = parseUnary(operand);
+    return sign === "-" ? -val : val;
   };
 
   const parsePostfix = (): number => {
@@ -302,7 +299,7 @@ export function evaluateExpression(expr: string, ctx: CalcContext): number {
         return callFunction(name, args);
       }
       // Allow shorthand like sqrt9 or sin30
-      const arg = parseUnary();
+      const arg = parseUnary(parsePostfix);
       return callFunction(name, [arg]);
     }
 

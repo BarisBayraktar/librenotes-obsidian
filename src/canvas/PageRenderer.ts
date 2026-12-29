@@ -17,7 +17,8 @@ import type {
   WikilinkElement,
 } from "../types/elements";
 import type { PageData } from "../types/notebook";
-import type { BrushEngine } from "../ink/BrushEngine";
+import { getInkEffectDef, type BrushEngine } from "../ink/BrushEngine";
+import { roundedRectRadius, shapeInkStrokes } from "../tools/ShapeGeometry";
 import type { HoverState } from "../ink/StylusInputManager";
 import type { RulerTool } from "../tools/RulerTool";
 import type { SelectionState } from "../tools/LassoTool";
@@ -274,7 +275,8 @@ export class PageRenderer {
     }
   }
 
-  private renderElement(
+  /** Draws one element; the PDF exporter uses it too, so both look the same. */
+  renderElement(
     ctx: CanvasRenderingContext2D,
     el: PageElement,
     imageCache?: Map<string, HTMLImageElement>,
@@ -291,6 +293,9 @@ export class PageRenderer {
     switch (el.type) {
       case "shape":
         this.renderShape(ctx, el);
+        if (getInkEffectDef(el.effect)) {
+          for (const ink of shapeInkStrokes(el)) this.brushEngine.renderEffectSparkles(ctx, ink, el.opacity);
+        }
         break;
       case "text":
         this.renderText(ctx, el);
@@ -344,7 +349,8 @@ export class PageRenderer {
 
   private renderShape(ctx: CanvasRenderingContext2D, el: ShapeElement): void {
     ctx.globalAlpha = el.opacity;
-    ctx.strokeStyle = el.strokeColor;
+    const ink = getInkEffectDef(el.effect) ? shapeInkStrokes(el)[0] : undefined;
+    ctx.strokeStyle = ink ? this.brushEngine.resolvePaintStyle(ctx, ink) : el.strokeColor;
     ctx.lineWidth = el.strokeWidth;
     ctx.lineJoin = "round";
     ctx.lineCap = "round";
@@ -379,8 +385,7 @@ export class PageRenderer {
         ctx.rect(el.x, el.y, el.width, el.height);
         break;
       case "rounded-rect": {
-        const r = Math.min(14, el.width * 0.2, el.height * 0.2);
-        ctx.roundRect(el.x, el.y, el.width, el.height, r);
+        ctx.roundRect(el.x, el.y, el.width, el.height, roundedRectRadius(el));
         break;
       }
       case "circle":

@@ -12,6 +12,8 @@
 import type { RichParagraphStyle, RichTextParagraph, RichTextRun } from "../types/elements";
 import { childElements, findAll, findFirst, firstChild, parseXml, textContent, type XmlNode } from "./XmlLite";
 import type { FlowBlock } from "./DocumentFlow";
+import { ommlToLatex } from "./OmmlMath";
+import { formatLatexForCanvas } from "../tools/ScientificCalculator";
 
 type Files = Record<string, Uint8Array>;
 type RunStyle = Omit<RichTextRun, "text">;
@@ -74,7 +76,7 @@ function jc(pPr: XmlNode | undefined): RichTextParagraph["align"] | undefined {
 }
 
 /** Reads a Word document. */
-export function readDocx(files: Files): { title: string | null; blocks: FlowBlock[] } {
+export function readDocx(files: Files): { title: string | null; blocks: FlowBlock[]; notes: string[] } {
   const doc = read(files, "word/document.xml");
   if (!doc) throw new Error("This Word file has no document body.");
   const body = findFirst(doc, "w:body");
@@ -153,6 +155,24 @@ export function readDocx(files: Files): { title: string | null; blocks: FlowBloc
     blocks.push({ kind: "pagebreak" });
   };
 
+  let flattenedMath = 0;
+  const latexOf = (m: XmlNode): string => {
+    const r = ommlToLatex(m);
+    if (r.flattened) flattenedMath++;
+    return r.latex;
+  };
+  const picture = (k: XmlNode): FlowBlock | null => {
+    const blip = findFirst(k, "a:blip") ?? findFirst(k, "v:imagedata");
+    const id = blip?.attrs["r:embed"] ?? blip?.attrs["r:id"];
+    const target = id ? rels.get(id) : undefined;
+    const data = target ? files[target.startsWith("/") ? target.slice(1) : `word/${target}`] : undefined;
+    if (!data) return null;
+    const ext = findFirst(k, "wp:extent");
+    const cx = parseInt(ext?.attrs.cx ?? "", 10);
+    const cy = parseInt(ext?.attrs.cy ?? "", 10);
+    return { kind: "image", data, name: target!.split("/").pop() ?? "image", ...(cx > 0 && cy > 0 ? { width: cx / 12700, height: cy / 12700 } : {}) };
+  };
+
   const paragraph = (p: XmlNode) => {
     const pPr = firstChild(p, "w:pPr");
     const st = styleOf(val(firstChild(pPr ?? p, "w:pStyle")));
@@ -198,23 +218,15 @@ export function readDocx(files: Files): { title: string | null; blocks: FlowBloc
                 out.push(cur);
               }
             } else if (k.name === "w:drawing" || k.name === "w:pict" || k.name === "mc:AlternateContent") {
-              const blip = findFirst(k, "a:blip") ?? findFirst(k, "v:imagedata");
-              const id = blip?.attrs["r:embed"] ?? blip?.attrs["r:id"];
-              const target = id ? rels.get(id) : undefined;
-              const data = target ? files[target.startsWith("/") ? target.slice(1) : `word/${target}`] : undefined;
-              if (data) {
-                const ext = findFirst(k, "wp:extent");
-                const cx = parseInt(ext?.attrs.cx ?? "", 10);
-                const cy = parseInt(ext?.attrs.cy ?? "", 10);
-                after.push({ kind: "image", data, name: target!.split("/").pop() ?? "image", ...(cx > 0 && cy > 0 ? { width: cx / 12700, height: cy / 12700 } : {}) });
-              }
+              const image = picture(k);
+              if (image) after.push(image);
             } else if (k.name === "w:sym") push(String.fromCharCode(parseInt(k.attrs["w:char"] ?? "20", 16)), style, rp.size);
           }
         } else if (c.name === "w:hyperlink") runs(c, { ...extra, underline: true, color: "#2563eb" });
-        else if (c.name === "w:ins" || c.name === "w:smartTag" || c.name === "w:customXml" || c.name === "w:fldSimple" || c.name === "w:sdt" || c.name === "w:sdtContent") runs(c, extra);
-        else if (c.name === "m:oMath") push(textContent(c), { ...st.run, ...extra, italic: true });
+        else if (c.name === "w:ins" || c.name === "w:moveTo" || c.name === "w:smartTag" || c.name === "w:customXml" || c.name === "w:fldSimple" || c.name === "w:sdt" || c.name === "w:sdtContent") runs(c, extra);
+        else if (c.name === "m:oMath") push(formatLatexForCanvas(latexOf(c)), { ...st.run, ...extra, italic: true });
         else if (c.name === "m:oMathPara") {
-          for (const m of findAll(c, "m:oMath")) after.push({ kind: "math", latex: textContent(m) });
+          for (const m of findAll(c, "m:oMath")) after.push({ kind: "math", latex: latexOf(m) });
         }
       }
     };
@@ -232,13 +244,37 @@ export function readDocx(files: Files): { title: string | null; blocks: FlowBloc
     }
   };
 
+  /** Visible text of a table cell: no deleted text, field codes or fallback copies. */
+  const cellText = (n: XmlNode, images: FlowBlock[]): string => {
+    let s = "";
+    for (const c of childElements(n)) {
+      if (c.name === "w:t") s += textContent(c);
+      else if (c.name === "w:tab" || c.name === "w:br" || c.name === "w:cr") s += " ";
+      else if (c.name === "w:sym") s += String.fromCharCode(parseInt(c.attrs["w:char"] ?? "20", 16));
+      else if (c.name === "m:oMath") s += formatLatexForCanvas(latexOf(c));
+      else if (c.name === "w:drawing" || c.name === "w:pict" || c.name === "mc:AlternateContent") {
+        const image = picture(c);
+        if (image) images.push(image);
+        s += cellText(firstChild(c, "mc:Choice") ?? c, []);
+      } else if (c.name === "w:p") {
+        const text = cellText(c, images).replace(/\s+/g, " ").trim();
+        if (text) s += `${s.trim() ? " / " : ""}${text}`;
+      } else if (c.name === "w:tc") s += ` ${cellText(c, images)}`;
+      else if (!/Pr$/.test(c.name) && c.name !== "w:del" && c.name !== "w:moveFrom") s += cellText(c, images);
+    }
+    return s;
+  };
+
   const table = (t: XmlNode) => {
+    const images: FlowBlock[] = [];
     childElements(t, "w:tr").forEach((tr, ri) => {
-      const cells = childElements(tr, "w:tc").map((tc) =>
-        childElements(tc, "w:p").map((p) => textContent(p).replace(/\s+/g, " ").trim()).filter(Boolean).join(" / "),
-      );
+      const cells = childElements(tr, "w:tc").map((tc) => cellText(tc, images).replace(/\s+/g, " ").trim());
       if (cells.some(Boolean)) paras.push({ runs: [{ text: cells.join("\t"), ...(ri === 0 ? { bold: true } : {}) }] });
     });
+    if (images.length) {
+      flush();
+      blocks.push(...images);
+    }
   };
 
   const walk = (n: XmlNode) => {
@@ -260,5 +296,6 @@ export function readDocx(files: Files): { title: string | null; blocks: FlowBloc
 
   const core = read(files, "docProps/core.xml");
   const titleNode = core ? findFirst(core, "dc:title") : undefined;
-  return { title: titleNode ? textContent(titleNode).trim() || null : null, blocks };
+  const notes = flattenedMath > 0 ? [`${flattenedMath} equation(s) used layouts LibreNotes can't convert; check them against the original.`] : [];
+  return { title: titleNode ? textContent(titleNode).trim() || null : null, blocks, notes };
 }

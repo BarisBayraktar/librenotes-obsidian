@@ -46,14 +46,21 @@ export class CanvasVideoRecorder {
   private hasAudio = false;
   private recWidth = 1280;
   private recHeight = 720;
+  private recorderDone: Promise<void> = Promise.resolve();
+  private endedMs: number | null = null;
+  private starting = false;
+  private stopping = false;
+  /** Bumped by destroy(), so a microphone granted afterwards is released again */
+  private generation = 0;
 
+  /** True until stop() has handed the video over, also when the recorder ended by itself. */
   isRecording(): boolean {
-    return this.recorder !== null && this.recorder.state === "recording";
+    return this.recorder !== null;
   }
 
   getElapsedMs(): number {
     if (!this.isRecording()) return 0;
-    return Math.max(0, Date.now() - this.startMs);
+    return Math.max(0, (this.endedMs ?? Date.now()) - this.startMs);
   }
 
   /**
@@ -85,9 +92,25 @@ export class CanvasVideoRecorder {
       backgroundColor?: string;
     },
   ): Promise<VideoRecorderStartResult> {
-    if (this.isRecording()) {
+    if (this.isRecording() || this.starting || this.stopping) {
       throw new Error("A lecture video recording is already in progress.");
     }
+    this.starting = true;
+    try {
+      return await this.begin(getSourceCanvas, options);
+    } catch (err) {
+      this.cleanup();
+      throw err;
+    } finally {
+      this.starting = false;
+    }
+  }
+
+  private async begin(
+    getSourceCanvas: () => HTMLCanvasElement | null,
+    options: Parameters<CanvasVideoRecorder["start"]>[1],
+  ): Promise<VideoRecorderStartResult> {
+    const generation = this.generation;
     if (typeof document === "undefined" || typeof MediaRecorder === "undefined") {
       throw new Error("Video recording is not supported in this environment.");
     }
@@ -159,7 +182,12 @@ export class CanvasVideoRecorder {
               noiseSuppression: true,
             };
       try {
-        this.micStream = await navigator.mediaDevices.getUserMedia({ audio: audioConstraints });
+        const mic = await navigator.mediaDevices.getUserMedia({ audio: audioConstraints });
+        if (generation !== this.generation) {
+          for (const track of mic.getTracks()) track.stop();
+          throw new Error("The recording was cancelled.");
+        }
+        this.micStream = mic;
         for (const audioTrack of this.micStream.getAudioTracks()) {
           tracks.push(audioTrack);
           this.hasAudio = true;
@@ -191,9 +219,18 @@ export class CanvasVideoRecorder {
         }
       } catch {
         // Microphone denied or absent — continue with video-only capture
+        for (const track of this.micStream?.getTracks() ?? []) {
+          track.stop();
+          const at = tracks.indexOf(track);
+          if (at >= 0) tracks.splice(at, 1);
+        }
         this.micStream = null;
         this.hasAudio = false;
       }
+    }
+    if (generation !== this.generation) {
+      for (const track of tracks) track.stop();
+      throw new Error("The recording was cancelled.");
     }
 
     this.combinedStream = new MediaStream(tracks);
@@ -212,22 +249,31 @@ export class CanvasVideoRecorder {
         ? preferredTypes.find((t) => MediaRecorder.isTypeSupported(t)) ?? ""
         : "";
 
-    this.chunks = [];
-    this.startMs = Date.now();
-    this.recorder = mimeType
+    const chunks: Blob[] = [];
+    const recorder = mimeType
       ? new MediaRecorder(this.combinedStream, {
           mimeType,
           videoBitsPerSecond: 3_500_000,
         })
       : new MediaRecorder(this.combinedStream);
 
-    this.recorder.ondataavailable = (ev) => {
+    recorder.ondataavailable = (ev) => {
       if (ev.data && ev.data.size > 0) {
-        this.chunks.push(ev.data);
+        chunks.push(ev.data);
       }
     };
+    this.recorderDone = new Promise<void>((resolve) => {
+      recorder.onstop = () => {
+        if (this.recorder === recorder) this.endedMs ??= Date.now();
+        resolve();
+      };
+    });
 
-    this.recorder.start(500);
+    recorder.start(500);
+    this.recorder = recorder;
+    this.chunks = chunks;
+    this.startMs = Date.now();
+    this.endedMs = null;
 
     // Pump frames on an interval so audio-only speech moments still keep smooth video timing
     const intervalMs = Math.max(16, Math.round(1000 / fps));
@@ -235,7 +281,7 @@ export class CanvasVideoRecorder {
 
     return {
       hasAudio: this.hasAudio,
-      mimeType: this.recorder.mimeType || mimeType || "video/webm",
+      mimeType: recorder.mimeType || mimeType || "video/webm",
     };
   }
 
@@ -244,24 +290,27 @@ export class CanvasVideoRecorder {
    */
   async stop(): Promise<CompletedVideoRecording | null> {
     const rec = this.recorder;
-    if (!rec) return null;
+    if (!rec || this.stopping) return null;
+    this.stopping = true;
+    try {
+      return await this.finish(rec);
+    } finally {
+      this.stopping = false;
+    }
+  }
 
-    const durationMs = Math.max(100, Date.now() - this.startMs);
+  private async finish(rec: MediaRecorder): Promise<CompletedVideoRecording> {
+    const chunks = this.chunks;
+    const durationMs = Math.max(100, (this.endedMs ?? Date.now()) - this.startMs);
     const mimeType = rec.mimeType || "video/webm";
     const recordedAudio = this.hasAudio;
     const width = this.recWidth;
     const height = this.recHeight;
 
-    await new Promise<void>((resolve) => {
-      rec.onstop = () => resolve();
-      if (rec.state !== "inactive") {
-        rec.stop();
-      } else {
-        resolve();
-      }
-    });
+    if (rec.state !== "inactive") rec.stop();
+    await Promise.race([this.recorderDone, new Promise<void>((resolve) => setTimeout(resolve, 2000))]);
 
-    const blob = new Blob(this.chunks, { type: mimeType });
+    const blob = new Blob(chunks, { type: mimeType });
     const bytes = new Uint8Array(await blob.arrayBuffer());
     const extension = mimeType.includes("mp4") ? "mp4" : "webm";
 
@@ -278,7 +327,9 @@ export class CanvasVideoRecorder {
     };
   }
 
+  /** Discards a running recording. Call stop() first to keep it. */
   destroy(): void {
+    this.generation++;
     if (this.recorder && this.recorder.state !== "inactive") {
       try {
         this.recorder.stop();

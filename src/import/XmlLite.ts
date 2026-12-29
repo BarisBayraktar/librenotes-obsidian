@@ -29,12 +29,34 @@ export function decodeXmlEntities(s: string): string {
   });
 }
 
-const ATTR_RE = /([^\s=/>]+)\s*=\s*("([^"]*)"|'([^']*)')/g;
+/** Reads `name="value"` pairs in one forward pass (a single regex would be quadratic on junk). */
+function parseAttributes(s: string, from: number): Record<string, string> {
+  const attrs: Record<string, string> = {};
+  const nameRe = /[\s=/>]*([^\s=/>]+)\s*/y;
+  const equalsRe = /=\s*/y;
+  let i = from;
+  while (i < s.length) {
+    nameRe.lastIndex = i;
+    const m = nameRe.exec(s);
+    if (!m) break;
+    i = equalsRe.lastIndex = nameRe.lastIndex;
+    if (!equalsRe.test(s)) continue;
+    i = equalsRe.lastIndex;
+    const quote = s[i];
+    if (quote !== '"' && quote !== "'") continue;
+    const end = s.indexOf(quote, i + 1);
+    if (end < 0) continue;
+    attrs[m[1]] = decodeXmlEntities(s.slice(i + 1, end));
+    i = end + 1;
+  }
+  return attrs;
+}
 
 /** Parses an XML document; returns the root element. Throws on badly broken input. */
 export function parseXml(text: string): XmlNode {
   const root: XmlNode = { name: "#document", attrs: {}, children: [] };
   const stack: XmlNode[] = [root];
+  const open = new Map<string, number>(); // open elements by name, so stray end tags cost nothing
   let i = 0;
   const n = text.length;
   while (i < n) {
@@ -71,10 +93,10 @@ export function parseXml(text: string): XmlNode {
       const end = text.indexOf(">", lt + 2);
       const name = text.slice(lt + 2, end < 0 ? n : end).trim();
       // Pop to the matching element (tolerates small nesting mistakes)
-      for (let k = stack.length - 1; k > 0; k--) {
-        if (stack[k].name === name) {
-          stack.length = k;
-          break;
+      if (open.get(name)) {
+        for (let top = stack.pop()!; ; top = stack.pop()!) {
+          open.set(top.name, open.get(top.name)! - 1);
+          if (top.name === name) break;
         }
       }
       i = end < 0 ? n : end + 1;
@@ -94,15 +116,13 @@ export function parseXml(text: string): XmlNode {
       const body = selfClosing ? inner.slice(0, -1) : inner;
       const sp = body.search(/[\s]/);
       const name = sp < 0 ? body : body.slice(0, sp);
-      const attrs: Record<string, string> = {};
-      if (sp >= 0) {
-        ATTR_RE.lastIndex = 0;
-        let m: RegExpExecArray | null;
-        while ((m = ATTR_RE.exec(body.slice(sp))) !== null) attrs[m[1]] = decodeXmlEntities(m[3] ?? m[4] ?? "");
-      }
+      const attrs = sp >= 0 ? parseAttributes(body, sp) : {};
       const node: XmlNode = { name, attrs, children: [] };
       stack[stack.length - 1].children.push(node);
-      if (!selfClosing) stack.push(node);
+      if (!selfClosing) {
+        stack.push(node);
+        open.set(name, (open.get(name) ?? 0) + 1);
+      }
       i = j + 1;
     }
   }

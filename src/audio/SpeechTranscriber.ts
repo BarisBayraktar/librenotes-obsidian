@@ -55,6 +55,8 @@ export class SpeechTranscriber {
     const res = await fetcher(settings.localEndpointUrl, {
       method: "POST",
       body: form,
+      // A redirect could carry the recording to another machine
+      redirect: "error",
     });
     if (!res.ok) {
       throw new Error(`Local Whisper server returned HTTP ${res.status}`);

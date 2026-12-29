@@ -6,10 +6,10 @@
 
 import { ItemView, Menu, Notice, Platform, WorkspaceLeaf } from "obsidian";
 import type LibreNotesPlugin from "../main";
-import type { LoadedNotebook, NotebookHandle } from "../notebook/NotebookStore";
+import type { DevicePresence, LoadedNotebook, NotebookHandle } from "../notebook/NotebookStore";
 import type { BrushType, EraserMode, PenPreset, Point2D, Stroke, StrokeStyle } from "../types/ink";
 import type { ShapeElement, StickyNoteElement, TapeElement, TextElement } from "../types/elements";
-import type { PageData, PaperTint, PdfLinkAction, PdfOutlineNode, TemplateKind } from "../types/notebook";
+import type { AudioRecordingMeta, PageData, PaperTint, PdfLinkAction, PdfOutlineNode, TemplateKind } from "../types/notebook";
 import type { BoundingBox } from "../types/ink";
 import { StrokeEngine } from "../ink/StrokeEngine";
 import { BrushEngine, INK_EFFECTS, getInkEffectDef } from "../ink/BrushEngine";
@@ -39,8 +39,9 @@ import {
 } from "../tools/StickerLibrary";
 import type { SelectionHandle } from "../tools/LassoTool";
 import type { PageElement, StickerElement } from "../types/elements";
+import { CollabModal } from "./CollabModal";
 import { UndoManager } from "../history/UndoManager";
-import { AudioSyncEngine } from "../audio/AudioSyncEngine";
+import { AudioSyncEngine, type CompletedRecording } from "../audio/AudioSyncEngine";
 import { CanvasVideoRecorder } from "../audio/CanvasVideoRecorder";
 import { SpeechTranscriber } from "../audio/SpeechTranscriber";
 import { MarkdownConverter, type ConversionTarget } from "../recognition/MarkdownConverter";
@@ -94,7 +95,7 @@ import {
   type LectureEntry,
 } from "../lecture/LectureModel";
 import { LectureDashboardModal } from "./LectureModals";
-import { joinVaultPath, sanitizeLinkUri } from "../utils/sanitize";
+import { sanitizeFilename, joinVaultPath, sanitizeLinkUri } from "../utils/sanitize";
 import {
   BUILTIN_STAMPS,
   builtinStampStrokes,
@@ -251,6 +252,14 @@ export class CanvasView extends ItemView {
   /** Pending window-level drag/resize "up" handlers; run on close so listeners never leak. */
   private readonly windowDragCleanups = new Set<() => void>();
   private readOnlyMode = false;
+  /** Collaboration: marks each item with the device that added it */
+  private showAuthors = false;
+  private devices: DevicePresence[] = [];
+  private collabBusy = false;
+  private lastPresence = { ms: 0, pageId: "", name: "" };
+  private readonly lastSnapshotMs = new Map<string, number>();
+  /** A finger that is drawing (Touch Draw), in case a second one turns it into a pinch */
+  private drawingTouch: NormalizedPointerInput | null = null;
   private instructorMode = false;
   private instructorSpotlight = false;
   private instructorTimerRunning = false;
@@ -480,7 +489,16 @@ export class CanvasView extends ItemView {
   }
 
   async openNotebook(dirPath: string, initialPageNumber?: number): Promise<void> {
-    this.notebook = await this.plugin.store.loadNotebook(dirPath);
+    if (this.notebook && !this.audienceOf) {
+      try {
+        await this.settleNotebook();
+      } catch (err) {
+        // Switching now would drop the unsaved page
+        new Notice(`Could not save the open notebook, so it stays open: ${err instanceof Error ? err.message : String(err)}`, 8000);
+        return;
+      }
+    }
+    this.notebook = await this.plugin.store.loadNotebook(dirPath, { opened: true });
     if (this.notebook.warnings.length > 0) {
       new Notice(`LibreNotes: ${this.notebook.warnings[0]}`, 5000);
     }
@@ -522,6 +540,186 @@ export class CanvasView extends ItemView {
     this.reveal = null;
     this.lectureNeighbours = {};
     void this.afterLectureOpened(dirPath);
+    void this.pullCollaborators();
+  }
+
+  // ─── Collaboration through the synced vault ────────────────────────────────
+
+  /** Shows what other devices wrote since the last look. Reads only files the sync tool brought in. */
+  private async pullCollaborators(): Promise<void> {
+    const store = this.plugin.store;
+    const nb = this.notebook;
+    const page = this.getCurrentPage();
+    if (!store.collabDevice || !nb || !page || this.audienceOf || this.collabBusy) return;
+    // Not in the middle of a stroke or while typing
+    if (this.activePointerId !== null || this.editingElementId) return;
+    this.collabBusy = true;
+    try {
+      await this.announcePresence(nb, page);
+      const arrived = await store.pullPages(nb.handle, nb.pages);
+      if (arrived > 0 && this.notebook === nb) {
+        const shown = this.getCurrentPage() === page ? page : null;
+        const at = nb.pages.indexOf(shown ?? page);
+        if (at >= 0) this.currentPageIndex = at;
+        new Notice(arrived === 1 ? "A new page arrived from another device." : `${arrived} new pages arrived from other devices.`);
+        if (!this.editingElementId && this.activePointerId === null) this.rebuildWorkspace();
+      }
+      const changed = await store.pullChanges(nb.handle, page);
+      if (this.showAuthors) this.devices = await store.listDevices(nb.handle.dirPath);
+      if (changed && this.getCurrentPage() === page) {
+        await this.preloadCurrentPageAssets();
+        this.tileRenderer.markDirty();
+      }
+      if (changed || this.showAuthors) this.scheduleRender();
+    } catch {
+      // Files may be half-synced: the next look reads them again
+    } finally {
+      this.collabBusy = false;
+    }
+  }
+
+  /** Tells the others where this device is, only when that changed, so it does not cause constant syncing. */
+  private async announcePresence(nb: LoadedNotebook, page: PageData): Promise<void> {
+    const device = this.plugin.store.collabDevice;
+    if (!device) return;
+    const last = this.lastPresence;
+    const key = `${nb.handle.dirPath}|${device.name}|${device.color}`;
+    if (last.name === key && (last.pageId === page.id || Date.now() - last.ms < 15_000)) return;
+    this.lastPresence = { ms: Date.now(), pageId: page.id, name: key };
+    await this.plugin.store.writePresence(nb.handle, page.id);
+  }
+
+  private openCollab(): void {
+    const nb = this.notebook;
+    if (!nb) return;
+    new CollabModal(this.app, this.plugin, {
+      devices: () => this.plugin.store.listDevices(nb.handle.dirPath),
+      pages: nb.pages,
+      showAuthors: this.showAuthors,
+      onShowAuthors: (show) => {
+        this.showAuthors = show;
+        this.scheduleRender();
+        void this.pullCollaborators();
+      },
+      onClosed: () => void this.pullCollaborators(),
+    }).open();
+  }
+
+  /** A thin box in the device's color around what it added, with its name on the topmost item. */
+  private drawAuthors(ctx: CanvasRenderingContext2D, page: PageData, dpr: number): void {
+    const zoom = this.viewport.zoom;
+    const byDevice = new Map<string, BoundingBox[]>();
+    const add = (by: string | undefined, box: BoundingBox) => {
+      if (by) byDevice.set(by, [...(byDevice.get(by) ?? []), box]);
+    };
+    for (const s of page.strokes) add(s.by, s.bbox);
+    for (const e of page.elements) add(e.by, { minX: e.x, minY: e.y, maxX: e.x + e.width, maxY: e.y + e.height });
+    ctx.save();
+    ctx.setTransform(zoom * dpr, 0, 0, zoom * dpr, this.viewport.offsetX * dpr, this.viewport.offsetY * dpr);
+    for (const [id, boxes] of byDevice) {
+      const own = this.plugin.device.id === id ? this.plugin.device : undefined;
+      const device = own ?? this.devices.find((d) => d.id === id);
+      const color = device?.color ?? "#64748b";
+      const name = device?.name ?? "Unknown device";
+      ctx.strokeStyle = color;
+      ctx.lineWidth = 1 / zoom;
+      ctx.globalAlpha = 0.6;
+      ctx.beginPath();
+      let top = boxes[0];
+      for (const b of boxes) {
+        ctx.rect(b.minX - 2, b.minY - 2, b.maxX - b.minX + 4, b.maxY - b.minY + 4);
+        if (b.minY < top.minY) top = b;
+      }
+      ctx.stroke();
+      ctx.globalAlpha = 1;
+      const size = 11 / zoom;
+      ctx.font = `600 ${size}px sans-serif`;
+      const w = ctx.measureText(name).width + size;
+      const y = Math.max(0, top.minY - 3 - size * 1.5);
+      ctx.fillStyle = color;
+      ctx.fillRect(top.minX - 2, y, w, size * 1.5);
+      ctx.fillStyle = "#ffffff";
+      ctx.textBaseline = "middle";
+      ctx.fillText(name, top.minX - 2 + size / 2, y + size * 0.78);
+    }
+    ctx.restore();
+  }
+
+  getNotebookDir(): string | null {
+    return this.audienceOf ? null : this.notebook?.handle.dirPath ?? null;
+  }
+
+  getNotebookId(): string | null {
+    return this.notebook?.handle.metadata.id ?? null;
+  }
+
+  /** Saves the open page and any running recording into this notebook, before it is left, renamed or moved. */
+  async settleNotebook(): Promise<void> {
+    for (const finish of [...this.windowDragCleanups]) finish();
+    try {
+      await this.finishRecordings();
+    } finally {
+      await this.flushAutosave();
+    }
+  }
+
+  /** The Library renamed or moved the open notebook: keep saving to where it is now. */
+  async relocateNotebook(newDir: string): Promise<void> {
+    const nb = this.notebook;
+    if (!nb) return;
+    const fresh = await this.plugin.store.updateMetadata(newDir, () => undefined);
+    nb.handle.metadata.title = fresh.title;
+    nb.handle.metadata.folder = fresh.folder;
+    nb.handle.dirPath = newDir;
+    nb.handle.markdownPath = joinVaultPath(newDir, `${sanitizeFilename(fresh.title)}.note.md`);
+    this.coverBgKey = "";
+    this.rebuildWorkspace();
+  }
+
+  /** Stops running recordings and saves them in the notebook they belong to. */
+  private async finishRecordings(): Promise<void> {
+    const nb = this.notebook;
+    if (!nb) return;
+    if (this.audioEngine.isRecording()) {
+      const done = await this.audioEngine.stopRecording();
+      if (done) await this.storeAudioRecording(nb, done);
+    }
+    if (this.videoRecorder.isRecording()) await this.stopVideoRecordingAndSave(false);
+  }
+
+  private async storeAudioRecording(nb: LoadedNotebook, done: CompletedRecording): Promise<AudioRecordingMeta> {
+    if (this.recordingPageTimeline.length > 0) done.meta.pageTimeline = this.recordingPageTimeline;
+    this.recordingPageTimeline = [];
+    const saved = await this.plugin.store.saveAudioRecording(nb.handle, done.meta, done.bytes, done.extension);
+    await this.plugin.store.syncMarkdownBridge(nb.handle, nb.pages, nb.index);
+    return saved;
+  }
+
+  /**
+   * Runs a change to the page list (add, duplicate, trash) and keeps showing the page the reader was
+   * on, whose number may have changed.
+   */
+  private async changePageList(change: () => Promise<unknown>): Promise<void> {
+    const nb = this.notebook;
+    if (!nb) return;
+    await this.flushAutosave();
+    const shown = this.getCurrentPage();
+    await change();
+    if (this.notebook !== nb) return;
+    const at = shown ? nb.pages.indexOf(shown) : -1;
+    if (at >= 0) {
+      this.currentPageIndex = at;
+      if (shown && this.plugin.store.hasUnsavedChanges(shown)) this.queueAutosave();
+      return;
+    }
+    this.currentPageIndex = Math.max(0, Math.min(this.currentPageIndex, nb.pages.length - 1));
+    this.lassoTool.clearSelection();
+    this.undoManager.clear();
+    this.pdfSelection = null;
+    this.hoveredPdfLinkId = null;
+    await this.preloadCurrentPageAssets();
+    this.fitPageToWidth();
+    this.tileRenderer.markDirty();
   }
 
   private getCurrentPage(): PageData | null {
@@ -530,6 +728,7 @@ export class CanvasView extends ItemView {
   }
 
   async onOpen(): Promise<void> {
+    this.registerInterval(window.setInterval(() => void this.pullCollaborators(), 4000));
     this.registerDomEvent(window, "keydown", (ev: KeyboardEvent) => this.handleKeyDown(ev));
     this.registerDomEvent(window, "resize", () => this.resizeCanvas());
     // Stylus debugger: record where press events land window-wide (capture phase), to spot a
@@ -577,10 +776,13 @@ export class CanvasView extends ItemView {
     }
     for (const v of [...this.audienceViews]) v.leaf.detach();
     this.audienceViews.clear();
-    // End any in-flight element drag/resize so its window listeners are removed (and it autosaves)
-    for (const finish of [...this.windowDragCleanups]) finish();
+    // Ends in-flight drags (removing their window listeners), saves the page and running recordings
+    try {
+      await this.settleNotebook();
+    } catch (err) {
+      new Notice(`LibreNotes could not save: ${err instanceof Error ? err.message : String(err)}`, 10000);
+    }
     this.windowDragCleanups.clear();
-    await this.flushAutosave();
     this.audioEngine.destroy();
     this.videoRecorder.destroy();
     if (this.videoRecTimerHandle !== null) {
@@ -1308,9 +1510,9 @@ export class CanvasView extends ItemView {
     appendIcon(addPageBtn, "plus", 13);
     addPageBtn.createSpan({ text: "Page" });
     addPageBtn.addEventListener("click", () => void (async () => {
-      await this.plugin.store.addPage(this.notebook!.handle, this.notebook!.pages, {
-        insertIndex: this.currentPageIndex + 1,
-      });
+      const nb = this.notebook!;
+      const insertIndex = this.currentPageIndex + 1;
+      await this.changePageList(() => this.plugin.store.addPage(nb.handle, nb.pages, { insertIndex }));
       await this.goToPage(this.currentPageIndex + 1);
     })());
 
@@ -1736,6 +1938,13 @@ export class CanvasView extends ItemView {
       this.scheduleRender();
     });
 
+    const collabBtn = bar.createEl("button", {
+      cls: `ln-btn-sm ${this.plugin.settings.collabEnabled ? "is-active" : ""}`,
+      text: "Collaborate",
+      attr: { type: "button", title: "Work together through the synced vault, device names, who wrote what" },
+    });
+    collabBtn.addEventListener("click", () => this.openCollab());
+
     // Palm rejection toggle
     const palmBtn = bar.createEl("button", {
       cls: `ln-btn-sm ${this.plugin.settings.stylus.palmRejection ? "is-active" : ""}`,
@@ -1894,12 +2103,21 @@ export class CanvasView extends ItemView {
         this.plugin,
         this.notebook!.handle.dirPath,
         page,
-        (restored) => {
-          this.notebook!.pages[this.currentPageIndex] = restored;
-          this.tileRenderer.markDirty();
+        (restored) => void (async () => {
+          const nb = this.notebook;
+          if (!nb?.pages.includes(page)) return;
+          // The page as it is now goes into the history first, so restoring can be taken back
+          await this.plugin.store.versionHistory.createSnapshot(nb.handle.dirPath, page, "Before restoring");
+          const { id: _id, pageNumber: _nr, ...content } = restored;
+          for (const key of ["pdfBackground", "pdfLinks", "bookmark", "title"] as const) delete page[key];
+          Object.assign(page, content);
+          this.undoManager.clear();
+          this.lassoTool.clearSelection();
           this.queueAutosave();
-          this.scheduleRender();
-        },
+          if (this.getCurrentPage() === page) await this.preloadCurrentPageAssets();
+          this.tileRenderer.markDirty();
+          this.rebuildWorkspace();
+        })(),
       ).open();
     });
 
@@ -1926,14 +2144,11 @@ export class CanvasView extends ItemView {
         nb.handle.metadata.title,
         async (newTitle) => {
           try {
-            await this.flushAutosave();
-            const updated = await this.plugin.store.renameNotebook(nb.handle, newTitle);
-            nb.handle = updated;
-            this.coverBgKey = "";
+            const copy = { ...nb.handle, metadata: { ...nb.handle.metadata } };
+            const updated = await this.plugin.movingNotebooks(nb.handle.dirPath, () =>
+              this.plugin.store.renameNotebook(copy, newTitle),
+            );
             new Notice(`Renamed notebook to "${updated.metadata.title}".`);
-            this.buildWorkspaceDom();
-            this.resizeCanvas();
-            this.scheduleRender();
           } catch (err) {
             new Notice(`Rename failed: ${err instanceof Error ? err.message : String(err)}`);
           }
@@ -2202,7 +2417,7 @@ export class CanvasView extends ItemView {
       btn.addEventListener("click", () => void (async () => {
         const targetIdx = resolveInsertIndex();
         this.showInsertMenu = false;
-        await this.plugin.store.addPage(nb.handle, nb.pages, {
+        await this.changePageList(() => this.plugin.store.addPage(nb.handle, nb.pages, {
           insertIndex: targetIdx,
           template: {
             kind: tpl.kind,
@@ -2212,7 +2427,7 @@ export class CanvasView extends ItemView {
             lineSpacingPt: 24,
             marginLeftPt: 64,
           },
-        });
+        }));
         new Notice(`Added "${tpl.name}" page.`);
         await this.goToPage(targetIdx);
       })());
@@ -2979,10 +3194,11 @@ export class CanvasView extends ItemView {
       sttBtn.createSpan({ text: "Transcribe (Local Whisper)" });
       sttBtn.addEventListener("click", () => void (async () => {
         const rec = recordings.find((r) => r.id === sel.value) ?? recordings[0];
-        if (!rec) return;
+        const nb = this.notebook;
+        if (!rec || !nb) return;
         try {
           const bytes = await this.plugin.fsAdapter.readBinary(
-            joinVaultPath(this.notebook!.handle.dirPath, rec.filePath),
+            joinVaultPath(nb.handle.dirPath, rec.filePath),
           );
           const segs = await this.speechTranscriber.transcribeAudio(
             bytes,
@@ -2990,11 +3206,11 @@ export class CanvasView extends ItemView {
             this.plugin.settings.speechToText,
           );
           rec.transcript = segs;
-          await this.plugin.store.saveMetadata(this.notebook!.handle.dirPath, this.notebook!.handle.metadata);
+          await this.plugin.store.saveMetadata(nb.handle.dirPath, nb.handle.metadata);
           await this.plugin.store.syncMarkdownBridge(
-            this.notebook!.handle,
-            this.notebook!.pages,
-            this.notebook!.index,
+            nb.handle,
+            nb.pages,
+            nb.index,
           );
           new Notice(`Transcribed ${segs.length} audio segment(s) locally.`);
         } catch (err) {
@@ -3042,7 +3258,7 @@ export class CanvasView extends ItemView {
     });
     appendIcon(addBtn, "plus", 14);
     addBtn.addEventListener("click", () => void (async () => {
-      await this.plugin.store.addPage(nb.handle, nb.pages);
+      await this.changePageList(() => this.plugin.store.addPage(nb.handle, nb.pages));
       await this.goToPage(nb.pages.length - 1);
     })());
 
@@ -3199,7 +3415,7 @@ export class CanvasView extends ItemView {
       appendIcon(dup, "duplicate", 13);
       dup.addEventListener("click", (e) => void (async () => {
         e.stopPropagation();
-        await this.plugin.store.duplicatePage(nb.handle, nb.pages, p.id);
+        await this.changePageList(() => this.plugin.store.duplicatePage(nb.handle, nb.pages, p.id));
         this.buildWorkspaceDom();
         this.resizeCanvas();
       })());
@@ -3224,8 +3440,7 @@ export class CanvasView extends ItemView {
         appendIcon(del, "trash", 13);
         del.addEventListener("click", (e) => void (async () => {
           e.stopPropagation();
-          await this.plugin.store.trashPage(nb.handle, nb.pages, p.id);
-          this.currentPageIndex = Math.min(this.currentPageIndex, nb.pages.length - 1);
+          await this.changePageList(() => this.plugin.store.trashPage(nb.handle, nb.pages, p.id));
           this.buildWorkspaceDom();
           this.resizeCanvas();
           this.scheduleRender();
@@ -3699,10 +3914,16 @@ export class CanvasView extends ItemView {
       this.gestureEngine.onTouchDown(sample);
       return;
     }
+    if (sample.pointerType === "touch" && this.drawingTouch && this.activePointerId === this.drawingTouch.pointerId) {
+      this.turnDrawingIntoPinch(page, this.drawingTouch);
+      this.gestureEngine.onTouchDown(sample);
+      return;
+    }
 
     const world = this.clientToWorld(sample.clientX, sample.clientY);
     this.activePointerId = sample.pointerId;
     this.activePointerIsPen = sample.pointerType === "pen";
+    this.drawingTouch = null;
     this.penContactStartMs = Date.now();
     this.penContactMaxDistPx = 0;
     try {
@@ -3798,6 +4019,7 @@ export class CanvasView extends ItemView {
     if (effectiveTool === "eraser") {
       this.pendingEraseRemoved = [];
       this.pendingEraseAdded = [];
+      if (sample.pointerType === "touch") this.drawingTouch = sample;
       this.applyEraserSegment(page, world, world);
       return;
     }
@@ -3901,6 +4123,7 @@ export class CanvasView extends ItemView {
     }
 
     // Pen / Highlighter / Shape drawing
+    if (sample.pointerType === "touch") this.drawingTouch = sample;
     const constrained = this.rulerTool.beginStrokeNearRuler(world);
     this.strokeEngine.beginStroke(
       constrained.x,
@@ -3915,6 +4138,31 @@ export class CanvasView extends ItemView {
         audio: this.audioEngine.getLiveStrokeBinding(),
       },
     );
+    this.scheduleRender();
+  }
+
+  /** A second finger landed while the first was drawing: drop that mark and hand both to the gestures. */
+  private turnDrawingIntoPinch(page: PageData, first: NormalizedPointerInput): void {
+    this.clearHoldToSnapTimer();
+    this.strokeEngine.cancelStroke();
+    this.rulerTool.endStroke();
+    if (this.pendingEraseRemoved.length > 0) {
+      const added = new Set(this.pendingEraseAdded.map((s) => s.id));
+      page.strokes = page.strokes.filter((s) => !added.has(s.id));
+      page.strokes.push(...this.pendingEraseRemoved.filter((s) => !added.has(s.id)));
+      this.tileRenderer.markDirty();
+    }
+    this.pendingEraseRemoved = [];
+    this.pendingEraseAdded = [];
+    if (this.snapAdjust) {
+      this.snapAdjust = null;
+      this.queueAutosave();
+    }
+    this.activePointerId = null;
+    this.drawingTouch = null;
+    this.lastWorldPoint = null;
+    this.pointerDownClientPos = null;
+    this.gestureEngine.onTouchDown(first);
     this.scheduleRender();
   }
 
@@ -4044,6 +4292,7 @@ export class CanvasView extends ItemView {
     }
 
     if (this.activePointerId !== latest.pointerId) return;
+    if (this.drawingTouch) this.drawingTouch = latest;
 
     if (this.panningWithMouse && this.lastWorldPoint) {
       const dx = latest.clientX - this.lastWorldPoint.x;
@@ -4107,7 +4356,10 @@ export class CanvasView extends ItemView {
     }
 
     // Mid-stroke S Pen / Wacom barrel button detection (Samsung Galaxy Tab Android WebView!)
-    if (!this.readOnlyMode && latest.pointerType === "pen" && this.tempOverrideTool === null) {
+    // Only while drawing: switching tools during a move or a drag would lose that gesture's undo step
+    const midGesture =
+      this.addSpaceItems !== null || this.selectionGesture || this.draggingSelection || this.snipDrag || this.pdfSelection?.dragging;
+    if (!this.readOnlyMode && !midGesture && latest.pointerType === "pen" && this.tempOverrideTool === null) {
       const midOverride = this.stylusManager.evaluateMidStrokeOverride(latest);
       if (midOverride) {
         this.strokeEngine.cancelStroke();
@@ -4212,6 +4464,7 @@ export class CanvasView extends ItemView {
   private finalizeActivePointer(sample: NormalizedPointerInput, page: PageData | null): void {
     if (this.activePointerId !== sample.pointerId) return;
     this.activePointerId = null;
+    this.drawingTouch = null;
     if (this.activePointerIsPen) {
       const live = this.strokeEngine.getActiveStroke();
       const now = Date.now();
@@ -4394,8 +4647,11 @@ export class CanvasView extends ItemView {
   /** Push the erase gathered in pendingEraseRemoved/Added as one undo step. */
   private commitPendingErase(page: PageData): void {
     if (this.pendingEraseRemoved.length > 0) {
-      const removed = this.pendingEraseRemoved.slice();
-      const added = this.pendingEraseAdded.slice();
+      // Pieces cut and then erased again in the same sweep belong to neither side
+      const addedIds = new Set(this.pendingEraseAdded.map((s) => s.id));
+      const removedIds = new Set(this.pendingEraseRemoved.map((s) => s.id));
+      const removed = this.pendingEraseRemoved.filter((s) => !addedIds.has(s.id));
+      const added = this.pendingEraseAdded.filter((s) => !removedIds.has(s.id));
       this.undoManager.pushExecuted({
         label: "Erase ink",
         timestamp: Date.now(),
@@ -4503,30 +4759,39 @@ export class CanvasView extends ItemView {
   /** Records an edit already made to the selected items (same items, new values) as one undo step. */
   private pushSelectionChange(page: PageData, label: string, before: SelectionSnapshot): void {
     const after = this.snapshotSelection(page);
-    const put = (live: object, saved: object) => {
-      const copy = JSON.parse(JSON.stringify(saved)) as object;
-      for (const key of Object.keys(live)) if (!(key in copy)) Reflect.deleteProperty(live, key);
-      Object.assign(live, copy);
+    // Only the fields this edit changed, so undoing a move keeps text typed after it
+    const put = (live: object, saved: object, other: object | undefined) => {
+      const to = JSON.parse(JSON.stringify(saved)) as Record<string, unknown>;
+      const from = (other ?? {}) as Record<string, unknown>;
+      for (const key of new Set([...Object.keys(to), ...Object.keys(from)])) {
+        if (JSON.stringify(to[key]) === JSON.stringify(from[key])) continue;
+        if (key in to) Reflect.set(live, key, to[key]);
+        else Reflect.deleteProperty(live, key);
+      }
     };
-    const restore = (snap: SelectionSnapshot) => {
+    const restore = (snap: SelectionSnapshot, from: SelectionSnapshot) => {
+      const fromById = new Map<string, object>([...from.strokes, ...from.elements].map((it) => [it.id, it]));
       const strokes = new Map(page.strokes.map((st) => [st.id, st]));
       const elements = new Map(page.elements.map((el) => [el.id, el]));
       for (const st of snap.strokes) {
         const live = strokes.get(st.id);
-        if (live) put(live, st);
+        if (live) put(live, st, fromById.get(st.id));
       }
       for (const el of snap.elements) {
         const live = elements.get(el.id);
-        if (live) put(live, el);
-        if (el.type === "sticker") this.imageCache.delete(`sticker:${el.id}`);
+        if (live) put(live, el, fromById.get(el.id));
+        if (live?.type === "sticker" && live.svgData) {
+          this.imageCache.delete(`sticker:${el.id}`);
+          this.cacheStickerSvg(el.id, live.svgData);
+        }
       }
       this.tileRenderer.markDirty();
     };
     this.undoManager.pushExecuted({
       label,
       timestamp: Date.now(),
-      execute: () => restore(after),
-      undo: () => restore(before),
+      execute: () => restore(after, before),
+      undo: () => restore(before, after),
     });
   }
 
@@ -4555,6 +4820,7 @@ export class CanvasView extends ItemView {
     const strokesBefore = page.strokes;
     const elementsBefore = page.elements;
     const { removedStrokes, removedElements } = this.lassoTool.deleteSelection(page);
+    if (removedStrokes.length + removedElements.length === 0) return;
     const strokeIds = new Set(removedStrokes.map((s) => s.id));
     const elementIds = new Set(removedElements.map((e) => e.id));
     this.undoManager.pushExecuted({
@@ -4749,7 +5015,7 @@ export class CanvasView extends ItemView {
 
   private markPdfText(page: PageData, kind: "highlight" | "underline" | "strikeout", color?: string): void {
     const sel = this.currentPdfSelection(page);
-    if (!sel?.range) return;
+    if (!sel?.range || this.readOnlyMode) return;
     const el = this.pdfAnnotator.addAnnotation(page, kind, sel.rects, { color, opacity: kind === "highlight" ? 0.55 : 0.9 });
     this.undoManager.pushExecuted({
       label: `PDF ${kind}`,
@@ -4773,7 +5039,7 @@ export class CanvasView extends ItemView {
 
   private removePdfMarks(page: PageData): void {
     const ids = new Set(this.marksOnPdfSelection(page).map((el) => el.id));
-    if (ids.size === 0) return;
+    if (ids.size === 0 || this.readOnlyMode) return;
     const before = page.elements;
     const remove = () => {
       page.elements = page.elements.filter((e) => !ids.has(e.id));
@@ -4834,6 +5100,7 @@ export class CanvasView extends ItemView {
       btn.addEventListener("click", run);
     };
     button("Copy", "Copy text (Ctrl+C)", () => this.copyPdfText(), "duplicate");
+    if (this.readOnlyMode) return bar;
     for (const color of HIGHLIGHTER_COLORS.slice(0, 5)) {
       const dot = bar.createEl("button", {
         cls: "ln-lasso-hl-dot",
@@ -5035,13 +5302,13 @@ export class CanvasView extends ItemView {
         const tip = active.points[active.points.length - 1];
         this.strokeEngine.cancelStroke();
         const el = snapped.element;
+        el.zIndex = page.elements.length;
         this.snapAdjust = {
           live: el,
           base: JSON.parse(JSON.stringify(el)) as ShapeElement,
           grab: { x: tip.x, y: tip.y },
           moved: false,
         };
-        el.zIndex = page.elements.length;
         this.undoManager.execute({
           label: `Snap ${snapped.kind}`,
           timestamp: Date.now(),
@@ -6115,10 +6382,11 @@ export class CanvasView extends ItemView {
     this.videoRecTimeEl = null;
     this.videoRecLevelBars = [];
 
+    const nb = this.notebook;
     try {
       const done = await this.videoRecorder.stop();
-      if (done && this.notebook) {
-        const nbDir = this.notebook.handle.dirPath;
+      if (done && nb) {
+        const nbDir = nb.handle.dirPath;
         const now = new Date();
         const pad = (n: number) => String(n).padStart(2, "0");
         const stamp =
@@ -6383,6 +6651,7 @@ export class CanvasView extends ItemView {
       if (line && line === line.toUpperCase() && /[A-Z]/.test(line)) return { runs: [{ text: line, bold: true }], style: "h3" };
       return { runs: [{ text: line }] };
     });
+    await this.flushAutosave();
     const page = await this.plugin.store.addPage(nb.handle, nb.pages, {
       template: { kind: "ruled-college", paperTint: "white" },
       sizePreset: "a4",
@@ -6631,18 +6900,10 @@ export class CanvasView extends ItemView {
     if (!page) return;
 
     if (this.audioEngine.isRecording()) {
+      const nb = this.notebook;
       const done = await this.audioEngine.stopRecording();
       if (done) {
-        const nb = this.notebook;
-        if (this.recordingPageTimeline.length > 0) done.meta.pageTimeline = this.recordingPageTimeline;
-        this.recordingPageTimeline = [];
-        const savedMeta = await this.plugin.store.saveAudioRecording(
-          nb.handle,
-          done.meta,
-          done.bytes,
-          done.extension,
-        );
-        await this.plugin.store.syncMarkdownBridge(nb.handle, nb.pages, nb.index);
+        const savedMeta = await this.storeAudioRecording(nb, done);
         const fullPath = joinVaultPath(nb.handle.dirPath, savedMeta.filePath);
         const durLabel = this.formatDurationMs(done.meta.durationMs);
         new Notice(`Saved synchronized audio "${done.meta.title}".`);
@@ -7203,32 +7464,25 @@ export class CanvasView extends ItemView {
     const page = this.getCurrentPage();
     if (!page) return;
 
+    const nb = this.notebook;
+    if (!this.plugin.store.hasUnsavedChanges(page)) return;
+
     // Offline handwriting indexing
     if (this.plugin.settings.autoIndexHandwriting) {
-      this.notebook.index.pages[page.id] = this.plugin.recognizer.recognizePageStrokes(
-        page.id,
-        page.strokes,
-      );
-      await this.plugin.store.saveHandwritingIndex(this.notebook.handle.dirPath, this.notebook.index);
+      nb.index.pages[page.id] = this.plugin.recognizer.recognizePageStrokes(page.id, page.strokes);
+      await this.plugin.store.saveHandwritingIndex(nb.handle.dirPath, nb.index);
     }
 
-    await this.plugin.store.savePage(
-      this.notebook.handle,
-      page,
-      this.notebook.pages,
-      this.notebook.index,
-      {
-        syncMarkdown: this.plugin.settings.autoSyncMarkdown,
-        createSnapshot: page.strokes.length > 0 && page.strokes.length % 20 === 0,
-      },
-    );
+    // A version in the page history at most every 5 minutes of editing
+    const last = this.lastSnapshotMs.get(page.id) ?? 0;
+    const createSnapshot = page.strokes.length + page.elements.length > 0 && Date.now() - last > 300_000;
+    if (createSnapshot) this.lastSnapshotMs.set(page.id, Date.now());
+    await this.plugin.store.savePage(nb.handle, page, nb.pages, nb.index, {
+      syncMarkdown: this.plugin.settings.autoSyncMarkdown,
+      createSnapshot,
+    });
 
-    this.plugin.searchEngine.indexNotebook(
-      this.notebook.handle.dirPath,
-      this.notebook.handle.metadata,
-      this.notebook.pages,
-      this.notebook.index,
-    );
+    this.plugin.searchEngine.indexNotebook(nb.handle.dirPath, nb.handle.metadata, nb.pages, nb.index);
   }
 
   private fitPageToWidth(): void {
@@ -7311,6 +7565,8 @@ export class CanvasView extends ItemView {
       this.syncPdfTextBar(page);
     }
     for (const v of this.audienceViews) v.syncFromPresenter(this);
+
+    if (this.showAuthors && !this.audienceOf && this.plugin.store.collabDevice) this.drawAuthors(ctx, page, dpr);
 
     // Paint fading glowing Laser Pointer trail if active
     const now = Date.now();
@@ -7543,7 +7799,9 @@ export class CanvasView extends ItemView {
       return;
     }
 
-    if (mod && ev.key.toLowerCase() === "z") {
+    if (mod && this.readOnlyMode && ["z", "y"].includes(ev.key.toLowerCase())) {
+      ev.preventDefault(); // Read mode changes nothing
+    } else if (mod && ev.key.toLowerCase() === "z") {
       ev.preventDefault();
       if (ev.shiftKey) this.performRedo();
       else this.performUndo();
@@ -7578,6 +7836,7 @@ export class CanvasView extends ItemView {
       switch (ev.key.toLowerCase()) {
         case "p":
           this.activeTool = "pen";
+          if (this.activeStyle.brush.startsWith("highlighter")) this.activeStyle = { ...this.lastPenStyle };
           break;
         case "e":
           this.activeTool = "eraser";

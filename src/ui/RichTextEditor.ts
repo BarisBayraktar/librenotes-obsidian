@@ -51,6 +51,52 @@ interface HistoryEntry {
   selection: ModelSelection | null;
 }
 
+const PASTE_TOKENS = /`[^`\n]+`|\\.|!?\[([^\]\n]+)\]\(([^)\s]+)(?:\s+"[^"]*")?\)|\*+|~~+|==+/g;
+
+/**
+ * Pasted text prepared for the Markdown converter, or null when it should go in exactly as copied.
+ * Markers that cannot be formatting (`a**2 + b**2`, `x==1`) are escaped so no character is lost, and
+ * links keep their address, which a text box cannot store otherwise: "[site](https://…)" → "site (https://…)".
+ */
+export function markdownFromPaste(text: string): string | null {
+  let inFence = false;
+  const lines = text.replace(/\r\n?/g, "\n").split("\n").map((line) => {
+    if (/^\s*(```|~~~)/.test(line)) {
+      inFence = !inFence;
+      return line;
+    }
+    if (inFence) return line;
+    const openRuns: Record<string, number> = {};
+    return line.replace(PASTE_TOKENS, (token: string, label: string | undefined, url: string | undefined, at: number) => {
+      if (label !== undefined && url !== undefined) {
+        const address = url.replace(/[\\`*_~=[\]]/g, "\\$&");
+        return label === url ? address : `${label} (${address})`;
+      }
+      if (!/^[*~=]/.test(token)) return token; // code span or an escape
+      // CommonMark's flanking rule decides whether a marker can open or close formatting
+      const before = line[at - 1] ?? " ";
+      const after = line[at + token.length] ?? " ";
+      const space = /\s/;
+      const punct = /[\p{P}\p{S}]/u;
+      const opens = !space.test(after) && (!punct.test(after) || space.test(before) || punct.test(before));
+      const closes = !space.test(before) && (!punct.test(before) || space.test(after) || punct.test(after));
+      if (!opens && !closes) return token; // "* item", "***", " == "
+      const pending = openRuns[token] ?? 0;
+      if (closes && pending > 0) {
+        openRuns[token] = pending - 1;
+        return token;
+      }
+      if (opens && !closes) {
+        openRuns[token] = pending + 1;
+        return token;
+      }
+      return token.replace(/./g, "\\$&");
+    });
+  });
+  const prepared = lines.join("\n");
+  return looksLikeMarkdown(prepared) ? prepared : null;
+}
+
 type BoolRunProp = "bold" | "italic" | "underline" | "strike";
 
 const BOX_FILLS: readonly { label: string; color: string }[] = [
@@ -888,8 +934,9 @@ export class RichTextEditor {
     const text = ev.clipboardData?.getData("text/plain");
     if (text === undefined) return;
     ev.preventDefault();
-    if (looksLikeMarkdown(text)) {
-      const paragraphs = markdownToParagraphs(text);
+    const markdown = markdownFromPaste(text);
+    if (markdown !== null) {
+      const paragraphs = markdownToParagraphs(markdown);
       if (paragraphs.length > 0) {
         this.insertParagraphs(paragraphs);
         return;

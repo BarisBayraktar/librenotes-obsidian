@@ -51,6 +51,10 @@ export class RecordingStudioModal extends Modal {
   private micStatusEl: HTMLElement | null = null;
   private micSelectEl: HTMLSelectElement | null = null;
   private outSelectEl: HTMLSelectElement | null = null;
+  private closed = false;
+  private started = false;
+  /** Only the newest microphone start may report its result */
+  private monitorRun = 0;
 
   constructor(
     app: App,
@@ -71,11 +75,14 @@ export class RecordingStudioModal extends Modal {
   }
 
   onOpen(): void {
+    this.closed = false;
+    this.started = false;
     this.renderShell();
     void this.loadDevicesAndStartPreview(true);
   }
 
   onClose(): void {
+    this.closed = true;
     if (this.previewPumpHandle !== null) {
       window.clearInterval(this.previewPumpHandle);
       this.previewPumpHandle = null;
@@ -113,6 +120,7 @@ export class RecordingStudioModal extends Modal {
       this.mode = "video";
       this.renderShell();
       this.populateDeviceSelects();
+      void this.restartMicMonitor();
       this.startCanvasPreviewPump();
       this.startMeterLoop();
     });
@@ -129,6 +137,7 @@ export class RecordingStudioModal extends Modal {
       this.includeAudio = true;
       this.renderShell();
       this.populateDeviceSelects();
+      void this.restartMicMonitor();
       this.startMeterLoop();
     });
 
@@ -144,6 +153,7 @@ export class RecordingStudioModal extends Modal {
       this.includeAudio = true;
       this.renderShell();
       this.populateDeviceSelects();
+      void this.restartMicMonitor();
       this.startMeterLoop();
     });
 
@@ -283,6 +293,8 @@ export class RecordingStudioModal extends Modal {
       text: this.mode === "video" ? "Start Video Recording" : this.mode === "lossless" ? "Start Lossless Recording" : "Start Audio Recording",
     });
     startBtn.addEventListener("click", () => {
+      if (this.started) return; // double-click
+      this.started = true;
       const cfg: RecordingStudioConfig = {
         mode: this.mode,
         includeAudio: this.mode !== "video" ? true : this.includeAudio,
@@ -300,6 +312,7 @@ export class RecordingStudioModal extends Modal {
 
   private async loadDevicesAndStartPreview(requestPermission: boolean): Promise<void> {
     const res = await enumerateAudioDevices(requestPermission);
+    if (this.closed) return;
     this.inputs = res.inputs;
     this.outputs = res.outputs;
     this.supportsOutputSelection = res.supportsOutputSelection;
@@ -373,6 +386,8 @@ export class RecordingStudioModal extends Modal {
   }
 
   private async restartMicMonitor(): Promise<void> {
+    if (this.closed) return;
+    const run = ++this.monitorRun;
     if (!this.includeAudio && this.mode === "video") {
       this.micMonitor.stop();
       if (this.micStatusEl) this.micStatusEl.setText("Video only (microphone muted)");
@@ -383,6 +398,7 @@ export class RecordingStudioModal extends Modal {
       this.outputDeviceId,
       this.previewMonitorOn,
     );
+    if (run !== this.monitorRun || this.closed) return;
     if (this.micStatusEl) {
       if (ok) {
         this.micStatusEl.setText(

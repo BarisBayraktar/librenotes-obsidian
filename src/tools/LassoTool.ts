@@ -287,7 +287,10 @@ export class LassoTool {
     }
     for (const el of page.elements) {
       if (!this.selectedElementIds.has(el.id)) continue;
-      if (el.type === "shape") el.strokeColor = safe;
+      if (el.type === "shape") {
+        el.strokeColor = safe;
+        delete el.effect; // the picked color replaces a gradient ink
+      }
       else if (el.type === "text") {
         el.color = safe;
         if (Array.isArray(el.paragraphs)) {

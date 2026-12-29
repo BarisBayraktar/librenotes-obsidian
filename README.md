@@ -83,7 +83,7 @@ It is disabled by default and requires explicit user action. See [PRIVACY.md](PR
 
 ### Pens, Brushes, Highlighters & OneNote Special Effect Inks
 - **Pens & Brushes:** Fountain (calligraphy nib + tilt anisotropy), Ballpoint, Felt/Marker, Expressive Brush, and 2B Graphite Pencil (deterministic paper-grain stippling + tilt shading).
-- **OneNote Effect Inks:** **Rainbow**, **Galaxy**, **Lava**, **Ocean**, **Metallic Gold**, **Metallic Silver**, and **Metallic Bronze** with multi-stop gradients and shimmer sparkles (rendered on canvas and exported to vector SVG!).
+- **OneNote Effect Inks:** **Rainbow**, **Galaxy**, **Nova** (black, navy blue, maroon, gold and cosmic latte), **Lava**, **Ocean**, **Metallic Gold**, **Metallic Silver**, and **Metallic Bronze** with multi-stop gradients and shimmer sparkles (rendered on canvas and exported to vector SVG!).
 - **Highlighters:** Chisel-tip, Round-tip, and Straight-Line auto-snap highlighters rendered on a dedicated under-ink layer with `multiply` blending so dark ink and PDF text remain crisp.
 - **Floating Left Favorite Pens Dock:** Quick-access circular nib slots with `+` to save custom presets, plus arbitrary hex color picker and favorite palettes.
 
@@ -129,6 +129,16 @@ It is disabled by default and requires explicit user action. See [PRIVACY.md](PR
 - **PDF Import, Interactive Navigation Macros, Annotation & Vector Export:** Import multi-page PDFs losslessly (batched for rapid 800+ page coursepacks & hyperlinked planners), automatically recognizing embedded **PDF navigation macros, divider tabs, TOC links, interactive button widgets, named destinations, `/Named` actions (`NextPage`/`PrevPage`/`FirstPage`/`LastPage`/`GoBack`/`GoForward`), `/URI` links, and hierarchical `/Outlines`**. Tap PDF tabs/links directly with a finger while S Pen Palm Rejection is ON, click in Pan mode, or `Ctrl+Click` from any tool — with Jump Back/Forward history (`Alt+←`/`Alt+→`), Quick Page Jump, and Outline & Links sidebar! Annotate with ink/highlighter/underline/strikeout/bookmarks/page rotation & reordering, and export back to **multi-page vector PDFs preserving interactive links plus an invisible searchable text layer**, standalone **SVG**, **PNG**, **Markdown + SVGs**, or portable **`.librenote`** ZIP archives.
 - **Migration & Import (0.2):** PDF, `.librenote`, Xournal++ (`.xopp`, editable vector strokes), Noteshelf (`.noteshelf`), Goodnotes (`.goodnotes`), Notability (`.note`), Samsung Notes portable archives, OneNote sections (`.one`, editable ink and text), images, and Markdown. Proprietary formats are imported locally with an explicit preservation report; embedded PDFs/images are flattened rather than falsely presented as editable ink. See [Importing](#importing) for step-by-step instructions per app.
 - **Crash Safety & Recovery:** Write-ahead `.recovery/` journal, `.ink` checksums, v0→v1 schema migration, malformed-JSON stroke salvage, per-page `.history/` snapshots, and recoverable `.trash/`.
+
+### Working together through a synced vault
+
+Turn on **Settings → LibreNotes → Collaboration** (or **Page options → Collaborate** in a notebook) on every device that shares the vault, and give each device a name, for example "Baris tablet".
+
+- Ink, text, shapes and new pages from all devices are merged, also when two people wrote on the same page at the same time. Something deleted on one device stays deleted on the others. If two devices change the same item, the newest change wins.
+- **Show who wrote what** marks each item with the name and color of the device that added it. Only items added while collaboration is on are marked.
+- Changes appear after your sync tool has copied them, so this is not live drawing. LibreNotes itself does not connect to anything.
+- Your sync tool must copy all file types. In Obsidian Sync, turn on syncing of **all other types**.
+- The device name and the page that device last had open are stored in the notebook folder, so everyone who shares the vault can see them.
 
 ## Importing
 
@@ -210,6 +220,7 @@ Obsidian Vault/
         │   └── 002.ink
         ├── index/
         │   └── handwriting.json   # Offline handwriting & LaTeX search index
+        ├── collab/                # Only with collaboration on: changes per page and device, device names
         ├── audio/
         │   └── lecture-001.webm   # Synchronized lecture audio recordings
         ├── attachments/           # Embedded images, imported PDFs, custom cover images

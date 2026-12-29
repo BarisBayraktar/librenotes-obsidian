@@ -12,6 +12,12 @@ import type { FlowBlock } from "./DocumentFlow";
 
 type RunStyle = Omit<RichTextRun, "text">;
 
+/**
+ * An inline HTML tag: a real tag name with well-formed attributes, so "x<y and z>w" stays text.
+ */
+const HTML_TAG =
+  /^<\/?(?:a|abbr|article|aside|audio|b|bdi|bdo|big|blockquote|br|button|caption|center|cite|code|col|colgroup|dd|del|details|dfn|div|dl|dt|em|embed|figcaption|figure|font|footer|h[1-6]|header|hr|i|iframe|img|input|ins|kbd|label|li|main|mark|nav|object|ol|p|picture|pre|q|rp|rt|ruby|s|samp|script|section|small|source|span|strike|strong|style|sub|summary|sup|svg|table|tbody|td|tfoot|th|thead|time|tr|tt|u|ul|var|video|wbr)(?:\s+[\w:-]+\s*=\s*(?:"[^"]*"|'[^']*'|[^\s"'=<>`]+)|\s+(?:hidden|controls|open|checked|disabled|autoplay|loop|muted|allowfullscreen|async|defer|reversed))*\s*\/?>/i;
+
 /** Inline Markdown → styled runs: **bold**, *italic*, ~~strike~~, `code`, [links](…), $math$. */
 export function markdownInline(src: string, base: RunStyle = {}): RichTextRun[] {
   const runs: RichTextRun[] = [];
@@ -74,7 +80,7 @@ export function markdownInline(src: string, base: RunStyle = {}): RichTextRun[] 
         flushPlain();
         push(m[1], { ...style, underline: true, color: "#2563eb" });
         i += m[0].length;
-      } else if ((m = /^<\/?[a-zA-Z][^>]*>/.exec(rest))) {
+      } else if ((m = HTML_TAG.exec(rest))) {
         i += m[0].length; // inline HTML tags are dropped, their text kept
       } else {
         plain += s[i];

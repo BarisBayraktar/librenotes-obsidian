@@ -18,7 +18,7 @@ export interface InkEffectDef {
 }
 
 /**
- * OneNote-inspired special effect inks: Rainbow, Galaxy, Lava, Ocean,
+ * OneNote-inspired special effect inks: Rainbow, Galaxy, Nova, Lava, Ocean,
  * and Metallic Gold / Silver / Bronze.
  */
 export const INK_EFFECTS: InkEffectDef[] = [
@@ -44,6 +44,15 @@ export const INK_EFFECTS: InkEffectDef[] = [
     sparkleColor: "#fda4af",
     cssGradient:
       "linear-gradient(135deg, #090305 0%, #4c0519 36%, #9f1239 68%, #120408 100%)",
+  },
+  {
+    // Black, navy blue, maroon and gold around a cosmic latte core. The pale core sits between golds,
+    // so a line stays readable on white paper.
+    id: "nova",
+    label: "Nova",
+    stops: ["#000000", "#000080", "#800000", "#d4a017", "#fff8e7", "#d4a017", "#800000", "#000080", "#000000"],
+    sparkleColor: "#fff8e7",
+    cssGradient: "linear-gradient(135deg, #000000, #000080, #800000, #d4a017, #fff8e7, #d4a017, #800000, #000080, #000000)",
   },
   {
     id: "lava",
@@ -145,7 +154,8 @@ export class BrushEngine {
     ctx.restore();
   }
 
-  private resolvePaintStyle(
+  /** Plain ink color, or the gradient of a special effect ink across the bounding box. */
+  resolvePaintStyle(
     ctx: CanvasRenderingContext2D,
     stroke: Stroke,
   ): string | CanvasGradient {
@@ -163,7 +173,7 @@ export class BrushEngine {
     return grad;
   }
 
-  private renderEffectSparkles(
+  renderEffectSparkles(
     ctx: CanvasRenderingContext2D,
     stroke: Stroke,
     alpha: number,

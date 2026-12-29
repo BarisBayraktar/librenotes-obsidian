@@ -430,6 +430,12 @@
   box-shadow: 0 12px 26px rgba(0, 0, 0, 0.24);
 }
 
+.ln-nb-cover:focus-visible,
+.ln-folder-visual:focus-visible {
+  outline: 3px solid var(--interactive-accent);
+  outline-offset: 3px;
+}
+
 .ln-nb-spine {
   width: 14px;
   flex-shrink: 0;
@@ -6259,6 +6265,15 @@
   display: inline-flex;
 }
 
+.ln-create-mycover .ln-create-mycover-del.is-confirming {
+  display: inline-flex;
+  width: auto;
+  padding: 0 8px;
+  border-radius: 10px;
+  background: #dc2626;
+  color: #ffffff;
+}
+
 .ln-create label.ln-create-mycover-add {
   position: relative;
   aspect-ratio: 3 / 4;
@@ -7181,4 +7196,27 @@ textarea.ln-presenter-notes-text {
   height: 22px;
   min-width: 22px;
   cursor: pointer;
+}
+
+/* Collaboration */
+.ln-collab-device {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 0;
+}
+.ln-collab-dot {
+  flex: none;
+  width: 12px;
+  height: 12px;
+  border-radius: 50%;
+}
+.ln-collab-name {
+  flex: 1;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.ln-collab-seen {
+  color: var(--text-muted);
+  font-size: var(--font-ui-smaller);
 }

@@ -6,7 +6,13 @@
 
 import {
   BlendMode,
+  concatTransformationMatrix,
   LineCapStyle,
+  popGraphicsState,
+  pushGraphicsState,
+  rotateRadians,
+  setCharacterSqueeze,
+  translate,
   PDFDict,
   PDFDocument,
   PDFName,
@@ -21,16 +27,21 @@ import {
 } from "pdf-lib";
 import type { FileSystemAdapter } from "../notebook/FileSystemAdapter";
 import type { HandwritingIndex, NotebookCover, NotebookMetadata, PageData } from "../types/notebook";
-import type { Stroke } from "../types/ink";
-import { getInkEffectDef } from "../ink/BrushEngine";
+import type { BoundingBox, Stroke } from "../types/ink";
+import type { ImageElement, PageElement, StickyNoteElement, TextElement, WikilinkElement } from "../types/elements";
+import { BrushEngine, getInkEffectDef } from "../ink/BrushEngine";
+import { StrokeEngine } from "../ink/StrokeEngine";
 import { resolvePaperPalette } from "../templates/TemplateRenderer";
 import { isPlannerKind, linePaper, plannerPaper } from "../templates/PlannerLayout";
 import { formatLatexForCanvas } from "../tools/ScientificCalculator";
 import { generateCoverSvg, getCoverCatalogItem } from "../ui/CoverArt";
 import { computeChecksum } from "../utils/checksum";
 import { mulberry32 } from "../utils/math";
-import { arrowheadPoints, rotateAround, shapeWorldVertices } from "../tools/ShapeGeometry";
-import { PAGE_HEADER } from "../canvas/PageHeader";
+import { arrowheadPoints, rotateAround, roundedRectRadius, shapeInkStrokes, shapeWorldVertices } from "../tools/ShapeGeometry";
+import { drawPageHeader, PAGE_HEADER } from "../canvas/PageHeader";
+import { PageRenderer } from "../canvas/PageRenderer";
+import { measureRichTextHeight, paragraphsToPlainText } from "../canvas/RichText";
+import { pdfViewBox } from "./PdfImporter";
 import { joinVaultPath, sanitizeLinkUri } from "../utils/sanitize";
 
 export interface PdfExportOptions {
@@ -51,6 +62,8 @@ export interface PdfExportOptions {
  * - Optionally embeds an invisible searchable text layer from recognized handwriting!
  */
 export class PdfExporter {
+  private readonly renderer = new PageRenderer(new BrushEngine(new StrokeEngine()));
+
   async exportNotebookToPdf(
     fs: FileSystemAdapter,
     notebookDir: string,
@@ -67,7 +80,8 @@ export class PdfExporter {
     outDoc.setModificationDate(new Date(meta.updatedAt));
 
     const font = await outDoc.embedFont(StandardFonts.Helvetica);
-    const boldFont = await outDoc.embedFont(StandardFonts.HelveticaBold);
+    const fonts = new PdfFonts(outDoc);
+    const images = new Map<string, PDFImage | null>();
 
     // Cache loaded source PDFs for annotated PDF pages
     const sourcePdfCache = new Map<string, PDFDocument>();
@@ -76,10 +90,12 @@ export class PdfExporter {
       ? pages.filter((p) => options.pageNumbers!.includes(p.pageNumber))
       : pages;
 
-    const exportedPages: { page: PageData; pdfPage: PDFPage }[] = [];
+    const exportedPages: ExportedPage[] = [];
 
     for (const page of selectedPages) {
       let pdfPage: PDFPage;
+      let view: Matrix | null = null;
+      let linkView: ExportedPage["linkView"] = null;
 
       // 1. Copy original PDF page if present, else create blank page with exact dimensions
       if (page.pdfBackground) {
@@ -98,6 +114,10 @@ export class PdfExporter {
         if (srcDoc && idx0 >= 0 && idx0 < srcDoc.getPageCount()) {
           const [copied] = await outDoc.copyPages(srcDoc, [idx0]);
           pdfPage = outDoc.addPage(copied);
+          const box = pdfViewBox(pdfPage);
+          const [w, h] = box.rotation % 180 === 90 ? [box.height, box.width] : [box.width, box.height];
+          view = pageToPdf(pdfPage, page.width, page.height);
+          linkView = { matrix: pageToPdf(pdfPage, w, h), height: h }; // links are stored in the size the PDF is shown at
         } else {
           pdfPage = outDoc.addPage([page.width, page.height]);
         }
@@ -111,28 +131,20 @@ export class PdfExporter {
       }
 
       if (page.rotation) {
-        pdfPage.setRotation(degrees(page.rotation));
+        pdfPage.setRotation(degrees((pdfViewBox(pdfPage).rotation + page.rotation) % 360));
       }
 
-      exportedPages.push({ page, pdfPage });
+      exportedPages.push({ page, pdfPage, linkView });
 
-      const h = pdfPage.getHeight();
+      const h = page.height;
       const flipY = (y: number) => h - y;
+      // From here on everything is placed in page units, as on the canvas
+      if (view) pdfPage.pushOperators(pushGraphicsState(), concatTransformationMatrix(...view));
 
       // 1b. OneNote-style page title
-      if (typeof page.title === "string") {
-        const dark = page.template.paperTint === "dark" || page.template.paperTint === "blueprint";
-        const title = toWinAnsiSafe(page.title.trim());
-        const titleBase = PAGE_HEADER.top + PAGE_HEADER.titleSize * 1.05;
-        if (title) {
-          pdfPage.drawText(title, {
-            x: PAGE_HEADER.x,
-            y: flipY(titleBase),
-            size: PAGE_HEADER.titleSize,
-            font: boldFont,
-            color: hexToPdfRgb(dark ? "#f1f5f9" : "#111827"),
-          });
-        }
+      if (typeof page.title === "string" && page.title.trim()) {
+        const box = { minX: PAGE_HEADER.x - 4, minY: PAGE_HEADER.top - 4, maxX: page.width, maxY: PAGE_HEADER.bottom + 4 };
+        await this.drawLikeCanvas(outDoc, pdfPage, h, fonts, page.title, box, (ctx) => drawPageHeader(ctx, page));
       }
 
       // 2. Under-ink highlighters first
@@ -144,11 +156,44 @@ export class PdfExporter {
 
       // 3. Page elements (shapes, text, sticky notes, wikilinks, PDF annotations)
       for (const el of page.elements) {
+        // Shapes turn themselves; everything else turns around its centre, as on the canvas
+        const turned = el.type !== "shape" && Boolean(el.rotation);
+        if (turned) {
+          const cx = el.x + el.width * 0.5;
+          const cy = flipY(el.y + el.height * 0.5);
+          pdfPage.pushOperators(
+            pushGraphicsState(),
+            translate(cx, cy),
+            rotateRadians(-el.rotation),
+            translate(-cx, -cy),
+          );
+        }
         if (el.type === "shape") {
           const col = hexToPdfRgb(el.strokeColor);
           const hasFill = el.fillColor && el.fillColor !== "transparent";
           const fillCol = hasFill ? hexToPdfRgb(el.fillColor) : undefined;
-          if (el.shapeKind === "rectangle" || el.shapeKind === "rounded-rect") {
+          // Special effect inks draw their outline below, as a gradient; only the fill is left for here
+          const effectInk = getInkEffectDef(el.effect) ? shapeInkStrokes(el) : [];
+          const border =
+            effectInk.length > 0 ? { borderWidth: 0 } : { borderColor: col, borderWidth: el.strokeWidth };
+          if (effectInk.length > 0 && !hasFill) {
+            // Nothing to fill
+          } else if (el.shapeKind === "rounded-rect") {
+            const corner = rotateAround(
+              { x: el.x, y: el.y },
+              { x: el.x + el.width * 0.5, y: el.y + el.height * 0.5 },
+              el.rotation || 0,
+            );
+            pdfPage.drawSvgPath(roundRectPath(0, 0, el.width, el.height, roundedRectRadius(el)), {
+              x: corner.x,
+              y: flipY(corner.y),
+              rotate: degrees((-(el.rotation || 0) * 180) / Math.PI),
+              ...border,
+              color: fillCol,
+              opacity: el.opacity,
+              borderOpacity: el.opacity,
+            });
+          } else if (el.shapeKind === "rectangle") {
             const corner = rotateAround(
               { x: el.x, y: el.y + el.height },
               { x: el.x + el.width * 0.5, y: el.y + el.height * 0.5 },
@@ -160,8 +205,7 @@ export class PdfExporter {
               width: el.width,
               height: el.height,
               rotate: degrees((-(el.rotation || 0) * 180) / Math.PI),
-              borderColor: col,
-              borderWidth: el.strokeWidth,
+              ...border,
               color: fillCol,
               opacity: el.opacity,
             });
@@ -172,12 +216,11 @@ export class PdfExporter {
               xScale: el.width * 0.5,
               yScale: el.height * 0.5,
               rotate: degrees((-(el.rotation || 0) * 180) / Math.PI),
-              borderColor: col,
-              borderWidth: el.strokeWidth,
+              ...border,
               color: fillCol,
               opacity: el.opacity,
             });
-          } else if (el.vertices && el.vertices.length >= 2) {
+          } else if (effectInk.length === 0 && el.vertices && el.vertices.length >= 2) {
             const verts = shapeWorldVertices(el);
             const segments = verts.slice(1).map((b, i) => [verts[i], b]);
             if (el.shapeKind === "triangle" || el.shapeKind === "polygon") {
@@ -201,22 +244,21 @@ export class PdfExporter {
               });
             }
           }
-        } else if (el.type === "text") {
-          const col = hexToPdfRgb(el.color);
-          const display = el.latex ? formatLatexForCanvas(el.latex) : el.content;
-          const lines = display.split("\n");
-          const usedFont = el.bold ? boldFont : font;
-          for (let i = 0; i < lines.length; i++) {
-            const safeLine = toWinAnsiSafe(lines[i]);
-            if (!safeLine) continue;
-            pdfPage.drawText(safeLine, {
-              x: el.x + 4,
-              y: flipY(el.y + el.fontSize + i * el.fontSize * 1.35),
-              size: el.fontSize,
-              font: usedFont,
-              color: col,
-            });
+          if (effectInk.length > 0) {
+            // The gradient turns with the shape, as on the page
+            const cx = el.x + el.width * 0.5;
+            const cy = flipY(el.y + el.height * 0.5);
+            pdfPage.pushOperators(
+              pushGraphicsState(),
+              translate(cx, cy),
+              rotateRadians(-(el.rotation || 0)),
+              translate(-cx, -cy),
+            );
+            for (const ink of effectInk) this.drawStrokeVector(pdfPage, ink, flipY);
+            pdfPage.pushOperators(popGraphicsState());
           }
+        } else if (el.type === "text" || el.type === "sticky-note" || el.type === "wikilink") {
+          await this.drawTextElement(outDoc, pdfPage, h, fonts, el);
         } else if (el.type === "tape" && !el.revealed) {
           const col = hexToPdfRgb(el.color || "#8b5cf6");
           pdfPage.drawRectangle({
@@ -226,75 +268,26 @@ export class PdfExporter {
             height: el.height,
             color: col,
             opacity: 0.9,
-            rotate: el.rotation ? degrees((-el.rotation * 180) / Math.PI) : undefined,
           });
-        } else if (el.type === "image" && el.src) {
-          try {
-            const fullImg = joinVaultPath(notebookDir, el.src);
-            if (await fs.exists(fullImg)) {
-              const imgBytes = await fs.readBinary(fullImg);
-              const lower = el.src.toLowerCase();
-              let embedded: PDFImage | null = null;
-              if (lower.endsWith(".png")) embedded = await outDoc.embedPng(imgBytes);
-              else if (lower.endsWith(".jpg") || lower.endsWith(".jpeg")) {
-                embedded = await outDoc.embedJpg(imgBytes);
-              }
-              if (embedded) {
-                pdfPage.drawImage(embedded, {
-                  x: el.x,
-                  y: flipY(el.y + el.height),
-                  width: el.width,
-                  height: el.height,
-                  opacity: el.opacity ?? 1,
-                });
-              }
-            }
-          } catch {
-            // Skip unsupported image encoding gracefully
-          }
-        } else if (el.type === "sticky-note") {
-          pdfPage.drawRectangle({
-            x: el.x,
-            y: flipY(el.y + el.height),
-            width: el.width,
-            height: el.height,
-            color: hexToPdfRgb(el.color || "#fef08a"),
-            opacity: 0.95,
-          });
-          const lines = el.content.split("\n");
-          for (let i = 0; i < lines.length; i++) {
-            const safe = toWinAnsiSafe(lines[i]);
-            if (!safe) continue;
-            pdfPage.drawText(safe, {
-              x: el.x + 8,
-              y: flipY(el.y + 30 + i * 14),
-              size: 10.5,
-              font,
-              color: rgb(0.12, 0.16, 0.23),
+        } else if (el.type === "image" || el.type === "sticker") {
+          const embedded =
+            el.type === "image"
+              ? await this.embedImageFile(outDoc, fs, notebookDir, el, images)
+              : el.svgData
+                ? await this.embedPicture(outDoc, svgUrl(el.svgData), el, true)
+                : null;
+          if (embedded) {
+            pdfPage.drawImage(embedded, {
+              x: el.x,
+              y: flipY(el.y + el.height),
+              width: el.width,
+              height: el.height,
+              opacity: el.type === "image" ? el.opacity ?? 1 : 1,
             });
           }
-        } else if (el.type === "wikilink") {
-          const col = hexToPdfRgb(el.color || "#7c3aed");
-          pdfPage.drawRectangle({
-            x: el.x,
-            y: flipY(el.y + el.height),
-            width: el.width,
-            height: el.height,
-            borderColor: col,
-            borderWidth: 1,
-            color: col,
-            opacity: 0.12,
-          });
-          pdfPage.drawText(toWinAnsiSafe(`[[${el.alias || el.target}]]`), {
-            x: el.x + 8,
-            y: flipY(el.y + el.height * 0.65),
-            size: 11,
-            font: boldFont,
-            color: col,
-          });
         } else if (el.type === "pdf-annotation") {
           const col = hexToPdfRgb(el.color);
-          for (const r of el.rects) {
+          for (const r of Array.isArray(el.rects) ? el.rects : []) {
             if (el.annotationKind === "highlight") {
               pdfPage.drawRectangle({
                 x: r.minX,
@@ -317,6 +310,7 @@ export class PdfExporter {
             }
           }
         }
+        if (turned) pdfPage.pushOperators(popGraphicsState());
       }
 
       // 4. Ink strokes on top
@@ -342,6 +336,7 @@ export class PdfExporter {
           });
         }
       }
+      if (view) pdfPage.pushOperators(popGraphicsState());
     }
 
     // 6. Re-emit interactive PDF /Link annotations (tabs, GoTo, Named, URI) mapped to the exact exported page refs!
@@ -352,7 +347,7 @@ export class PdfExporter {
 
   private emitPreservedPdfLinks(
     outDoc: PDFDocument,
-    exportedPages: readonly { page: PageData; pdfPage: PDFPage }[],
+    exportedPages: readonly ExportedPage[],
   ): void {
     const byPdfKey = new Map<string, PDFRef>();
     const byPdfPageNum = new Map<number, PDFRef>();
@@ -367,9 +362,10 @@ export class PdfExporter {
       }
     }
 
-    for (const { page, pdfPage } of exportedPages) {
+    for (const { page, pdfPage, linkView } of exportedPages) {
       if (!page.pdfLinks || page.pdfLinks.length === 0) continue;
-      const h = pdfPage.getHeight();
+      const toPdf = linkView?.matrix ?? ([1, 0, 0, 1, 0, 0] as const);
+      const h = linkView?.height ?? page.height;
       const annotRefs: PDFRef[] = [];
 
       for (const link of page.pdfLinks) {
@@ -404,12 +400,9 @@ export class PdfExporter {
 
         if (!actionObj) continue;
 
-        const rect = [
-          link.bbox.minX,
-          Math.max(0, h - link.bbox.maxY),
-          link.bbox.maxX,
-          Math.min(h, h - link.bbox.minY),
-        ];
+        const p = applyMatrix(toPdf, link.bbox.minX, Math.max(0, h - link.bbox.maxY));
+        const q = applyMatrix(toPdf, link.bbox.maxX, Math.min(h, h - link.bbox.minY));
+        const rect = [Math.min(p.x, q.x), Math.min(p.y, q.y), Math.max(p.x, q.x), Math.max(p.y, q.y)];
 
         const annot = outDoc.context.obj({
           Type: PDFName.of("Annot"),
@@ -461,10 +454,10 @@ export class PdfExporter {
 
     // 2. Rasterize procedural SVG cover (Astro, Composition, Grid, Band, etc.) at crisp 2x resolution in browser/Electron/Android
     if (!embedded) {
-      const rasterDataUrl = await this.rasterizeSvgToJpegDataUrl(
-        generateCoverSvg(cover),
-        Math.min(1400, Math.max(600, Math.round(w * 2))),
-        Math.min(1980, Math.max(800, Math.round(h * 2))),
+      const rasterDataUrl = await this.rasterizePicture(
+        svgUrl(generateCoverSvg(cover)),
+        () => [Math.min(1400, Math.max(600, w * 2)), Math.min(1980, Math.max(800, h * 2))],
+        "image/jpeg",
       );
       if (rasterDataUrl) {
         embedded = await this.embedDataUrlImage(outDoc, rasterDataUrl);
@@ -496,34 +489,139 @@ export class PdfExporter {
     }
   }
 
-  private async rasterizeSvgToJpegDataUrl(
-    svgMarkup: string,
-    widthPx: number,
-    heightPx: number,
+  /** Draws a picture onto a canvas and returns it as a data URL; null when there is no canvas (tests). */
+  private async rasterizePicture(
+    src: string,
+    size: (img: HTMLImageElement) => [number, number],
+    mime: "image/jpeg" | "image/png",
   ): Promise<string | null> {
     if (typeof document === "undefined" || typeof Image === "undefined") return null;
     return new Promise((resolve) => {
       const img = new Image();
       img.onload = () => {
-        try {
-          const canvas = createEl("canvas");
-          canvas.width = widthPx;
-          canvas.height = heightPx;
-          const ctx = canvas.getContext("2d");
-          if (!ctx) {
-            resolve(null);
-            return;
-          }
-          ctx.drawImage(img, 0, 0, widthPx, heightPx);
-          const url = canvas.toDataURL("image/jpeg", 0.92);
-          resolve(url.startsWith("data:image/") ? url : null);
-        } catch {
-          resolve(null);
-        }
+        const [w, h] = size(img);
+        resolve(canvasDataUrl(w, h, mime, (ctx) => ctx.drawImage(img, 0, 0, w, h)));
       };
       img.onerror = () => resolve(null);
-      img.src = `data:image/svg+xml;charset=utf-8,${encodeURIComponent(svgMarkup)}`;
+      img.src = src;
     });
+  }
+
+  /** Embeds a picture pdf-lib cannot read itself (SVG, WebP, GIF…) as a PNG. */
+  private async embedPicture(
+    outDoc: PDFDocument,
+    src: string,
+    box: { width: number; height: number },
+    vector: boolean,
+  ): Promise<PDFImage | null> {
+    const url = await this.rasterizePicture(
+      src,
+      (img) => {
+        const [w, h] = vector ? [box.width * 4, box.height * 4] : [img.naturalWidth, img.naturalHeight];
+        const k = Math.min(1, 2400 / Math.max(1, w, h));
+        return [w * k, h * k];
+      },
+      "image/png",
+    );
+    return url ? this.embedDataUrlImage(outDoc, url) : null;
+  }
+
+  private async embedImageFile(
+    outDoc: PDFDocument,
+    fs: FileSystemAdapter,
+    notebookDir: string,
+    el: ImageElement,
+    cache: Map<string, PDFImage | null>,
+  ): Promise<PDFImage | null> {
+    if (!el.src) return null;
+    const cached = cache.get(el.src);
+    if (cached !== undefined) return cached;
+    const isSvg = /\.svg$/i.test(el.src);
+    let image: PDFImage | null = null;
+    try {
+      const full = joinVaultPath(notebookDir, el.src);
+      if (await fs.exists(full)) {
+        const bytes = await fs.readBinary(full);
+        // By content, not by name: pictures are often saved under the wrong extension
+        try {
+          if (bytes[0] === 0x89 && bytes[1] === 0x50) image = await outDoc.embedPng(bytes);
+          else if (bytes[0] === 0xff && bytes[1] === 0xd8) image = await outDoc.embedJpg(bytes);
+        } catch {
+          // A variant pdf-lib cannot read: let the browser decode it below
+        }
+        if (!image && typeof document !== "undefined") {
+          const url = URL.createObjectURL(new Blob([bytes.slice()], isSvg ? { type: "image/svg+xml" } : {}));
+          try {
+            image = await this.embedPicture(outDoc, url, el, isSvg);
+          } finally {
+            URL.revokeObjectURL(url);
+          }
+        }
+      }
+    } catch {
+      // Unreadable picture: leave it out
+    }
+    if (!isSvg) cache.set(el.src, image); // an SVG is drawn for the size it is shown at
+    return image;
+  }
+
+  private async drawTextElement(
+    outDoc: PDFDocument,
+    pdfPage: PDFPage,
+    pageHeight: number,
+    fonts: PdfFonts,
+    el: TextElement | StickyNoteElement | WikilinkElement,
+  ): Promise<void> {
+    const text =
+      el.type === "text"
+        ? el.latex
+          ? formatLatexForCanvas(el.latex)
+          : el.paragraphs?.length
+            ? paragraphsToPlainText(el.paragraphs).replace(/^\s*[•☑☐] /gm, "") // list marks are drawn, not typed
+            : el.content
+        : el.type === "sticky-note"
+          ? `${el.title ?? ""}${el.content}`
+          : `${el.alias || el.target}`;
+    const upright: PageElement = { ...el, rotation: 0 };
+    const height = el.type === "text" && !el.latex ? Math.max(el.height, measureRichTextHeight(el)) : el.height;
+    const pad = 12; // room for a sticky note's shadow
+    const box = { minX: el.x - pad, minY: el.y - pad, maxX: el.x + el.width + pad, maxY: el.y + height + pad };
+    await this.drawLikeCanvas(outDoc, pdfPage, pageHeight, fonts, text, box, (ctx) =>
+      this.renderer.renderElement(ctx, upright),
+    );
+  }
+
+  /**
+   * Runs canvas drawing code on a PDF page. Text the built-in PDF fonts can write stays real,
+   * selectable text; anything else (ş, ğ, Greek, math…) is drawn as a sharp picture instead.
+   */
+  private async drawLikeCanvas(
+    outDoc: PDFDocument,
+    pdfPage: PDFPage,
+    pageHeight: number,
+    fonts: PdfFonts,
+    text: string,
+    box: BoundingBox,
+    draw: (ctx: CanvasRenderingContext2D) => void,
+  ): Promise<void> {
+    const w = box.maxX - box.minX;
+    const h = box.maxY - box.minY;
+    if (!isPdfText(text) && w > 0 && h > 0) {
+      const k = Math.min(4, Math.sqrt(12e6 / (w * h)));
+      const url = canvasDataUrl(w * k, h * k, "image/png", (ctx) => {
+        ctx.scale(k, k);
+        ctx.translate(-box.minX, -box.minY);
+        draw(ctx);
+      });
+      const image = url ? await this.embedDataUrlImage(outDoc, url) : null;
+      if (image) {
+        pdfPage.drawImage(image, { x: box.minX, y: pageHeight - box.maxY, width: w, height: h });
+        return;
+      }
+    }
+    const paint = new PdfPaint(pdfPage, pageHeight, fonts);
+    draw(paint as unknown as CanvasRenderingContext2D);
+    paint.flush();
   }
 
   private drawTemplateBackground(pdfPage: PDFPage, page: PageData, font: PDFFont): void {
@@ -632,7 +730,7 @@ export class PdfExporter {
 
     const resolveColorAt = (x: number, y: number) => {
       if (!effect) return baseCol;
-      const t = Math.max(0, Math.min(1, ((x - minX) / spanX + (y - minY) / spanY) * 0.5));
+      const t = ((x - minX) * spanX + (y - minY) * spanY) / (spanX * spanX + spanY * spanY); // like a canvas gradient
       return sampleGradientPdfRgb(effect.stops, t);
     };
 
@@ -785,9 +883,253 @@ function decodeBase64ToBytes(b64: string): Uint8Array {
   return Uint8Array.from(Buffer.from(b64, "base64"));
 }
 
+interface ExportedPage {
+  page: PageData;
+  pdfPage: PDFPage;
+  /** Where the original PDF's own links go; null on pages without a PDF underneath */
+  linkView: { matrix: Matrix; height: number } | null;
+}
+
+type Matrix = readonly [number, number, number, number, number, number];
+
 /**
- * Standard PDF Type-1 Helvetica uses WinAnsi encoding; replace non-WinAnsi characters safely.
+ * Maps a page of the given size (y up) onto the visible part of an existing PDF page, which may be
+ * cropped or turned. This is how the canvas shows it, so ink lands on the same words.
  */
+function pageToPdf(pdfPage: PDFPage, width: number, height: number): Matrix {
+  const box = pdfViewBox(pdfPage);
+  const sideways = box.rotation % 180 === 90;
+  const sx = (sideways ? box.height : box.width) / width;
+  const sy = (sideways ? box.width : box.height) / height;
+  const [right, top] = [box.x + box.width, box.y + box.height];
+  if (box.rotation === 90) return [0, sx, -sy, 0, right, box.y];
+  if (box.rotation === 180) return [-sx, 0, 0, -sy, right, top];
+  if (box.rotation === 270) return [0, -sx, sy, 0, box.x, top];
+  return [sx, 0, 0, sy, box.x, box.y];
+}
+
+function applyMatrix([a, b, c, d, e, f]: Matrix, x: number, y: number): { x: number; y: number } {
+  return { x: a * x + c * y + e, y: b * x + d * y + f };
+}
+
+function svgUrl(markup: string): string {
+  return markup.startsWith("data:") ? markup : `data:image/svg+xml;charset=utf-8,${encodeURIComponent(markup)}`;
+}
+
+function canvasDataUrl(
+  width: number,
+  height: number,
+  mime: "image/jpeg" | "image/png",
+  draw: (ctx: CanvasRenderingContext2D) => void,
+): string | null {
+  if (typeof document === "undefined") return null;
+  try {
+    const canvas = createEl("canvas");
+    canvas.width = Math.max(1, Math.round(width));
+    canvas.height = Math.max(1, Math.round(height));
+    const ctx = canvas.getContext("2d");
+    if (!ctx) return null;
+    draw(ctx);
+    const url = canvas.toDataURL(mime, 0.92);
+    return url.startsWith("data:image/") ? url : null;
+  } catch {
+    return null;
+  }
+}
+
+function roundRectPath(x: number, y: number, w: number, h: number, r: number): string {
+  const a = `a ${r} ${r} 0 0 1`;
+  return (
+    `M ${x + r} ${y} h ${w - 2 * r} ${a} ${r} ${r} v ${h - 2 * r} ${a} ${-r} ${r} ` +
+    `h ${2 * r - w} ${a} ${-r} ${-r} v ${2 * r - h} ${a} ${r} ${-r} Z`
+  );
+}
+
+/** The built-in PDF fonts, added to the document when first used. */
+class PdfFonts {
+  private readonly loaded = new Map<StandardFonts, PDFFont>();
+
+  constructor(private readonly doc: PDFDocument) {}
+
+  /** The closest built-in font to a canvas font such as "italic 700 14px Georgia, serif". */
+  resolve(canvasFont: string): { font: PDFFont; size: number } {
+    const [, before = "", px = "10", family = ""] = /^(.*?)([\d.]+)px\s*(.*)$/.exec(canvasFont) ?? [];
+    const bold = /[6-9]00|bold/.test(before);
+    const italic = before.includes("italic");
+    const names = /mono|courier|consolas|menlo/i.test(family)
+      ? [StandardFonts.Courier, StandardFonts.CourierBold, StandardFonts.CourierOblique, StandardFonts.CourierBoldOblique]
+      : /georgia|times|serif/i.test(family.replace(/sans-serif/gi, ""))
+        ? [StandardFonts.TimesRoman, StandardFonts.TimesRomanBold, StandardFonts.TimesRomanItalic, StandardFonts.TimesRomanBoldItalic]
+        : [StandardFonts.Helvetica, StandardFonts.HelveticaBold, StandardFonts.HelveticaOblique, StandardFonts.HelveticaBoldOblique];
+    const name = names[(bold ? 1 : 0) + (italic ? 2 : 0)];
+    let font = this.loaded.get(name);
+    if (!font) {
+      font = this.doc.embedStandardFont(name);
+      this.loaded.set(name, font);
+    }
+    return { font, size: Number(px) };
+  }
+}
+
+interface PaintState {
+  font: string;
+  fillStyle: string;
+  strokeStyle: string;
+  lineWidth: number;
+  globalAlpha: number;
+  textAlign: string;
+  textBaseline: string;
+}
+
+/**
+ * The small part of the canvas API that text boxes, sticky notes, links and page titles are drawn
+ * with, writing to a PDF page. Shadows are ignored.
+ */
+class PdfPaint implements PaintState {
+  font = "10px sans-serif";
+  fillStyle = "#000000";
+  strokeStyle = "#000000";
+  lineWidth = 1;
+  globalAlpha = 1;
+  textAlign = "left";
+  textBaseline = "alphabetic";
+  private readonly stack: PaintState[] = [];
+  private readonly ruler: CanvasRenderingContext2D | null;
+  private path = "";
+  /** Words of one line that follow each other are written as one piece of text */
+  private pending: { text: string; x: number; y: number; width: number; state: PaintState } | null = null;
+
+  constructor(
+    private readonly page: PDFPage,
+    private readonly pageHeight: number,
+    private readonly fonts: PdfFonts,
+  ) {
+    // Measuring with the screen's own fonts gives the same line breaks as on the canvas
+    this.ruler = typeof document === "undefined" ? null : createEl("canvas").getContext("2d");
+  }
+
+  private get state(): PaintState {
+    const { font, fillStyle, strokeStyle, lineWidth, globalAlpha, textAlign, textBaseline } = this;
+    return { font, fillStyle, strokeStyle, lineWidth, globalAlpha, textAlign, textBaseline };
+  }
+
+  save(): void {
+    this.stack.push(this.state);
+  }
+
+  restore(): void {
+    Object.assign(this, this.stack.pop());
+  }
+
+  beginPath(): void {
+    this.path = "";
+  }
+
+  moveTo(x: number, y: number): void {
+    this.path += `M ${x} ${y} `;
+  }
+
+  lineTo(x: number, y: number): void {
+    this.path += `L ${x} ${y} `;
+  }
+
+  roundRect(x: number, y: number, w: number, h: number, r: number): void {
+    this.path += roundRectPath(x, y, w, h, Math.max(0, Math.min(r, w / 2, h / 2)));
+  }
+
+  fill(): void {
+    this.flush();
+    const { color, alpha } = cssToPdf(this.fillStyle);
+    this.page.drawSvgPath(this.path, { x: 0, y: this.pageHeight, color, opacity: alpha * this.globalAlpha });
+  }
+
+  stroke(): void {
+    this.flush();
+    const { color, alpha } = cssToPdf(this.strokeStyle);
+    this.page.drawSvgPath(this.path, {
+      x: 0,
+      y: this.pageHeight,
+      borderColor: color,
+      borderWidth: this.lineWidth,
+      borderOpacity: alpha * this.globalAlpha,
+    });
+  }
+
+  fillRect(x: number, y: number, width: number, height: number): void {
+    this.flush();
+    const { color, alpha } = cssToPdf(this.fillStyle);
+    this.page.drawRectangle({ x, y: this.pageHeight - y - height, width, height, color, opacity: alpha * this.globalAlpha });
+  }
+
+  measureText(text: string): { width: number } {
+    if (this.ruler) {
+      this.ruler.font = this.font;
+      return { width: this.ruler.measureText(text).width };
+    }
+    const { font, size } = this.fonts.resolve(this.font);
+    return { width: font.widthOfTextAtSize(toWinAnsiSafe(text), size) };
+  }
+
+  fillText(text: string, x: number, y: number, maxWidth = Infinity): void {
+    const width = Math.min(maxWidth, this.measureText(text).width);
+    const left = this.textAlign === "center" ? x - width / 2 : this.textAlign === "right" ? x - width : x;
+    const { size } = this.fonts.resolve(this.font);
+    const baseline = this.textBaseline === "top" ? y + size * 0.85 : this.textBaseline === "middle" ? y + size * 0.35 : y;
+    const prev = this.pending;
+    if (
+      prev &&
+      prev.y === baseline &&
+      Math.abs(prev.x + prev.width - left) < 0.01 &&
+      prev.state.font === this.font &&
+      prev.state.fillStyle === this.fillStyle &&
+      prev.state.globalAlpha === this.globalAlpha
+    ) {
+      prev.text += text;
+      prev.width += width;
+      return;
+    }
+    this.flush();
+    this.pending = { text, x: left, y: baseline, width, state: this.state };
+  }
+
+  /** Writes the text collected so far; call once more when done. */
+  flush(): void {
+    const run = this.pending;
+    this.pending = null;
+    const text = run ? toWinAnsiSafe(run.text) : "";
+    if (!run || !text.trim()) return;
+    const { font, size } = this.fonts.resolve(run.state.font);
+    const { color, alpha } = cssToPdf(run.state.fillStyle);
+    // The PDF font is a little wider or narrower than the screen's: stretch it to the same width
+    const natural = font.widthOfTextAtSize(text, size);
+    const squeeze = natural > 0 && run.width > 0 ? (run.width / natural) * 100 : 100;
+    this.page.pushOperators(pushGraphicsState(), setCharacterSqueeze(squeeze));
+    this.page.drawText(text, { x: run.x, y: this.pageHeight - run.y, size, font, color, opacity: alpha * run.state.globalAlpha });
+    this.page.pushOperators(popGraphicsState());
+  }
+}
+
+function cssToPdf(css: string): { color: ReturnType<typeof rgb>; alpha: number } {
+  const m = /^rgba?\(\s*([\d.]+)\s*,\s*([\d.]+)\s*,\s*([\d.]+)\s*(?:,\s*([\d.]+)\s*)?\)$/.exec(css);
+  if (!m) return { color: hexToPdfRgb(css), alpha: 1 };
+  const channel = (v: string) => Math.min(1, Number(v) / 255);
+  return { color: rgb(channel(m[1]), channel(m[2]), channel(m[3])), alpha: m[4] === undefined ? 1 : Math.min(1, Number(m[4])) };
+}
+
+/** Characters outside Latin-1 that the built-in PDF fonts (WinAnsi encoding) can still write. */
+const WIN_ANSI_EXTRA = "€‚ƒ„…†‡ˆ‰Š‹ŒŽ‘’“”•–—˜™š›œžŸ";
+const NOT_WIN_ANSI = new RegExp(`[^\\x20-\\x7e\\xa0-\\xff${WIN_ANSI_EXTRA}]`, "gu");
+
+function tidyText(text: string): string {
+  return text.normalize("NFC").replace(/[\t\n\r]/g, " ").replace(/[\u200b\u2060\ufeff]/g, "").replace(/[◦▪]/g, "•");
+}
+
+/** Whether the built-in PDF fonts can write all of this text. */
+function isPdfText(text: string): boolean {
+  return tidyText(text).search(NOT_WIN_ANSI) < 0;
+}
+
+/** Replaces what the built-in PDF fonts cannot write. */
 function toWinAnsiSafe(text: string): string {
-  return text.replace(/[^\x20-\x7e\xa0-\xff]/g, "?");
+  return tidyText(text).replace(NOT_WIN_ANSI, "?");
 }

@@ -20,6 +20,9 @@ export class TileRenderer {
   private cachedOffsetY = -1;
   private cachedWidth = -1;
   private cachedHeight = -1;
+  private cachedHidden: ReadonlySet<string> | null = null;
+  private cachedHiddenCount = 0;
+  private cachedSkipId: string | null = null;
   private dirty = true;
 
   constructor(private readonly pageRenderer: PageRenderer) {}
@@ -45,6 +48,8 @@ export class TileRenderer {
     const pixelW = Math.max(1, Math.round(canvasWidthCss * dpr));
     const pixelH = Math.max(1, Math.round(canvasHeightCss * dpr));
 
+    const hidden = overlay.hiddenStrokeIds ?? null;
+    const skipId = overlay.skipElementId ?? null;
     const needsStaticRedraw =
       this.dirty ||
       !this.offscreen ||
@@ -54,6 +59,10 @@ export class TileRenderer {
       Math.abs(this.cachedZoom - viewport.zoom) > 1e-4 ||
       Math.abs(this.cachedOffsetX - viewport.offsetX) > 0.25 ||
       Math.abs(this.cachedOffsetY - viewport.offsetY) > 0.25 ||
+      // The set of hidden strokes shrinks in place while a derivation is revealed
+      this.cachedHidden !== hidden ||
+      this.cachedHiddenCount !== (hidden?.size ?? 0) ||
+      this.cachedSkipId !== skipId ||
       Boolean(overlay.audioPlayback?.isPlaying);
 
     if (typeof document !== "undefined" && needsStaticRedraw) {
@@ -85,6 +94,8 @@ export class TileRenderer {
           searchHighlights: overlay.searchHighlights,
           showPdfLinkOverlays: overlay.showPdfLinkOverlays,
           hoveredPdfLinkId: overlay.hoveredPdfLinkId,
+          hiddenStrokeIds: hidden,
+          skipElementId: skipId,
         });
       }
       this.cachedPageId = page.id;
@@ -93,6 +104,9 @@ export class TileRenderer {
       this.cachedOffsetY = viewport.offsetY;
       this.cachedWidth = pixelW;
       this.cachedHeight = pixelH;
+      this.cachedHidden = hidden;
+      this.cachedHiddenCount = hidden?.size ?? 0;
+      this.cachedSkipId = skipId;
       this.dirty = false;
     }
 

@@ -194,9 +194,12 @@ export class LiveMicMonitor {
   private dataArray: Uint8Array<ArrayBuffer> | null = null;
   private monitorEnabled = false;
   private outputDeviceId = "default";
+  /** Bumped by every start and stop, so a microphone granted too late is released again */
+  private generation = 0;
 
   async start(inputDeviceId: string, outputDeviceId: string, monitorToHeadphones: boolean): Promise<boolean> {
     this.stop();
+    const generation = this.generation;
     this.outputDeviceId = outputDeviceId || "default";
     this.monitorEnabled = monitorToHeadphones;
 
@@ -220,11 +223,17 @@ export class LiveMicMonitor {
             noiseSuppression: true,
           };
 
+    let stream: MediaStream;
     try {
-      this.stream = await navigator.mediaDevices.getUserMedia({ audio: audioConstraints });
+      stream = await navigator.mediaDevices.getUserMedia({ audio: audioConstraints });
     } catch {
       return false;
     }
+    if (generation !== this.generation) {
+      for (const track of stream.getTracks()) track.stop();
+      return false;
+    }
+    this.stream = stream;
 
     const AudioCtx =
       window.AudioContext || (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
@@ -239,7 +248,7 @@ export class LiveMicMonitor {
     }
 
     await this.syncHeadphoneMonitor();
-    return true;
+    return generation === this.generation;
   }
 
   async setMonitorToHeadphones(enabled: boolean): Promise<void> {
@@ -286,6 +295,7 @@ export class LiveMicMonitor {
   }
 
   stop(): void {
+    this.generation++;
     if (this.monitorAudioEl) {
       this.monitorAudioEl.pause();
       this.monitorAudioEl.srcObject = null;
@@ -322,7 +332,7 @@ export class LiveMicMonitor {
     }
     await applyAudioOutputSink(this.monitorAudioEl, this.outputDeviceId);
     try {
-      await this.monitorAudioEl.play();
+      await this.monitorAudioEl?.play();
     } catch {
       // Ignore autoplay errors
     }

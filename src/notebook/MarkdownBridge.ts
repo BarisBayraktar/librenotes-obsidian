@@ -15,7 +15,7 @@ import type {
   WikilinkElement,
 } from "../types/elements";
 import { escapeYamlString } from "../utils/sanitize";
-import { paragraphsToMarkdown } from "../canvas/MarkdownRich";
+import { neutralizeMarkup, paragraphsToMarkdown, safeDisplayMath } from "../canvas/MarkdownRich";
 import { getParagraphs } from "../canvas/RichText";
 import {
   collectRegionText,
@@ -91,7 +91,7 @@ export function renderNotebookMarkdown(
       .map((t) => `  - ${escapeYamlString(t)}`),
     "---",
     "",
-    `# ${meta.title}`,
+    `# ${inlineText(meta.title)}`,
     "",
     `> **LibreNotes Notebook** · ${meta.pageOrder.length} page${meta.pageOrder.length === 1 ? "" : "s"} · Mode: \`${meta.pageMode}\` · Open in LibreNotes to draw & annotate.`,
     "",
@@ -104,7 +104,7 @@ export function renderNotebookMarkdown(
   if (bookmarked.length > 0) {
     lines.push("## Bookmarks", "");
     for (const p of bookmarked) {
-      lines.push(`- [[#^${pageBlockId(p.id)}|Page ${p.pageNumber}: ${p.bookmark!.title.replace(/[[\]|]/g, " ")}]]`);
+      lines.push(`- [[#^${pageBlockId(p.id)}|Page ${p.pageNumber}: ${inlineText(p.bookmark!.title.replace(/[[\]|]/g, " "))}]]`);
     }
     lines.push("");
   }
@@ -113,7 +113,7 @@ export function renderNotebookMarkdown(
   if (wikilinks.size > 0) {
     lines.push("## Linked Notes", "");
     for (const link of Array.from(wikilinks).sort()) {
-      lines.push(`- ${link}`);
+      lines.push(`- ${inlineText(link)}`);
     }
     lines.push("");
   }
@@ -123,10 +123,10 @@ export function renderNotebookMarkdown(
     lines.push("## Synchronized Audio Recordings", "");
     for (const rec of meta.audioRecordings) {
       const secs = Math.round(rec.durationMs / 1000);
-      lines.push(`- **${rec.title}** (${formatDuration(secs)}) — ![[${rec.filePath}]]`);
+      lines.push(`- **${inlineText(rec.title)}** (${formatDuration(secs)}) — ![[${inlineText(rec.filePath)}]]`);
       if (rec.transcript && rec.transcript.length > 0) {
         const joined = rec.transcript.map((s) => s.text).join(" ");
-        lines.push(`  > ${joined}`);
+        lines.push(`  > ${inlineText(joined)}`);
       }
     }
     lines.push("");
@@ -135,8 +135,8 @@ export function renderNotebookMarkdown(
   // Per-page searchable index (headings, text boxes, sticky notes, recognized handwriting, LaTeX)
   lines.push("## Pages", "");
   for (const page of pages) {
-    const bookmarkLabel = page.bookmark ? ` — ${page.bookmark.title}` : "";
-    const titleLabel = page.title?.trim() ? ` — ${page.title.trim()}` : "";
+    const bookmarkLabel = page.bookmark ? ` — ${inlineText(page.bookmark.title)}` : "";
+    const titleLabel = page.title?.trim() ? ` — ${inlineText(page.title.trim())}` : "";
     lines.push(`### Page ${page.pageNumber}${titleLabel}${bookmarkLabel} ^${pageBlockId(page.id)}`, "");
 
     const textEls = page.elements.filter((e): e is TextElement => e.type === "text");
@@ -145,36 +145,36 @@ export function renderNotebookMarkdown(
     const regions = index?.pages[page.id] ?? [];
 
     if (linkEls.length > 0) {
-      lines.push(`Links: ${linkEls.map(formatWikilink).join(" · ")}`, "");
+      lines.push(`Links: ${linkEls.map((l) => inlineText(formatWikilink(l))).join(" · ")}`, "");
     }
 
     for (const t of textEls) {
       if (t.latex) {
-        lines.push(`$$${t.latex}$$`, "");
+        lines.push(safeDisplayMath(t.latex), "");
       } else if (t.paragraphs && t.paragraphs.length > 0) {
         // Rich boxes come back out as real Markdown (headings, **bold**, lists, tasks, quotes…)
         // Headings sit under the "### Page N" heading, so they start at ####
         const md = paragraphsToMarkdown(getParagraphs(t), 3).trim();
         if (md) lines.push(md, "");
       } else if (t.content.trim()) {
-        lines.push(t.content.trim(), "");
+        lines.push(neutralizeMarkup(t.content.trim()), "");
       }
     }
 
     for (const s of stickyEls) {
       if (s.content.trim()) {
-        const heading = s.title ? `**${s.title}**: ` : "";
-        lines.push(`> [!note] Sticky Note`, `> ${heading}${s.content.trim().replace(/\n/g, "\n> ")}`, "");
+        const heading = s.title ? `**${inlineText(s.title)}**: ` : "";
+        lines.push(`> [!note] Sticky Note`, `> ${heading}${neutralizeMarkup(s.content.trim()).replace(/\n/g, "\n> ")}`, "");
       }
     }
 
     for (const r of regions) {
       if (r.kind === "math" && r.latex) {
-        lines.push(`$$${r.latex}$$`, "");
+        lines.push(safeDisplayMath(r.latex), "");
       } else if (r.kind === "heading") {
-        lines.push(`#### ${r.text}`, "");
+        lines.push(`#### ${inlineText(r.text)}`, "");
       } else if (r.text.trim()) {
-        lines.push(r.text.trim(), "");
+        lines.push(neutralizeMarkup(r.text.trim()), "");
       }
     }
 
@@ -192,6 +192,11 @@ export function renderNotebookMarkdown(
   }
 
   return lines.join("\n");
+}
+
+/** One line of untrusted text for a heading, list item or link. */
+function inlineText(text: string): string {
+  return neutralizeMarkup(text.replace(/\s*[\r\n]+\s*/g, " "));
 }
 
 function normalizeTag(raw: string): string {
@@ -213,7 +218,7 @@ function extractInlineTagsAndLinks(
   while ((m = linkRe.exec(text)) !== null) {
     linksOut.add(`[[${m[1]}]]`);
   }
-  const tagRe = /(?:^|\s)#([a-zA-Z0-9_/-]+)/g;
+  const tagRe = /(?:^|\s)#([\p{L}\p{M}\p{N}_/-]+)/gu;
   while ((m = tagRe.exec(text)) !== null) {
     tagsOut.add(normalizeTag(m[1]));
   }
@@ -284,8 +289,8 @@ function renderLectureSections(
     const marked = kinds.flatMap((k) => markersOfKind(l, k));
     if (handwritten.length === 0 && marked.length === 0) return;
     out.push(`## ${heading}`, "");
-    for (const t of handwritten) out.push(`- ${t.replace(/\n+/g, " ")}`);
-    for (const m of marked) out.push(markerLine(m));
+    for (const t of handwritten) out.push(`- ${inlineText(t)}`);
+    for (const m of marked) out.push(inlineText(markerLine(m)));
     out.push("");
   };
 
@@ -296,7 +301,7 @@ function renderLectureSections(
   section("Examples", [], ["example"]);
   section("Understood", [], ["understand"]);
   if (boxes.summary.length > 0) {
-    out.push("## Summary", "", boxes.summary.join(" ").replace(/\s+/g, " "), "");
+    out.push("## Summary", "", neutralizeMarkup(boxes.summary.join(" ").replace(/\s+/g, " ")), "");
   }
   return out;
 }
