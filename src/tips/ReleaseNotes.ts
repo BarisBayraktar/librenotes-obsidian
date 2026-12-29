@@ -26,6 +26,16 @@ export interface ReleaseNotes {
 
 export const RELEASE_NOTES: readonly ReleaseNotes[] = [
   {
+    version: "0.2.8",
+    headline: "A small code cleanup",
+    sections: [
+      {
+        heading: "Fixed",
+        notes: [{ title: "Under the hood", text: "Fixed a leftover warning from Obsidian's automated plugin review. Nothing changes in how LibreNotes works." }],
+      },
+    ],
+  },
+  {
     version: "0.2.7",
     headline: "Fixes from Obsidian's plugin review",
     sections: [

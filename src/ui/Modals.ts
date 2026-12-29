@@ -506,7 +506,7 @@ export class VersionHistoryModal extends Modal {
         .addButton((btn) =>
           btn.setButtonText("Restore").onClick(
             twoStepClick(
-              (text) => btn.setButtonText(text),
+              (text) => void btn.setButtonText(text),
               { idle: "Restore", confirm: "Replace current page?" },
               async () => {
                 try {
@@ -558,7 +558,7 @@ export class TrashRecoveryModal extends Modal {
         .addButton((btn) =>
           styleDestructive(btn).setButtonText(label).onClick(
             twoStepClick(
-              (text) => btn.setButtonText(text),
+              (text) => void btn.setButtonText(text),
               { idle: label, confirm: "Click again to delete forever" },
               async () => {
                 let failed = 0;
@@ -604,7 +604,7 @@ export class TrashRecoveryModal extends Modal {
         .addButton((btn) =>
           styleDestructive(btn).setButtonText("Delete Permanently").onClick(
             twoStepClick(
-              (text) => btn.setButtonText(text),
+              (text) => void btn.setButtonText(text),
               { idle: "Delete Permanently", confirm: "Click again to delete forever" },
               async () => {
                 try {

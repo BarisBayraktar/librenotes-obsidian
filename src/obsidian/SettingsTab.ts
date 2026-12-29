@@ -792,7 +792,7 @@ function renderTroubleshootingSection(containerEl: HTMLElement, plugin: LibreNot
         .setButtonText("Reset Defaults")
         .onClick(
           twoStepClick(
-            (text) => btn.setButtonText(text),
+            (text) => void btn.setButtonText(text),
             { idle: "Reset Defaults", confirm: "Click again to reset" },
             async () => {
               plugin.settings = resetSettingsToDefaults(plugin.settings);
