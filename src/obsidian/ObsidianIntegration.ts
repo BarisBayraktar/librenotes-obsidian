@@ -63,8 +63,9 @@ export class ObsidianIntegration {
   async handleInternalLinkClick(ev: MouseEvent): Promise<boolean> {
     // Leave modifier/middle clicks (open in new tab/split) to Obsidian.
     if (ev.button !== 0 || ev.ctrlKey || ev.metaKey || ev.shiftKey || ev.altKey) return false;
-    const target = ev.target instanceof Element ? ev.target.closest("a.internal-link") : null;
-    if (!(target instanceof HTMLAnchorElement)) return false;
+    // No instanceof: a pop-out window has its own Element class
+    const target = (ev.target as Partial<Element> | null)?.closest?.("a.internal-link");
+    if (!target) return false;
     const dataHref = target.getAttribute("data-href") ?? target.getAttribute("href") ?? "";
     const match = dataHref.match(/^(.*?)#\^(ln-page-[A-Za-z0-9-]+)$/);
     if (!match) return false;

@@ -235,7 +235,7 @@ function readHandwritingPages(data: Uint8Array | undefined): HandwritingIndex["p
     const pages: HandwritingIndex["pages"] = {};
     for (const [id, regions] of Object.entries(raw.pages)) {
       if (!Array.isArray(regions)) continue;
-      pages[id] = regions.filter((r) => isJsonObject(r) && typeof r.text === "string") as unknown as HandwritingIndex["pages"][string];
+      pages[id] = regions.filter((r): r is HandwritingIndex["pages"][string][number] => isJsonObject(r) && typeof r.text === "string");
     }
     return pages;
   } catch {

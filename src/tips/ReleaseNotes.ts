@@ -26,6 +26,20 @@ export interface ReleaseNotes {
 
 export const RELEASE_NOTES: readonly ReleaseNotes[] = [
   {
+    version: "0.2.7",
+    headline: "Fixes from Obsidian's plugin review",
+    sections: [
+      {
+        heading: "Fixed",
+        notes: [
+          { title: "Links in pop-out windows", text: "Clicking a link to a handwritten page in a separate Obsidian window opens the page itself, not its Markdown note." },
+          { title: "Saving a recording again", text: "Double-tapping “Tap here to try again” no longer saves the recording twice." },
+          { title: "Under the hood", text: "Cleaned up the code after Obsidian's automated plugin review." },
+        ],
+      },
+    ],
+  },
+  {
     version: "0.2.6",
     headline: "What's new, and Collaboration easier to find",
     important:

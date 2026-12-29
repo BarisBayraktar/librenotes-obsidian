@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { BrushEngine } from "../src/ink/BrushEngine";
 import { EraserEngine } from "../src/ink/EraserEngine";
 import { StrokeEngine } from "../src/ink/StrokeEngine";
@@ -246,6 +246,8 @@ function scribbles(count: number): Stroke[] {
 
 const stable = (regions: { id: string; updatedAt: number }[]) => regions.map(({ id: _id, updatedAt: _at, ...rest }) => rest);
 
+afterEach(() => void vi.unstubAllGlobals());
+
 describe("handwriting recognition cache", () => {
   it("gives the same result as an uncached run, also after ink moved or samples were trained", () => {
     const strokes = scribbles(60);
@@ -265,6 +267,7 @@ describe("handwriting recognition cache", () => {
   });
 
   it("async gives the same result, yields, and drops a stale run", async () => {
+    vi.stubGlobal("window", globalThis);
     const strokes = scribbles(300);
     const recognizer = new HandwritingRecognizer();
     let ticks = 0;

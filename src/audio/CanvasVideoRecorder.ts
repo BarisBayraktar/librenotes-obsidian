@@ -330,7 +330,7 @@ export class CanvasVideoRecorder {
     const height = this.recHeight;
 
     if (rec.state !== "inactive") rec.stop();
-    await Promise.race([this.recorderDone, new Promise<void>((resolve) => setTimeout(resolve, 2000))]);
+    await Promise.race([this.recorderDone, new Promise<void>((resolve) => window.setTimeout(resolve, 2000))]);
 
     const blob = new Blob(chunks, { type: mimeType });
     const bytes = new Uint8Array(await blob.arrayBuffer());

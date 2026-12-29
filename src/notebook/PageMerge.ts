@@ -127,7 +127,7 @@ export function seedChanges(page: PageData, base: PageBaseline, winners: Map<str
   const visit = (item: Stroke | PageElement, kind: ItemChange["kind"]): void => {
     if (log.items[item.id] || base.items.get(item.id) !== fingerprint(item)) return; // Unsaved edits are recorded on saving
     const win = winners.get(item.id);
-    if (win && (win.t !== SEED_TIME || savedAt(win.v) >= savedAt(item as PageElement))) return;
+    if (win && (win.t !== SEED_TIME || savedAt(win.v) >= savedAt(item))) return;
     log.items[item.id] = { t: SEED_TIME, kind, v: JSON.parse(JSON.stringify(item)) as Stroke | PageElement };
     changed = true;
   };
@@ -173,7 +173,7 @@ export function applyChanges(
       const applies = win && (win.v === null || (win.device !== skipDevice && win.kind === kind));
       const now = applies ? fingerprint(item) : "";
       // From before changes were recorded: this page may have a newer version
-      const older = win?.t === SEED_TIME && savedAt(win.v) <= savedAt(item as unknown as PageElement);
+      const older = win?.t === SEED_TIME && savedAt(win.v) <= savedAt(item);
       if (!win || !applies || older || base.items.get(item.id) !== now) {
         out.push(item);
       } else if (win.v === null) {

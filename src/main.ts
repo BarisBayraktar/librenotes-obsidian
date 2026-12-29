@@ -38,6 +38,12 @@ export interface PendingLectureStart {
   play: boolean;
 }
 
+/** Missing in some Obsidian versions this plugin supports */
+interface VaultStorage {
+  loadLocalStorage?(key: string): unknown;
+  saveLocalStorage?(key: string, value: unknown): void;
+}
+
 export default class LibreNotesPlugin extends Plugin {
   public settings: LibreNotesSettings = { ...DEFAULT_SETTINGS };
   public fsAdapter!: ObsidianFileSystemAdapter;
@@ -398,10 +404,18 @@ export default class LibreNotesPlugin extends Plugin {
   /** LibreNotes has settings or a device name here, so this is not its first start */
   private usedBefore = false;
 
-  /** Obsidian made its per-vault local storage public in 1.8.7; older versions get the browser's. */
+  /**
+   * Obsidian made its per-vault local storage public in 1.8.7. Many older versions have it too, and
+   * the device's id may already be stored there, so this looks for the methods, not for a version.
+   */
+  private get vaultStorage(): VaultStorage {
+    return this.app;
+  }
+
   private readLocal(key: string): unknown {
     try {
-      if (typeof this.app.loadLocalStorage === "function") return this.app.loadLocalStorage(key);
+      const store = this.vaultStorage;
+      if (typeof store.loadLocalStorage === "function") return store.loadLocalStorage(key);
       return JSON.parse(window.localStorage.getItem(key) ?? "null");
     } catch {
       return null;
@@ -409,7 +423,8 @@ export default class LibreNotesPlugin extends Plugin {
   }
 
   private storeLocal(key: string, value: unknown): void {
-    if (typeof this.app.saveLocalStorage === "function") this.app.saveLocalStorage(key, value);
+    const store = this.vaultStorage;
+    if (typeof store.saveLocalStorage === "function") store.saveLocalStorage(key, value);
     else window.localStorage.setItem(key, JSON.stringify(value));
   }
 

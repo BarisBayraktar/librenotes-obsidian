@@ -242,7 +242,7 @@ export class HandwritingRecognizer {
       const step = steps.next();
       if (step.done) return step.value;
       if (Date.now() - sliceStart >= SLICE_MS) {
-        await new Promise<void>((resolve) => globalThis.setTimeout(resolve, 0));
+        await new Promise<void>((resolve) => window.setTimeout(resolve, 0));
         sliceStart = Date.now();
       }
     }

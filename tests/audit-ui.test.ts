@@ -68,7 +68,7 @@ describe("audio recording is never lost", () => {
     getUserMedia = vi.fn(async () => new FakeStream());
     vi.stubGlobal("navigator", { mediaDevices: { getUserMedia: (...a: unknown[]) => getUserMedia(...a) } });
     vi.stubGlobal("MediaRecorder", FakeRecorder);
-    vi.stubGlobal("window", {});
+    vi.stubGlobal("window", globalThis);
   });
   afterEach(() => vi.unstubAllGlobals());
 
@@ -191,6 +191,7 @@ describe("pasting text", () => {
 describe("destructive buttons and settings", () => {
   it("run only on a second click, and go back to normal when left alone", async () => {
     vi.useFakeTimers();
+    vi.stubGlobal("window", globalThis);
     try {
       const run = vi.fn();
       let label = "Delete";

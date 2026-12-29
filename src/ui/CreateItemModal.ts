@@ -59,19 +59,19 @@ export function twoStepClick(
   labels: { idle: string; confirm: string },
   run: () => unknown,
   resetAfterMs = 4000,
-): () => Promise<void> {
-  let timer: ReturnType<typeof setTimeout> | null = null;
+): () => void {
+  let timer: number | null = null;
   let busy = false;
   const disarm = (): void => {
-    if (timer !== null) clearTimeout(timer);
+    if (timer !== null) window.clearTimeout(timer);
     timer = null;
     setLabel(labels.idle, false);
   };
-  return async () => {
+  const click = async (): Promise<void> => {
     if (busy) return;
     if (timer === null) {
       setLabel(labels.confirm, true);
-      timer = setTimeout(disarm, resetAfterMs);
+      timer = window.setTimeout(disarm, resetAfterMs);
       return;
     }
     disarm();
@@ -82,6 +82,7 @@ export function twoStepClick(
       busy = false;
     }
   };
+  return () => void click();
 }
 
 export type CreateTab = "notebook" | "lecture" | "planner" | "folder";
@@ -1144,7 +1145,7 @@ export class CreateItemModal extends Modal {
       );
       del.addEventListener("click", (ev) => {
         ev.stopPropagation();
-        void remove();
+        remove();
       });
     }
     const add = mine.createEl("label", { cls: "ln-create-pattern ln-create-mycover-add", attr: { title: "Add pictures or PDFs to My covers (kept in your vault, used as they are)" } });

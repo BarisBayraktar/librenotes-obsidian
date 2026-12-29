@@ -854,8 +854,11 @@ export class CanvasView extends ItemView {
   /** A recording that could not be written stays in memory, with a notice to tap for another try. */
   private offerRetry(what: string, err: unknown, save: () => Promise<unknown>): void {
     const reason = err instanceof Error ? err.message : String(err);
-    const notice = new Notice(`The ${what} could not be saved: ${reason}. Tap here to try again. It is lost if Obsidian closes first.`, 0);
-    notice.noticeEl?.addEventListener("click", () => {
+    const message = createFragment();
+    const text = message.createDiv({ text: `The ${what} could not be saved: ${reason}. Tap here to try again. It is lost if Obsidian closes first.` });
+    new Notice(message, 0);
+    // A tap anywhere closes the notice, so its edges have to try again too
+    (text.closest(".notice") ?? text).addEventListener("click", () => {
       save().then(
         () => {
           new Notice(`Saved the ${what}.`);
@@ -863,7 +866,7 @@ export class CanvasView extends ItemView {
         },
         (again: unknown) => this.offerRetry(what, again, save),
       );
-    });
+    }, { once: true }); // A double tap must not save it twice
   }
 
   /**
@@ -1585,6 +1588,8 @@ export class CanvasView extends ItemView {
         this.buildWorkspaceDom();
         this.resizeCanvas();
       });
+      // More than 12 favorites outgrow an ordinary laptop window
+      favDock.toggleClass("is-long", favDock.childElementCount >= 19);
     }
 
     this.canvasEl = this.stageEl.createEl("canvas", { cls: "ln-canvas" });
@@ -6203,7 +6208,6 @@ export class CanvasView extends ItemView {
     const pos = this.viewport.worldToScreen(corner.x, corner.y);
     const turn = (el.rotation || 0) + (this.viewport.rotation * Math.PI) / 180;
     const upright = Math.abs(Math.sin(turn)) < 1e-6 && Math.cos(turn) > 0;
-    card.style.transformOrigin = "0 0";
     card.style.transform = upright ? "" : `rotate(${turn}rad)`;
     card.style.left = `${Math.round(pos.x)}px`;
     card.style.top = `${Math.round(pos.y)}px`;
@@ -6221,7 +6225,7 @@ export class CanvasView extends ItemView {
   /** Width follows the text up to the page edge (until resized by hand); height always follows. */
   private fitEditingText(page: PageData, el: TextElement): void {
     if (el.latex !== undefined) return;
-    if (!this.textMeasureCtx) this.textMeasureCtx = activeDocument.createElement("canvas").getContext("2d");
+    if (!this.textMeasureCtx) this.textMeasureCtx = createEl("canvas").getContext("2d");
     const ctx = this.textMeasureCtx;
     if (!ctx) return;
     // From the box's corner to the edge of the page, in the direction the text runs
@@ -7203,7 +7207,7 @@ export class CanvasView extends ItemView {
     this.canvasEl = this.stageEl.createEl("canvas", { cls: "ln-canvas" });
     this.overlayLayerEl = null;
     this.audienceResizeObserver?.disconnect();
-    const win = this.stageEl.win as Window & typeof globalThis;
+    const win = this.stageEl.win as Window & { ResizeObserver?: typeof ResizeObserver };
     const RO = win.ResizeObserver ?? ResizeObserver;
     this.audienceResizeObserver = new RO(() => {
       this.resizeCanvas();

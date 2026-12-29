@@ -2506,8 +2506,8 @@
   }
 }
 
-/* 12 or more favourites outgrow an ordinary laptop window too */
-.ln-fav-pens-dock:has(> :nth-child(19)) {
+/* More than 12 favourites (`is-long`) outgrow an ordinary laptop window too */
+.ln-fav-pens-dock.is-long {
   overflow: hidden auto;
   overscroll-behavior: contain;
   touch-action: pan-y;
@@ -2515,12 +2515,12 @@
   border-radius: 29px;
 }
 
-.ln-fav-pens-dock:has(> :nth-child(19)) > * {
+.ln-fav-pens-dock.is-long > * {
   flex-shrink: 0;
 }
 
-.ln-canvas-root .ln-fav-pens-dock:has(> :nth-child(19)) button.ln-fav-3d-btn:hover,
-.ln-canvas-root .ln-fav-pens-dock:has(> :nth-child(19)) button.ln-fav-3d-btn.is-active {
+.ln-canvas-root .ln-fav-pens-dock.is-long button.ln-fav-3d-btn:hover,
+.ln-canvas-root .ln-fav-pens-dock.is-long button.ln-fav-3d-btn.is-active {
   transform: none;
 }
 
@@ -3483,6 +3483,7 @@
 
 .ln-inline-editor {
   position: absolute;
+  transform-origin: 0 0;
   pointer-events: auto;
   display: flex;
   flex-direction: column;

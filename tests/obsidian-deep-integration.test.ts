@@ -1,5 +1,6 @@
-import { describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { renderNotebookMarkdown } from "../src/notebook/MarkdownBridge";
+import { ObsidianIntegration } from "../src/obsidian/ObsidianIntegration";
 import type { HandwritingIndex, NotebookMetadata, PageData } from "../src/types/notebook";
 
 const meta: NotebookMetadata = {
@@ -72,5 +73,28 @@ describe("Obsidian deep integration Markdown bridge", () => {
   it("puts recognized handwriting into Obsidian-indexable Markdown", () => {
     const md = renderNotebookMarkdown(meta, [page], index);
     expect(md).toContain("Euler Lagrange equation");
+  });
+});
+
+describe("clicking a page link", () => {
+  afterEach(() => void vi.unstubAllGlobals());
+
+  it("also opens the page from a pop-out window, whose elements are of another class", async () => {
+    vi.stubGlobal("Element", class {});
+    vi.stubGlobal("HTMLAnchorElement", class {});
+    const link = { getAttribute: () => "Physics.note#^ln-page-pg-stable-abc" };
+    const target = { closest: () => link };
+    const opened: unknown[] = [];
+    const integration = new ObsidianIntegration(
+      { workspace: { getActiveFile: () => null }, metadataCache: { getFirstLinkpathDest: () => ({ path: "Physics/Physics.note.md" }) } } as never,
+      { resolveNotebookDirFromMarkdown: () => "Physics", loadNotebook: async () => ({ pages: [page] }) } as never,
+      async (dir, n) => void opened.push([dir, n]),
+    );
+    const click = { button: 0, target, preventDefault: vi.fn(), stopPropagation: vi.fn() };
+    expect(await integration.handleInternalLinkClick(click as never)).toBe(true);
+    expect(opened).toEqual([["Physics", 12]]);
+    expect(click.preventDefault).toHaveBeenCalled();
+    // A click that is not on an element at all
+    expect(await integration.handleInternalLinkClick({ button: 0, target: null } as never)).toBe(false);
   });
 });

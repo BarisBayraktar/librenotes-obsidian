@@ -317,6 +317,7 @@ describe("dialogs", () => {
   });
 
   it("deletes only old trash, and only on the second click", async () => {
+    vi.stubGlobal("window", globalThis);
     const controls = recordControls();
     const day = 86_400_000;
     const items = [

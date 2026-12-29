@@ -305,7 +305,6 @@ export class BrushEngine {
         ctx.moveTo(p0.x, p0.y);
         ctx.lineTo((p0.x + p1.x) * 0.5, (p0.y + p1.y) * 0.5);
       } else {
-        const prev = pts[i - 2];
         const m1x = (p0.x + p1.x) * 0.5;
         const m1y = (p0.y + p1.y) * 0.5;
         ctx.quadraticCurveTo(p0.x, p0.y, m1x, m1y);

@@ -48,7 +48,7 @@ body.theme-dark {
   --text-accent: hsl(254, 80%, 75%);
 }
 *, *::before, *::after { box-sizing: border-box; }
-[hidden] { display: none !important; }
+body [hidden]:not(#always) { display: none; }
 button, input, select, textarea { font: inherit; color: inherit; }
 button {
   padding: 4px 12px;

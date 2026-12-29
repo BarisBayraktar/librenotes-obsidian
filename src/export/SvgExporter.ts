@@ -174,7 +174,7 @@ export class SvgExporter {
     if (turn) parts.push(`  </g>`);
     parts.push(`</svg>`);
     // One control character (pasted text has them) would make the whole file unreadable
-    return parts.join("\n").replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f\ufffe\uffff]/g, " ");
+    return parts.join("\n").replace(/(?![\t\n\r\u007f-\u009f])\p{Cc}|[\ufffe\uffff]/gu, " ");
   }
 
   private elementToSvg(el: PageElement, id: string | number, options?: SvgExportOptions): string[] {

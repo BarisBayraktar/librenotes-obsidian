@@ -265,7 +265,7 @@ export class AudioSyncEngine {
 
     if (rec.state !== "inactive") rec.stop();
     // The last chunk arrives before "stop"; the timeout only guards against a recorder that never reports it
-    await Promise.race([this.recorderDone, new Promise<void>((resolve) => setTimeout(resolve, 2000))]);
+    await Promise.race([this.recorderDone, new Promise<void>((resolve) => window.setTimeout(resolve, 2000))]);
 
     this.cleanupStream();
 

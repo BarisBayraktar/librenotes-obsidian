@@ -47,7 +47,7 @@ export function pictureFile(data: Uint8Array, name: string): { name: string; dra
   // Unrecognised bytes under a browser format's name get the benefit of the doubt, unless they are
   // a format no browser draws under the wrong name (TIFF, EMF, WMF, HEIC)
   const head = String.fromCharCode(...data.subarray(0, 44));
-  const foreign = /^(II\*\0|MM\0\*|\xd7\xcd\xc6\x9a|\x01\0\x09\0)/.test(head) || head.slice(40, 44) === " EMF" || head.slice(4, 8) === "ftyp";
+  const foreign = ["II*\0", "MM\0*", "\xd7\xcd\xc6\x9a", "\x01\0\t\0"].some((magic) => head.startsWith(magic)) || head.slice(40, 44) === " EMF" || head.slice(4, 8) === "ftyp";
   return { name, drawable: !foreign && /\.(png|jpe?g|gif|webp|bmp|avif|ico)$/i.test(name) };
 }
 
