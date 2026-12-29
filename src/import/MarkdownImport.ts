@@ -18,6 +18,12 @@ type RunStyle = Omit<RichTextRun, "text">;
 const HTML_TAG =
   /^<\/?(?:a|abbr|article|aside|audio|b|bdi|bdo|big|blockquote|br|button|caption|center|cite|code|col|colgroup|dd|del|details|dfn|div|dl|dt|em|embed|figcaption|figure|font|footer|h[1-6]|header|hr|i|iframe|img|input|ins|kbd|label|li|main|mark|nav|object|ol|p|picture|pre|q|rp|rt|ruby|s|samp|script|section|small|source|span|strike|strong|style|sub|summary|sup|svg|table|tbody|td|tfoot|th|thead|time|tr|tt|u|ul|var|video|wbr)(?:\s+[\w:-]+\s*=\s*(?:"[^"]*"|'[^']*'|[^\s"'=<>`]+)|\s+(?:hidden|controls|open|checked|disabled|autoplay|loop|muted|allowfullscreen|async|defer|reversed))*\s*\/?>/i;
 
+/**
+ * The longest stretch one inline construct is looked for in. Without a bound every opener that is
+ * never closed scans the rest of the paragraph, which hangs on large machine-made files.
+ */
+const MAX_SPAN = 4000;
+
 /** Inline Markdown → styled runs: **bold**, *italic*, ~~strike~~, `code`, [links](…), $math$. */
 export function markdownInline(src: string, base: RunStyle = {}): RichTextRun[] {
   const runs: RichTextRun[] = [];
@@ -30,12 +36,19 @@ export function markdownInline(src: string, base: RunStyle = {}): RichTextRun[] 
   const walk = (s: string, style: RunStyle) => {
     let i = 0;
     let plain = "";
+    let paren = -1;
+    /** The next ")" at or after `from`; only ever searches forward */
+    const nextParen = (from: number): number => {
+      if (paren < from) paren = s.indexOf(")", from);
+      if (paren < 0) paren = s.length;
+      return paren < s.length ? paren : -1;
+    };
     const flushPlain = () => {
       push(plain, style);
       plain = "";
     };
     while (i < s.length) {
-      const rest = s.slice(i);
+      const rest = s.slice(i, i + MAX_SPAN);
       let m: RegExpExecArray | null;
       if (rest[0] === "\\" && rest.length > 1 && /[\\`*_{}[\]()#+\-.!|~$>]/.test(rest[1])) {
         plain += rest[1];
@@ -64,10 +77,16 @@ export function markdownInline(src: string, base: RunStyle = {}): RichTextRun[] 
         flushPlain();
         walk(m[2], { ...style, italic: true });
         i += m[0].length;
-      } else if ((m = /^!\[\[([^\]]+)\]\]/.exec(rest)) || (m = /^!\[([^\]]*)\]\(([^)]*)\)/.exec(rest))) {
+      } else if ((m = /^!\[\[([^\]]+)\]\]/.exec(rest))) {
         flushPlain();
-        push(`[image: ${(m[1] || m[2] || "").split("|")[0]}]`, { ...style, italic: true, color: "#6b7280" });
+        push(`[image: ${m[1].split("|")[0]}]`, { ...style, italic: true, color: "#6b7280" });
         i += m[0].length;
+      } else if ((m = /^!\[([^\]]*)\]\(/.exec(rest)) && nextParen(i + m[0].length) >= 0) {
+        // Found by position, not by the bounded window: a data: URL can be very long
+        const end = nextParen(i + m[0].length);
+        flushPlain();
+        push(`[image: ${(m[1] || s.slice(i + m[0].length, end)).split("|")[0]}]`, { ...style, italic: true, color: "#6b7280" });
+        i = end + 1;
       } else if ((m = /^\[\[([^\]|]+)(?:\|([^\]]+))?\]\]/.exec(rest))) {
         flushPlain();
         push(m[2] ?? m[1], { ...style, underline: true, color: "#2563eb" });
@@ -102,8 +121,8 @@ export function markdownToBlocks(source: string): { blocks: FlowBlock[]; title: 
   // YAML front matter: keep a title if there is one, drop the rest
   const fm = /^---\n([\s\S]*?)\n(---|\.\.\.)\n/.exec(text);
   if (fm) {
-    const t = /^title:\s*["']?(.+?)["']?\s*$/m.exec(fm[1]);
-    if (t) title = t[1];
+    const t = /^title:(.*)$/m.exec(fm[1]);
+    if (t) title = t[1].trim().replace(/^["']|["']$/g, "") || null;
     text = text.slice(fm[0].length);
   }
   const lines = text.split("\n");
@@ -122,6 +141,15 @@ export function markdownToBlocks(source: string): { blocks: FlowBlock[]; title: 
     if (paras.length) blocks.push({ kind: "text", paras });
     paras = [];
   };
+  // For each line, the first one from there on that closes a formula; a heading or fence ends the search
+  const closers = (close: string): Int32Array => {
+    const next = new Int32Array(lines.length + 1).fill(-1);
+    for (let k = lines.length - 1; k >= 0; k--) {
+      next[k] = lines[k].includes(close) ? k : /^\s*(#{1,6}\s|```|~~~)/.test(lines[k]) ? -1 : next[k + 1];
+    }
+    return next;
+  };
+  const closes = { $$: closers("$$"), "\\]": closers("\\]") };
 
   for (let i = 0; i < lines.length; i++) {
     const line = lines[i];
@@ -147,33 +175,46 @@ export function markdownToBlocks(source: string): { blocks: FlowBlock[]; title: 
       }
       continue;
     }
-    // Display math: $$ … $$ (one or several lines) and \[ … \]
+    // Display math: $$ … $$ (one or several lines) and \[ … \]. Without a closing mark it is just text
     if (trimmed.startsWith("$$") || trimmed.startsWith("\\[")) {
       const close = trimmed.startsWith("$$") ? "$$" : "\\]";
       let body = trimmed.slice(2);
-      if (body.trimEnd().endsWith(close) && body.length >= 2) {
-        body = body.trimEnd().slice(0, -2);
+      let after = "";
+      let found = false;
+      const same = body.indexOf(close);
+      if (same >= 0) {
+        after = body.slice(same + 2).trim();
+        body = body.slice(0, same);
+        // "\[Draft\] agenda" is a line with escaped brackets, not a formula
+        found = close === "$$" || /^[.,;:]?$/.test(after);
       } else {
-        const parts = [body];
-        for (i++; i < lines.length; i++) {
-          const l = lines[i];
-          const at = l.indexOf(close);
-          if (at >= 0) {
-            parts.push(l.slice(0, at));
-            break;
-          }
-          parts.push(l);
+        const end = closes[close][i + 1];
+        if (end >= 0) {
+          const at = lines[end].indexOf(close);
+          after = lines[end].slice(at + 2).trim();
+          body = [body, ...lines.slice(i + 1, end), lines[end].slice(0, at)].join("\n");
+          i = end;
+          found = true;
         }
-        body = parts.join("\n");
       }
-      flushParas();
-      if (body.trim()) blocks.push({ kind: "math", latex: body.trim() });
-      continue;
+      if (found) {
+        flushParas();
+        if (/^[.,;:]$/.test(after)) {
+          body += after;
+          after = "";
+        }
+        if (body.trim()) blocks.push({ kind: "math", latex: body.trim() });
+        if (after) pending = [after];
+        continue;
+      }
     }
     // Headings (ATX and setext)
-    if ((m = /^(#{1,6})\s+(.*?)\s*#*\s*$/.exec(trimmed))) {
+    if ((m = /^(#{1,6})\s+/.exec(trimmed))) {
       flushPending();
-      paras.push({ style: HEADING_STYLE[m[1].length], runs: markdownInline(m[2]) });
+      // Closing "#"s are cut by hand: a lazy expression is cubic on long runs of spaces
+      let end = trimmed.length;
+      while (end > m[0].length && trimmed[end - 1] === "#") end--;
+      paras.push({ style: HEADING_STYLE[m[1].length], runs: markdownInline(trimmed.slice(m[0].length, end).trimEnd()) });
       continue;
     }
     if (pending.length > 0 && /^(=+|-+)\s*$/.test(trimmed) && !pendingStyle.list) {
@@ -189,7 +230,7 @@ export function markdownToBlocks(source: string): { blocks: FlowBlock[]; title: 
       continue;
     }
     // Tables: header | --- | rows → tab-separated lines
-    if (trimmed.startsWith("|") && i + 1 < lines.length && /^\s*\|?\s*:?-{2,}/.test(lines[i + 1])) {
+    if (trimmed.startsWith("|") && i + 1 < lines.length && /^\s*(\|\s*)?:?-{2,}/.test(lines[i + 1])) {
       flushPending();
       const cells = (l: string) => l.trim().replace(/^\||\|$/g, "").split("|").map((c) => c.trim());
       paras.push({ runs: markdownInline(cells(line).join("\t"), { bold: true }) });

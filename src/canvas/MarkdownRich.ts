@@ -60,6 +60,8 @@ export function parseInlineMarkdown(text: string, base: Partial<RichTextRun> = {
   };
   const patterns: { re: RegExp; apply: (m: RegExpExecArray) => void }[] = [
     { re: /^\\([\\`*_{}[\]()#+\-.!~=<>|$])/, apply: (m) => push(m[1]) },
+    // Longer backtick runs hold code that has backticks itself
+    { re: /^(`{2,}) ?([^\n]*?[^`\n]) ?\1(?!`)/, apply: (m) => push(m[2], { highlight: CODE_HIGHLIGHT }) },
     { re: /^`([^`\n]+)`/, apply: (m) => push(m[1], { highlight: CODE_HIGHLIGHT }) },
     { re: /^\*\*\*(?=\S)([\s\S]*?\S)\*\*\*/, apply: (m) => runs.push(...parseInlineMarkdown(m[1], { ...base, bold: true, italic: true })) },
     { re: /^(\*\*|__)(?=\S)([\s\S]*?\S)\1/, apply: (m) => runs.push(...parseInlineMarkdown(m[2], { ...base, bold: true })) },
@@ -126,7 +128,8 @@ export function markdownToParagraphs(md: string): RichTextParagraph[] {
   let lastWasText = false; // consecutive plain lines join into one paragraph (soft wraps)
 
   for (const raw of lines) {
-    const marker = /^\s*(`{3,}|~{3,})(.*)$/.exec(raw);
+    // A backtick in what follows means an inline code span, not the start of a block
+    const marker = /^\s*(`{3,}(?=[^`]*$)|~{3,})(.*)$/.exec(raw);
     // A block ends at the same marker, at least as long and alone on its line
     if (marker && (!fence || (marker[1].startsWith(fence) && !marker[2].trim()))) {
       fence = fence ? "" : marker[1];
@@ -361,7 +364,12 @@ function longestBacktickRun(text: string): number {
 }
 
 function runToMarkdown(r: RichTextRun): string {
-  let t = neutralizeMarkup(r.text.replace(/([\\`*~=[\]])/g, "\\$1"));
+  // [[links]] go out as typed: escaped, they would be no links in the note
+  const escaped = r.text
+    .split(/(\[\[[^[\]\n]+\]\])/)
+    .map((part, i) => (i % 2 ? part : part.replace(/([\\`*~=[\]])/g, "\\$1")))
+    .join("");
+  let t = neutralizeMarkup(escaped);
   if (!t.trim()) return t;
   const lead = /^\s*/.exec(t)![0];
   const trail = /\s*$/.exec(t)![0];

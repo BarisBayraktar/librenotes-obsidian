@@ -25,6 +25,11 @@ export function generateId(prefix = "ln"): string {
   return `${prefix}_${now}_${seq}_${rand}`;
 }
 
+/** File name for a page added later: "003-k3f9x1.ink". Two devices adding a page each must not pick the same name. */
+export function newPageFilename(pageNumber: number): string {
+  return formatPageFilename(pageNumber).replace(/\.ink$/, `-${generateId().slice(-6)}.ink`);
+}
+
 /**
  * Formats a 1-based page number into a sortable filename like "001.ink".
  */

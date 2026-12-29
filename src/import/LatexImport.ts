@@ -35,14 +35,48 @@ const SYMBOLS: Record<string, string> = {
   quad: " ", qquad: "  ", newline: "\n", linebreak: "\n", par: "\n\n", noindent: "", centering: "", today: new Date().toLocaleDateString(),
 };
 
-/** Strips comments (unescaped %) while keeping line structure. */
+/** \verb|…| and \lstinline|…| at `at`: the text between the delimiters and the index after it. */
+function readVerb(s: string, at: number): { body: string; end: number } | null {
+  const head = /\\(?:verb\*?|lstinline(?:\[[^\]\n]*\])?)(?![a-zA-Z*[])/y;
+  head.lastIndex = at;
+  if (!head.test(s)) return null;
+  const open = head.lastIndex;
+  const delimiter = s[open];
+  if (delimiter === undefined || /\s/.test(delimiter)) return null;
+  const close = s.indexOf(delimiter === "{" ? "}" : delimiter, open + 1);
+  return close < 0 ? null : { body: s.slice(open + 1, close), end: close + 1 };
+}
+
+/** Strips comments (unescaped %) while keeping line structure; in verbatim text "%" is just a character. */
 function stripComments(src: string): string {
+  const literal = /\\begin\{(verbatim\*?|Verbatim|lstlisting|minted)\}|\\(?:url|href)\{[^}]*\}/y;
+  let until = ""; // the \end that closes the verbatim environment we are inside
   return src
     .split("\n")
     .map((line) => {
-      for (let i = 0; i < line.length; i++) {
-        if (line[i] === "\\") i++;
-        else if (line[i] === "%") return line.slice(0, i);
+      let i = 0;
+      if (until) {
+        const at = line.indexOf(until);
+        if (at < 0) return line;
+        i = at + until.length;
+        until = "";
+      }
+      for (; i < line.length; i++) {
+        if (line[i] === "%") return line.slice(0, i);
+        if (line[i] !== "\\") continue;
+        literal.lastIndex = i;
+        const env = literal.exec(line);
+        const verb = env ? null : readVerb(line, i);
+        if (verb) i = verb.end - 1;
+        else if (!env) i++;
+        else if (!env[1]) i = literal.lastIndex - 1;
+        else {
+          until = `\\end{${env[1]}}`;
+          const at = line.indexOf(until, literal.lastIndex);
+          if (at < 0) return line;
+          i = at + until.length - 1;
+          until = "";
+        }
       }
       return line;
     })
@@ -117,6 +151,12 @@ export function latexInline(src: string, base: RunStyle = {}): RichTextRun[] {
     };
     while (i < s.length) {
       const c = s[i];
+      const verb = c === "\\" ? readVerb(s, i) : null;
+      if (verb) {
+        plain += verb.body;
+        i = verb.end;
+        continue;
+      }
       if (c === "$" || (c === "\\" && s[i + 1] === "(")) {
         const close = c === "$" ? "$" : "\\)";
         const start = c === "$" ? i + 1 : i + 2;
@@ -395,7 +435,9 @@ export function latexToBlocks(source: string): { blocks: FlowBlock[]; title: str
       if (VERBATIM_ENVS.has(env)) {
         const end = body.indexOf(endTag, contentStart);
         let code = body.slice(contentStart, end < 0 ? body.length : end);
-        code = code.replace(/^\[[^\]]*\]/, "").replace(/^\{[^}]*\}/, "").replace(/^\n/, "").replace(/\n\s*$/, "");
+        code = code.replace(/^\[[^\]]*\]/, "").replace(/^\{[^}]*\}/, "").replace(/^\n/, "");
+        const tail = code.indexOf("\n", code.trimEnd().length);
+        if (tail >= 0) code = code.slice(0, tail);
         flushText();
         for (const line of code.split("\n")) paras.push({ style: "code", runs: line ? [{ text: line }] : [] });
         i = end < 0 ? body.length : end + endTag.length;
@@ -541,6 +583,13 @@ export function latexToBlocks(source: string): { blocks: FlowBlock[]; title: str
     }
     // Everything else is paragraph text (inline macros handled by latexInline)
     if (body[i] === "\\") {
+      // \verb text goes across whole, so a "$" or "{" inside it means nothing here
+      const verb = readVerb(body, i);
+      if (verb) {
+        text += body.slice(i, verb.end);
+        i = verb.end;
+        continue;
+      }
       const cmd = /^\\([a-zA-Z@]+\*?|.)/.exec(rest);
       const len = cmd ? cmd[0].length : 1;
       text += body.slice(i, i + len);

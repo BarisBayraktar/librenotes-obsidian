@@ -103,8 +103,12 @@ export function pointInPolygon(p: Point2D, polygon: readonly Point2D[]): boolean
   return inside;
 }
 
+/** Pressure error that counts as much as the whole position tolerance when simplifying. */
+const PRESSURE_TOLERANCE = 0.05;
+
 /**
- * Ramer-Douglas-Peucker polyline simplification preserving StrokePoint metadata.
+ * Ramer-Douglas-Peucker polyline simplification preserving StrokePoint metadata. A point stays when
+ * dropping it would move the line by more than `epsilon`, or change its pressure along the line.
  */
 export function simplifyStrokePoints(
   points: readonly StrokePoint[],
@@ -112,25 +116,64 @@ export function simplifyStrokePoints(
 ): StrokePoint[] {
   if (points.length <= 2 || epsilon <= 0) return points.slice();
 
-  let maxDist = 0;
+  let maxError = 0;
   let index = 0;
   const first = points[0];
   const last = points[points.length - 1];
+  const vx = last.x - first.x;
+  const vy = last.y - first.y;
+  const lenSq = vx * vx + vy * vy;
 
   for (let i = 1; i < points.length - 1; i++) {
-    const d = pointToSegmentDistance(points[i], first, last);
-    if (d > maxDist) {
-      maxDist = d;
+    const p = points[i];
+    const t = lenSq < 1e-9 ? 0 : clamp(((p.x - first.x) * vx + (p.y - first.y) * vy) / lenSq, 0, 1);
+    // In units of the tolerance, so that position and pressure compare
+    const error = Math.max(
+      pointToSegmentDistance(p, first, last) / epsilon,
+      Math.abs(p.pressure - lerp(first.pressure, last.pressure, t)) / PRESSURE_TOLERANCE,
+    );
+    if (error > maxError) {
+      maxError = error;
       index = i;
     }
   }
 
-  if (maxDist > epsilon) {
+  if (maxError > 1) {
     const left = simplifyStrokePoints(points.slice(0, index + 1), epsilon);
     const right = simplifyStrokePoints(points.slice(index), epsilon);
     return left.slice(0, -1).concat(right);
   }
   return [first, last];
+}
+
+/**
+ * Adds interpolated points so that neighbours are at most `maxGap` apart. Strokes are stored with few
+ * points but drawn with curves and tapers that expect the dense ones of a live stroke. The original
+ * points stay, as the same objects; without long segments the input itself is returned.
+ */
+export function densifyStrokePoints(points: StrokePoint[], maxGap: number): StrokePoint[] {
+  if (!points.some((p, i) => i > 0 && dist(points[i - 1], p) > maxGap)) return points;
+  const out: StrokePoint[] = [points[0]];
+  for (let i = 1; i < points.length; i++) {
+    const a = points[i - 1];
+    const b = points[i];
+    // Capped so that a broken file with far-off coordinates cannot exhaust memory
+    const steps = Math.min(4096, Math.ceil(dist(a, b) / maxGap));
+    for (let s = 1; s < steps; s++) {
+      const t = s / steps;
+      out.push({
+        ...a,
+        x: lerp(a.x, b.x, t),
+        y: lerp(a.y, b.y, t),
+        pressure: lerp(a.pressure, b.pressure, t),
+        tiltX: lerp(a.tiltX, b.tiltX, t),
+        tiltY: lerp(a.tiltY, b.tiltY, t),
+        timestamp: lerp(a.timestamp, b.timestamp, t),
+      });
+    }
+    out.push(b);
+  }
+  return out;
 }
 
 /**

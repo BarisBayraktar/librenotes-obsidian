@@ -15,6 +15,8 @@ export interface PageBaseline {
   items: Map<string, string>;
   /** Fingerprint of everything on the page that is not ink or an element */
   meta: string;
+  /** Items deleted here since the page was opened, so an older copy of the file cannot bring them back */
+  gone?: Set<string>;
 }
 
 export function fingerprint(value: unknown): string {
@@ -50,7 +52,7 @@ export function differsFromBaseline(page: PageData, base: PageBaseline): boolean
 export function mergePageInto(mine: PageData, theirs: PageData, base: PageBaseline | null): boolean {
   let changed = false;
   const strokeIds = new Set(mine.strokes.map((s) => s.id));
-  const newStrokes = theirs.strokes.filter((s) => !strokeIds.has(s.id) && !base?.items.has(s.id));
+  const newStrokes = theirs.strokes.filter((s) => !strokeIds.has(s.id) && !base?.items.has(s.id) && !base?.gone?.has(s.id));
   if (newStrokes.length > 0) {
     mine.strokes = [...mine.strokes, ...newStrokes];
     // Known from here on: not an edit made on this device
@@ -64,7 +66,7 @@ export function mergePageInto(mine: PageData, theirs: PageData, base: PageBaseli
   for (const el of theirs.elements) {
     const own = mineById.get(el.id);
     if (!own) {
-      if (!base?.items.has(el.id)) added.push(el);
+      if (!base?.items.has(el.id) && !base?.gone?.has(el.id)) added.push(el);
     } else if (el.updatedAt > own.updatedAt && base?.items.get(el.id) === fingerprint(own)) {
       replaced.set(el.id, el);
     }
@@ -108,12 +110,39 @@ export interface DeviceChanges {
 /** The winning change per item: newest time, then highest device id, so all devices agree. */
 export type WinningChange = ItemChange & { device: string };
 
+/** Time of an entry for ink that was on the page before anybody recorded changes: everything else beats it. */
+const SEED_TIME = 0;
+
+function savedAt(v: ItemChange["v"]): number {
+  return v && "updatedAt" in v && typeof v.updatedAt === "number" ? v.updatedAt : 0;
+}
+
+/**
+ * Puts what is on the page but in no device's log into this device's log. Without it, ink from before
+ * collaboration was switched on is only in the page file, which an older copy from a device that had
+ * not synced yet can replace.
+ */
+export function seedChanges(page: PageData, base: PageBaseline, winners: Map<string, WinningChange>, log: DeviceChanges): boolean {
+  let changed = false;
+  const visit = (item: Stroke | PageElement, kind: ItemChange["kind"]): void => {
+    if (log.items[item.id] || base.items.get(item.id) !== fingerprint(item)) return; // Unsaved edits are recorded on saving
+    const win = winners.get(item.id);
+    if (win && (win.t !== SEED_TIME || savedAt(win.v) >= savedAt(item as PageElement))) return;
+    log.items[item.id] = { t: SEED_TIME, kind, v: JSON.parse(JSON.stringify(item)) as Stroke | PageElement };
+    changed = true;
+  };
+  for (const s of page.strokes) visit(s, "stroke");
+  for (const e of page.elements) visit(e, "element");
+  return changed;
+}
+
 export function winningChanges(all: readonly DeviceChanges[]): Map<string, WinningChange> {
   const best = new Map<string, WinningChange>();
   for (const log of all) {
     for (const [id, change] of Object.entries(log.items)) {
       const cur = best.get(id);
-      if (!cur || change.t > cur.t || (change.t === cur.t && log.device > cur.device)) {
+      const later = cur && (change.t - cur.t || (change.t === SEED_TIME ? savedAt(change.v) - savedAt(cur.v) : 0));
+      if (!cur || later! > 0 || (later === 0 && log.device > cur.device)) {
         best.set(id, { ...change, device: log.device });
       }
     }
@@ -130,7 +159,7 @@ export function applyChanges(
   page: PageData,
   changes: Map<string, WinningChange>,
   base: PageBaseline,
-  /** Skip changes this device made itself (they are already on the page) */
+  /** Skip what this device added or edited itself (it is already on the page), but not what it deleted */
   skipDevice?: string,
 ): boolean {
   let changed = false;
@@ -140,9 +169,12 @@ export function applyChanges(
     for (const item of list) {
       have.add(item.id);
       const win = changes.get(item.id);
-      const applies = win && win.device !== skipDevice && (win.v === null || win.kind === kind);
+      // An old copy of the page file may have brought back what was deleted here
+      const applies = win && (win.v === null || (win.device !== skipDevice && win.kind === kind));
       const now = applies ? fingerprint(item) : "";
-      if (!win || !applies || base.items.get(item.id) !== now) {
+      // From before changes were recorded: this page may have a newer version
+      const older = win?.t === SEED_TIME && savedAt(win.v) <= savedAt(item as unknown as PageElement);
+      if (!win || !applies || older || base.items.get(item.id) !== now) {
         out.push(item);
       } else if (win.v === null) {
         base.items.delete(item.id);
@@ -186,9 +218,8 @@ export function applyChanges(
   return changed;
 }
 
-/** Records what changed on `page` since the baseline into this device's own change log. */
-export function recordChanges(page: PageData, base: PageBaseline, log: DeviceChanges, newest: number): boolean {
-  const t = Math.max(Date.now(), newest + 1);
+/** Records what changed on `page` since the baseline into this device's own change log, as done at `t`. */
+export function recordChanges(page: PageData, base: PageBaseline, log: DeviceChanges, t: number): boolean {
   let changed = false;
   const seen = new Set<string>();
   const visit = (item: Stroke | PageElement, kind: ItemChange["kind"]): void => {

@@ -61,8 +61,9 @@ function tokenize(raw: string): Token[] {
     }
 
     if (/[a-zA-Z_]/.test(ch)) {
-      let end = i;
-      while (end < s.length && /[a-zA-Z0-9_]/.test(s[end])) end++;
+      // "sin30" is the sine of 30: digits belong to a name only in log2( and log10(
+      let end = i + (/^(?:log10|log2)(?=\s*\()/i.exec(s.slice(i))?.[0].length ?? 0);
+      if (end === i) while (end < s.length && /[a-zA-Z_]/.test(s[end])) end++;
       tokens.push({ type: "id", value: s.slice(i, end).toLowerCase() });
       i = end;
       continue;
@@ -102,7 +103,7 @@ function tokenize(raw: string): Token[] {
         prev.type === "rparen" ||
         (prev.type === "op" && prev.value === "!") ||
         (prev.type === "id" && (prev.value === "pi" || prev.value === "e" || prev.value === "ans" || prev.value === "x"));
-      const curStartsAtom = cur.type === "lparen" || cur.type === "id" || cur.type === "num";
+      const curStartsAtom = cur.type === "lparen" || (cur.type === "id" && cur.value !== "mod") || cur.type === "num";
       if (prevEndsAtom && curStartsAtom) {
         out.push({ type: "op", value: "*" });
       }
@@ -139,36 +140,9 @@ export function evaluateExpression(expr: string, ctx: CalcContext): number {
   const trimmed = expr.trim();
   if (!trimmed) return 0;
 
-  // Support numerical calculus helpers: deriv(expr, x0) and integ(expr, a, b)
-  const derivMatch = /^deriv\((.+),([^,]+)\)$/i.exec(trimmed);
-  if (derivMatch) {
-    const fnBody = derivMatch[1];
-    const x0 = evaluateExpression(derivMatch[2], ctx);
-    const h = 1e-5;
-    const fPlus = evaluateExpression(fnBody, { ...ctx, x: x0 + h });
-    const fMinus = evaluateExpression(fnBody, { ...ctx, x: x0 - h });
-    return (fPlus - fMinus) / (2 * h);
-  }
-
-  const integMatch = /^integ\((.+),([^,]+),([^,]+)\)$/i.exec(trimmed);
-  if (integMatch) {
-    const fnBody = integMatch[1];
-    const a = evaluateExpression(integMatch[2], ctx);
-    const b = evaluateExpression(integMatch[3], ctx);
-    const n = 200; // Composite Simpson's rule (even n)
-    const h = (b - a) / n;
-    let sum =
-      evaluateExpression(fnBody, { ...ctx, x: a }) +
-      evaluateExpression(fnBody, { ...ctx, x: b });
-    for (let i = 1; i < n; i++) {
-      const xi = a + i * h;
-      sum += (i % 2 === 0 ? 2 : 4) * evaluateExpression(fnBody, { ...ctx, x: xi });
-    }
-    return (h / 3) * sum;
-  }
-
   const tokens = tokenize(trimmed);
   let pos = 0;
+  let x = ctx.x;
 
   const peek = (): Token | undefined => tokens[pos];
   const consume = (): Token => tokens[pos++];
@@ -251,6 +225,7 @@ export function evaluateExpression(expr: string, ctx: CalcContext): number {
       case "ln": return Math.log(a);
       case "log": return args.length >= 2 ? Math.log(args[1]) / Math.log(a) : Math.log10(a);
       case "log2": return Math.log2(a);
+      case "log10": return Math.log10(a);
       case "exp": return Math.exp(a);
       case "nroot": return args.length >= 2 ? Math.pow(args[1], 1 / a) : Math.sqrt(a);
       case "floor": return Math.floor(a);
@@ -283,7 +258,12 @@ export function evaluateExpression(expr: string, ctx: CalcContext): number {
       if (name === "pi") return Math.PI;
       if (name === "e") return Math.E;
       if (name === "ans") return ctx.ans;
-      if (name === "x") return ctx.x ?? 0;
+      if (name === "x") return x ?? 0;
+
+      if ((name === "deriv" || name === "integ") && peek()?.type === "lparen") {
+        consume();
+        return calculus(name);
+      }
 
       if (peek()?.type === "lparen") {
         consume();
@@ -304,6 +284,48 @@ export function evaluateExpression(expr: string, ctx: CalcContext): number {
     }
 
     throw new Error("Syntax error");
+  };
+
+  /** deriv(f, x0) and integ(f, a, b): f is skipped over here and parsed again for every x. */
+  const calculus = (name: "deriv" | "integ"): number => {
+    const body = pos;
+    // The comma that ends f; commas inside f's own brackets belong to it
+    for (let depth = 0; ; pos++) {
+      const t = peek();
+      if (!t || depth < 0) throw new Error("Syntax error");
+      if (t.type === "lparen") depth++;
+      else if (t.type === "rparen") depth--;
+      else if (t.type === "comma" && depth === 0) break;
+    }
+    const args: number[] = [];
+    while (peek()?.type === "comma") {
+      consume();
+      args.push(parseAddSub());
+    }
+    if (args.length !== (name === "deriv" ? 1 : 2)) throw new Error("Syntax error");
+    if (peek()?.type === "rparen") consume();
+    const end = pos;
+    const f = (at: number): number => {
+      const outer = x;
+      pos = body;
+      x = at;
+      const value = parseAddSub();
+      if (peek()?.type !== "comma") throw new Error("Syntax error");
+      pos = end;
+      x = outer;
+      return value;
+    };
+
+    const [a, b] = args;
+    if (name === "deriv") {
+      const h = 1e-5;
+      return (f(a + h) - f(a - h)) / (2 * h);
+    }
+    const n = 200; // Composite Simpson's rule (even n)
+    const h = (b - a) / n;
+    let sum = f(a) + f(b);
+    for (let i = 1; i < n; i++) sum += (i % 2 === 0 ? 2 : 4) * f(a + i * h);
+    return (h / 3) * sum;
   };
 
   const result = parseAddSub();
@@ -342,6 +364,57 @@ export function formatCalcResult(val: number, asFraction = false): string {
     return val.toExponential(6).replace(/\.?0+e/, "e");
   }
   return String(Number(val.toPrecision(10)));
+}
+
+/** Where the bracket opened at `at` ends (the end of the text while it is still open). */
+function groupEnd(s: string, at: number): number {
+  let depth = 0;
+  for (let i = at; i < s.length; i++) {
+    if (s[i] === "(") depth++;
+    else if (s[i] === ")" && --depth === 0) return i + 1;
+  }
+  return s.length;
+}
+
+/** Length of the exponent that starts `s`, read the way the calculator reads it. */
+function exponentLength(s: string): number {
+  let i = /^[\s+\-−]*/.exec(s)![0].length;
+  const number = /^(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?/;
+  const digits = number.exec(s.slice(i));
+  const name = /^(?:log10(?=\()|log2(?=\()|[a-zA-Z]+|π|√)/.exec(s.slice(i));
+  if (digits) i += digits[0].length;
+  else if (name) {
+    i += name[0].length;
+    // "sin30" takes its number with it; a constant does not
+    if (!/^(?:pi|π|e|x|ans)$/i.test(name[0])) i += number.exec(s.slice(i))?.[0].length ?? 0;
+    if (s[i] === "(") i = groupEnd(s, i);
+  } else if (s[i] === "(") i = groupEnd(s, i);
+  else return 0;
+  while (s[i] === "!") i++;
+  if (s[i] === "^") i += 1 + exponentLength(s.slice(i + 1));
+  return i;
+}
+
+/**
+ * A calculator expression written as LaTeX: there "^" raises one character only, so every
+ * exponent gets braces ("2^10" would otherwise read as 2¹0).
+ */
+export function calculatorToLatex(expr: string): string {
+  let out = "";
+  for (let i = 0; i < expr.length; ) {
+    const length = expr[i] === "^" ? exponentLength(expr.slice(i + 1)) : 0;
+    if (!length) {
+      out += expr[i++];
+      continue;
+    }
+    let exponent = expr.slice(i + 1, i + 1 + length).trim();
+    if (exponent.startsWith("(") && exponent.endsWith(")") && groupEnd(exponent, 0) === exponent.length) {
+      exponent = exponent.slice(1, -1);
+    }
+    out += `^{${calculatorToLatex(exponent)}}`;
+    i += 1 + length;
+  }
+  return out;
 }
 
 /**

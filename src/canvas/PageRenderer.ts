@@ -68,6 +68,11 @@ export interface RenderOverlayState {
   hidePageHeader?: boolean;
 }
 
+/** A picture that failed to load counts as "complete" too, but drawing it would stop the whole page. */
+function isDrawable(img: HTMLImageElement | undefined): img is HTMLImageElement {
+  return img !== undefined && img.complete && img.naturalWidth > 0;
+}
+
 /**
  * High-craft layered Canvas2D Page Renderer with spatial culling for 10,000+ strokes.
  */
@@ -318,7 +323,7 @@ export class PageRenderer {
       case "image": {
         const img = imageCache?.get(el.src);
         ctx.globalAlpha = el.opacity ?? 1;
-        if (img && img.complete) {
+        if (isDrawable(img)) {
           ctx.drawImage(img, el.x, el.y, el.width, el.height);
         } else {
           ctx.fillStyle = "rgba(148, 163, 184, 0.2)";
@@ -334,7 +339,7 @@ export class PageRenderer {
       }
       case "sticker": {
         const img = imageCache?.get(`sticker:${el.id}`);
-        if (img && img.complete) {
+        if (isDrawable(img)) {
           ctx.drawImage(img, el.x, el.y, el.width, el.height);
         } else {
           ctx.strokeStyle = "#6366f1";
@@ -434,13 +439,17 @@ export class PageRenderer {
     if (hasFill) ctx.fill();
     ctx.stroke();
 
-    if (el.label) {
-      ctx.fillStyle = el.strokeColor;
-      ctx.font = "500 12px sans-serif";
-      ctx.textAlign = "center";
-      ctx.textBaseline = "middle";
-      ctx.fillText(el.label, el.x + el.width * 0.5, el.y + el.height * 0.5);
-    }
+    this.renderShapeLabel(ctx, el);
+  }
+
+  /** The text inside a shape; the PDF exporter draws it by itself when the PDF fonts cannot write it. */
+  renderShapeLabel(ctx: CanvasRenderingContext2D, el: ShapeElement): void {
+    if (!el.label) return;
+    ctx.fillStyle = el.strokeColor;
+    ctx.font = "500 12px sans-serif";
+    ctx.textAlign = "center";
+    ctx.textBaseline = "middle";
+    ctx.fillText(el.label, el.x + el.width * 0.5, el.y + el.height * 0.5);
   }
 
   private renderText(ctx: CanvasRenderingContext2D, el: TextElement): void {
@@ -578,11 +587,21 @@ export class PageRenderer {
       }
     } else if (el.pattern === "stars") {
       ctx.fillStyle = "rgba(255,255,255,0.55)";
-      ctx.font = "10px sans-serif";
-      ctx.textAlign = "center";
-      ctx.textBaseline = "middle";
+      // A drawn star rather than the ✦ character, which many fonts (and every PDF font) lack
+      const cy = el.y + el.height * 0.5;
+      const [tip, waist] = [4.6, 1.3];
       for (let x = el.x + 10; x < el.x + el.width - 6; x += 16) {
-        ctx.fillText("✦", x, el.y + el.height * 0.5);
+        ctx.beginPath();
+        ctx.moveTo(x, cy - tip);
+        ctx.lineTo(x + waist, cy - waist);
+        ctx.lineTo(x + tip, cy);
+        ctx.lineTo(x + waist, cy + waist);
+        ctx.lineTo(x, cy + tip);
+        ctx.lineTo(x - waist, cy + waist);
+        ctx.lineTo(x - tip, cy);
+        ctx.lineTo(x - waist, cy - waist);
+        ctx.closePath();
+        ctx.fill();
       }
     }
 

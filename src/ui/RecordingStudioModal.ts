@@ -77,6 +77,9 @@ export class RecordingStudioModal extends Modal {
   onOpen(): void {
     this.closed = false;
     this.started = false;
+    this.micMonitor.onInputEnded = () => {
+      if (!this.closed) this.micStatusEl?.setText("Microphone disconnected. Reconnect it and press Refresh.");
+    };
     this.renderShell();
     void this.loadDevicesAndStartPreview(true);
   }
@@ -505,7 +508,8 @@ export class RecordingPreviewModal extends Modal {
       text: this.payload.kind === "video" ? "Lecture Video Preview" : "Audio Recording Preview",
     });
 
-    const blob = new Blob([this.payload.bytes.slice().buffer], {
+    // The Blob takes its own copy, so no second one is made here
+    const blob = new Blob([this.payload.bytes as Uint8Array<ArrayBuffer>], {
       type: this.payload.mimeType || (this.payload.kind === "video" ? "video/webm" : "audio/webm"),
     });
     this.objectUrl = URL.createObjectURL(blob);

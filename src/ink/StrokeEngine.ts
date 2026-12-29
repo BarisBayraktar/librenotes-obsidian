@@ -13,7 +13,10 @@ import type {
 } from "../types/ink";
 import { PressureCurve } from "./PressureCurve";
 import { generateId } from "../utils/id";
-import { clamp, computeBBox, dist, lerp, simplifyStrokePoints } from "../utils/math";
+import { clamp, computeBBox, densifyStrokePoints, dist, lerp, simplifyStrokePoints } from "../utils/math";
+
+/** Longest segment (pt) a stroke is drawn with; short enough that curve smoothing cannot cut corners. */
+export const DRAW_MAX_GAP_PT = 3;
 
 export interface StrokeOutline {
   /** Closed polygon vertices suitable for Canvas2D fill(), SVG <path>, and PDF vector export */
@@ -205,7 +208,7 @@ export class StrokeEngine {
    * Used by BrushEngine (Canvas2D), SvgExporter, and PdfExporter for 100% consistent vector ink!
    */
   buildStrokeOutline(stroke: Stroke): StrokeOutline {
-    const pts = stroke.points;
+    const pts = densifyStrokePoints(stroke.points, DRAW_MAX_GAP_PT);
     const n = pts.length;
     if (n === 0) return { polygon: [], radii: [] };
 
@@ -286,6 +289,8 @@ export class StrokeEngine {
     }
 
     const polygon = [...leftSide, ...endCap, ...rightSide.reverse(), ...startCap];
-    return { polygon, radii };
+    if (pts === stroke.points) return { polygon, radii };
+    const stored = new Set(stroke.points);
+    return { polygon, radii: radii.filter((_, i) => stored.has(pts[i])) };
   }
 }

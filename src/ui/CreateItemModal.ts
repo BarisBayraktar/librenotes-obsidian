@@ -28,6 +28,7 @@ import type {
 import type { FolderIconId, FolderPattern } from "../types/settings";
 import { PAPER_PALETTES, renderPageTemplate, TEMPLATE_CATALOG } from "../templates/TemplateRenderer";
 import { COVER_CATALOG, generateCoverSvg, getCoverCatalogItem, shadeHex, type CoverCategory } from "./CoverArt";
+import { clipTitle } from "./SciFiCoverArt";
 import { appendFolderIcon, appendIcon, FOLDER_ICON_OPTIONS } from "./Icons";
 import { ArchiveImporter } from "../import/ArchiveImporter";
 import { PdfImporter } from "../pdf/PdfImporter";
@@ -188,6 +189,12 @@ function mountSvg(container: HTMLElement, svgMarkup: string): void {
   if (node && node.nodeName.toLowerCase() === "svg") container.appendChild(activeDocument.importNode(node, true));
 }
 
+/** The calendar day where the user is; `toISOString` gives the UTC one. */
+function localDate(d = new Date()): string {
+  const two = (n: number) => String(n).padStart(2, "0");
+  return `${d.getFullYear()}-${two(d.getMonth() + 1)}-${two(d.getDate())}`;
+}
+
 function templateLabel(kind: TemplateKind): string {
   return FEATURED_TEMPLATES.find((t) => t.kind === kind)?.label ?? TEMPLATE_CATALOG.find((t) => t.kind === kind)?.name ?? kind;
 }
@@ -236,7 +243,7 @@ export class CreateItemModal extends Modal {
   // Lecture
   private course = "";
   private topic = "";
-  private lectureDate = new Date().toISOString().slice(0, 10);
+  private lectureDate = localDate();
   private lectureNumber: number | undefined;
   private numberTouched = false;
   private folderTouched: boolean;
@@ -293,9 +300,9 @@ export class CreateItemModal extends Modal {
       .listFolders()
       .then((f) => {
         this.folders = f;
-        this.render();
+        this.rerenderAfterLoad();
       })
-      .catch(() => this.render());
+      .catch(() => this.rerenderAfterLoad());
     this.render();
   }
 
@@ -312,7 +319,7 @@ export class CreateItemModal extends Modal {
     } catch {
       this.courses = [];
     }
-    if (this.tab === "lecture") this.render();
+    if (this.tab === "lecture") this.rerenderAfterLoad();
   }
 
   private get coversDir(): string {
@@ -363,7 +370,7 @@ export class CreateItemModal extends Modal {
     } catch {
       // No library yet, or unreadable: the section just stays empty
     }
-    if (this.tab !== "folder") this.render();
+    if (this.tab !== "folder") this.rerenderAfterLoad();
   }
 
   private async addMyCovers(files: File[]): Promise<void> {
@@ -400,6 +407,28 @@ export class CreateItemModal extends Modal {
   }
 
   // ─── Layout ──────────────────────────────────────────────────────────────
+
+  /**
+   * Renders again when something has loaded, without taking the field someone is typing in (which
+   * closes a tablet's keyboard). With no field in use, the usual one gets the focus.
+   */
+  private rerenderAfterLoad(): void {
+    const fields = () => Array.from(this.contentEl.querySelectorAll<HTMLInputElement>("input, textarea"));
+    const active = this.contentEl.ownerDocument?.activeElement as HTMLInputElement | null;
+    const at = active ? fields().indexOf(active) : -1;
+    if (!active || at < 0) {
+      this.nameFocusedForTab = null;
+      this.lectureFocused = false;
+      this.render();
+      return;
+    }
+    const { selectionStart, selectionEnd } = active;
+    this.render();
+    const next = fields()[at];
+    next?.focus();
+    // Number and date fields have no selection to put back
+    if (next && selectionStart !== null) next.setSelectionRange(selectionStart, selectionEnd);
+  }
 
   private render(): void {
     const { contentEl } = this;
@@ -794,7 +823,7 @@ export class CreateItemModal extends Modal {
     const cover = stage.createEl("button", { cls: "ln-nb-cover", attr: { type: "button", title: "Show the cover", "aria-label": "Show the cover" } });
     if (o.cover.style === "custom" && o.cover.customImageDataUrl) {
       cover.createEl("img", { cls: "ln-create-cover-img", attr: { src: o.cover.customImageDataUrl, alt: "" } });
-      cover.createDiv({ cls: "ln-create-cover-title", text: o.coverTitle.slice(0, 20) });
+      cover.createDiv({ cls: "ln-create-cover-title", text: clipTitle(o.coverTitle, 20) });
     } else {
       mountSvg(cover, generateCoverSvg(o.cover, o.coverTitle));
     }
@@ -1649,8 +1678,14 @@ export class CreateItemModal extends Modal {
       }
     }
 
+    // An imported deck is named after its file. Renaming moves its companion note along; changing
+    // only the title would leave that note behind and start a second one.
+    if (this.lectureFile && (this.lectureMode === "slides" || this.lectureMode === "instructor")) {
+      loaded.handle = await store.renameNotebook(loaded.handle, title);
+    }
     const meta = loaded.handle.metadata;
-    meta.title = title;
+    // A name that was taken got a number, which its companion note carries too
+    if (sanitizeFilename(meta.title) === sanitizeFilename(title)) meta.title = title;
     meta.tags = [...new Set([...(meta.tags ?? []), ...tags])];
     if (this.description.trim()) meta.description = this.description.trim().slice(0, 2000);
     const lectureCover = this.lectureCover();

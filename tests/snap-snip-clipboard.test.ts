@@ -147,8 +147,19 @@ describe("lasso on shapes", () => {
     const p = page();
     p.elements.push(shape({ rotation: Math.PI / 2 }), shape({ id: "a", shapeKind: "arrow", vertices: [{ x: 0, y: 0 }, { x: 100, y: 50 }] }));
     const svg = new SvgExporter().exportPageToSvg(p);
-    expect(svg).toContain('rotate(90.000 150 125)');
-    expect(svg.match(/<polyline/g)).toHaveLength(2);
+    // The transforms around the rectangle turn it a quarter about its middle (150, 125)
+    let [x, y] = [100, 100];
+    const before = svg.slice(0, svg.indexOf('d="M100 100 L200 100'));
+    const steps = [...before.matchAll(/<g transform="(translate|rotate)\(([^)]*)\)"/g)].reverse();
+    for (const [, kind, values] of steps) {
+      const [a, b] = values.split(" ").map(Number);
+      const r = (a * Math.PI) / 180;
+      [x, y] = kind === "translate" ? [x + a, y + b] : [x * Math.cos(r) - y * Math.sin(r), x * Math.sin(r) + y * Math.cos(r)];
+    }
+    expect([Math.round(x), Math.round(y)]).toEqual([175, 75]);
+    // The arrow runs to its tip, with both sides of the head starting there
+    expect(svg).toContain('d="M100 100 L200 150"');
+    expect(svg).toMatch(/d="M200 150 L[\d.]+ [\d.]+ M200 150 L[\d.]+ [\d.]+"/);
   });
 });
 

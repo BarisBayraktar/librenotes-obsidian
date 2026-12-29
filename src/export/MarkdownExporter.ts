@@ -7,7 +7,7 @@
 import type { FileSystemAdapter } from "../notebook/FileSystemAdapter";
 import type { HandwritingIndex, NotebookMetadata, PageData } from "../types/notebook";
 import { renderNotebookMarkdown } from "../notebook/MarkdownBridge";
-import { SvgExporter } from "./SvgExporter";
+import { loadSvgAssets, SvgExporter } from "./SvgExporter";
 import { joinVaultPath, sanitizeFilename } from "../utils/sanitize";
 
 export interface MarkdownExportResult {
@@ -29,25 +29,35 @@ export class MarkdownExporter {
     meta: NotebookMetadata,
     pages: readonly PageData[],
     index?: HandwritingIndex,
-    options?: { includeSvgPages?: boolean },
+    options?: {
+      includeSvgPages?: boolean;
+      /** The notebook's folder, for the pictures and PDF pages that the page renders show */
+      notebookDir?: string;
+      /** File name to export under, without extension; the title otherwise */
+      fileStem?: string;
+    },
   ): Promise<MarkdownExportResult> {
-    const safeTitle = sanitizeFilename(meta.title, "Notebook");
+    const notebookDir = options?.notebookDir;
+    const safeTitle = options?.fileStem ?? sanitizeFilename(meta.title, "Notebook");
     let md = renderNotebookMarkdown(meta, pages, index);
     const svgPaths: string[] = [];
 
     if (options?.includeSvgPages) {
-      const assetsDir = joinVaultPath(outputDir, `${safeTitle}-pages`);
+      // These characters would cut a [[link]] short
+      const assetsName = `${safeTitle.replace(/[#^[\]]/g, "_")}-pages`;
+      const assetsDir = joinVaultPath(outputDir, assetsName);
       await fs.mkdir(assetsDir);
       const embedLines: string[] = ["", "## Rendered Vector Pages", ""];
       for (const page of pages) {
         const svgName = `page-${String(page.pageNumber).padStart(3, "0")}.svg`;
         const svgPath = joinVaultPath(assetsDir, svgName);
+        const assets = notebookDir === undefined ? {} : await loadSvgAssets(fs, notebookDir, page);
         await fs.writeText(
           svgPath,
-          this.svgExporter.exportPageToSvg(page, { includeTemplate: true, cover: meta.cover }),
+          this.svgExporter.exportPageToSvg(page, { includeTemplate: true, cover: meta.cover, ...assets }),
         );
         svgPaths.push(svgPath);
-        embedLines.push(`### Page ${page.pageNumber}`, `![[${safeTitle}-pages/${svgName}]]`, "");
+        embedLines.push(`### Page ${page.pageNumber}`, `![[${assetsName}/${svgName}]]`, "");
       }
       md += "\n" + embedLines.join("\n");
     }

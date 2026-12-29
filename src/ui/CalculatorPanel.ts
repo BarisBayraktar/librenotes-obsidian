@@ -5,6 +5,7 @@
  */
 
 import {
+  calculatorToLatex,
   evaluateExpression,
   formatCalcResult,
   type AngleUnit,
@@ -23,6 +24,11 @@ export interface CalculatorPanelCallbacks {
   onInsertEquation: (latexOrExpr: string, answer: string) => void;
   onInsertAnswer: (answer: string) => void;
   onClose: () => void;
+}
+
+/** A result reused in the next expression: "-3" squared is 9 and "2/3" squared is 4/9. */
+function asOperand(text: string): string {
+  return /^-|\//.test(text) ? `(${text})` : text;
 }
 
 /**
@@ -68,7 +74,7 @@ export class CalculatorPanel {
     this.ans = res.value;
     this.history.unshift({ expr: this.expr, result: res.text, value: res.value });
     if (this.history.length > 30) this.history.pop();
-    this.expr = res.text;
+    this.expr = asOperand(res.text);
     this.render();
   }
 
@@ -192,7 +198,7 @@ export class CalculatorPanel {
       const text = this.expr.trim() || "0";
       const ans = cur.ok ? cur.text : "";
       if (cur.ok) this.ans = cur.value;
-      this.callbacks.onInsertEquation(text, ans);
+      this.callbacks.onInsertEquation(calculatorToLatex(text), ans);
     });
 
     const insertAnsBtn = insertRow.createEl("button", {
@@ -265,7 +271,8 @@ export class CalculatorPanel {
         addFn("|x|", () => this.appendToken("abs("));
         addFn("%", () => this.appendToken("/100"));
         addFn("n!", () => this.appendToken("!"));
-        addFn("EXP", () => this.appendToken("e"));
+        // "2e3" is one number, but after ")" an "e" would be Euler's number
+        addFn("EXP", () => this.appendToken(/[0-9.]$/.test(this.expr) ? "e" : "×10^"));
         addFn("logₐ", () => this.appendToken("log("));
       } else if (this.activeTab === "Trig") {
         addFn("sin", () => this.appendToken("sin("));
@@ -289,11 +296,11 @@ export class CalculatorPanel {
         addFn(",", () => this.appendToken(", "));
       } else if (this.activeTab === "Memory") {
         addFn("MC", () => { this.memory = 0; this.render(); });
-        addFn("MR", () => this.appendToken(String(this.memory)));
+        addFn("MR", () => this.appendToken(asOperand(String(this.memory))));
         addFn("M+", () => { if (evalState.ok) this.memory += evalState.value; this.render(); });
         addFn("M−", () => { if (evalState.ok) this.memory -= evalState.value; this.render(); });
         addFn("MS", () => { if (evalState.ok) this.memory = evalState.value; this.render(); });
-        addFn(`M=${formatCalcResult(this.memory)}`, () => this.appendToken(String(this.memory)));
+        addFn(`M=${formatCalcResult(this.memory)}`, () => this.appendToken(asOperand(String(this.memory))));
       }
     }
 

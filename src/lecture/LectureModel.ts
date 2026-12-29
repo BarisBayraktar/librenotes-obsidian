@@ -290,21 +290,30 @@ export function buildReviewText(info: LectureInfo, pageNumberOf: (pageId: string
 
 /**
  * Instructor reveal steps: strokes in writing order, a new step after a pause of more than
- * `pauseMs` or when the lasso group changes; strokes of one lasso group always reveal together.
+ * `pauseMs`. A lasso group is one step, at the point where its first stroke was written, even when
+ * other ink was written between its strokes.
  */
 export function groupRevealSteps(
   strokes: readonly { id: string; createdAt: number; groupId?: string }[],
   pauseMs = 1200,
 ): string[][] {
   const sorted = [...strokes].sort((a, b) => a.createdAt - b.createdAt);
-  const groups: string[][] = [];
+  const steps: string[][] = [];
+  const groupSteps = new Map<string, string[]>();
+  /** The stroke that opened or last extended the newest step */
   let last: (typeof sorted)[number] | null = null;
   for (const st of sorted) {
-    const sameLassoGroup = Boolean(last && st.groupId && st.groupId === last.groupId);
-    const newStep = !last || (!sameLassoGroup && (st.createdAt - last.createdAt > pauseMs || (last.groupId ?? "") !== (st.groupId ?? "")));
-    if (newStep) groups.push([]);
-    groups[groups.length - 1].push(st.id);
+    const grouped = st.groupId ? groupSteps.get(st.groupId) : undefined;
+    if (grouped) {
+      grouped.push(st.id);
+      continue;
+    }
+    if (!last || st.groupId || last.groupId || st.createdAt - last.createdAt > pauseMs) {
+      steps.push([]);
+      if (st.groupId) groupSteps.set(st.groupId, steps[steps.length - 1]);
+    }
+    steps[steps.length - 1].push(st.id);
     last = st;
   }
-  return groups;
+  return steps;
 }

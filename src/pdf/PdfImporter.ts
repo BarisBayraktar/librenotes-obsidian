@@ -16,6 +16,22 @@ function orientationOf(width: number, height: number): PageOrientation {
   return width > height ? "landscape" : "portrait";
 }
 
+/** Outline entries carry their file, so that with several PDFs in a notebook they jump into the right one. */
+export function outlineOfFile(nodes: readonly PdfOutlineNode[], pdfPath: string): PdfOutlineNode[] {
+  return nodes.map((node) => ({ ...node, pdfPath, children: outlineOfFile(node.children, pdfPath) }));
+}
+
+/** Whether the file has an /Encrypt entry, which is always written uncompressed. */
+function mentionsEncryption(bytes: Uint8Array): boolean {
+  const word = "/Encrypt";
+  for (let i = bytes.indexOf(0x2f); i >= 0; i = bytes.indexOf(0x2f, i + 1)) {
+    let n = 1;
+    while (n < word.length && bytes[i + n] === word.charCodeAt(n)) n++;
+    if (n === word.length) return true;
+  }
+  return false;
+}
+
 /** The visible part of a PDF page in PDF units, and how far viewers turn it clockwise. */
 export interface PdfViewBox {
   x: number;
@@ -68,6 +84,7 @@ interface PdfJsPageProxy {
 }
 
 interface PdfJsDocProxy {
+  numPages?: number;
   getPage: (n: number) => Promise<PdfJsPageProxy>;
   destroy?: () => Promise<void> | void;
 }
@@ -88,9 +105,26 @@ export class PdfImporter {
   private readonly maxCachedDocs = 4;
 
   async inspectPdf(pdfBytes: Uint8Array, fallbackTitle = "Imported PDF"): Promise<PdfInspectionResult> {
-    const doc = await PDFDocument.load(pdfBytes, { ignoreEncryption: true });
-    const rawPages = doc.getPages();
+    await this.assertOpensWithoutPassword(pdfBytes);
+    let doc: PDFDocument;
+    let rawPages: PDFPage[];
+    try {
+      doc = await PDFDocument.load(pdfBytes, { ignoreEncryption: true });
+      rawPages = doc.getPages();
+    } catch {
+      // Typically an encrypted file with compressed objects, which only PDF.js can open
+      const shown = await this.inspectWithPdfJs(pdfBytes, fallbackTitle);
+      if (shown) return shown;
+      throw new Error("This PDF could not be read. If it is protected, save an unprotected copy and import that.");
+    }
     const macros = extractPdfMacrosFromDocument(doc);
+    // pdf-lib cannot decrypt, so the text inside an encrypted file (titles, addresses) is gibberish
+    if (doc.isEncrypted) {
+      macros.outline = [];
+      for (const [page, links] of macros.linksByPage) {
+        macros.linksByPage.set(page, links.filter((l) => l.action.kind === "goto" || l.action.kind === "named"));
+      }
+    }
 
     const pages: PdfPageInfo[] = rawPages.map((p, idx) => {
       const { width, height } = p.getSize();
@@ -110,7 +144,7 @@ export class PdfImporter {
     });
 
     return {
-      title: doc.getTitle()?.trim() || fallbackTitle,
+      title: (doc.isEncrypted ? "" : doc.getTitle()?.trim()) || fallbackTitle,
       pageCount: pages.length,
       pages,
       outline: macros.outline,
@@ -158,7 +192,7 @@ export class PdfImporter {
     );
 
     if (info.outline.length > 0) {
-      loaded.handle.metadata.pdfOutline = info.outline;
+      loaded.handle.metadata.pdfOutline = outlineOfFile(info.outline, relPdfPath);
     }
 
     // Generate crisp first-page cover thumbnail so the PDF shows its own cover on the Library shelf
@@ -228,7 +262,7 @@ export class PdfImporter {
     const relPdfPath = await store.saveAttachment(handle.dirPath, filename, pdfBytes);
 
     if (info.outline.length > 0) {
-      handle.metadata.pdfOutline = [...(handle.metadata.pdfOutline ?? []), ...info.outline];
+      handle.metadata.pdfOutline = [...(handle.metadata.pdfOutline ?? []), ...outlineOfFile(info.outline, relPdfPath)];
     }
 
     const specs = info.pages.map((pi) => ({
@@ -245,6 +279,54 @@ export class PdfImporter {
     }));
 
     return store.addPagesBatch(handle, pages, specs, insertIndex);
+  }
+
+  /** Page sizes as PDF.js shows them; no links or table of contents. */
+  private async inspectWithPdfJs(pdfBytes: Uint8Array, title: string): Promise<PdfInspectionResult | null> {
+    const pdfjs = await this.resolvePdfJs();
+    if (!pdfjs) return null;
+    try {
+      const doc = await pdfjs.getDocument({ data: pdfBytes.slice() }).promise;
+      const pages: PdfPageInfo[] = [];
+      for (let pageNumber = 1; pageNumber <= (doc.numPages ?? 0); pageNumber++) {
+        const view = (await doc.getPage(pageNumber)).getViewport({ scale: 1 });
+        const width = Math.max(100, view.width);
+        const height = Math.max(100, view.height);
+        pages.push({ pageNumber, width, height, rotation: 0, viewWidth: width, viewHeight: height, links: [] });
+      }
+      await doc.destroy?.();
+      if (pages.length === 0) return null;
+      const macroStats = extractPdfMacrosFromDocument(await PDFDocument.create()).stats;
+      return { title, pageCount: pages.length, pages, outline: [], macroStats };
+    } catch {
+      return null;
+    }
+  }
+
+  /** A file that needs a password would import as empty pages: refuse it with the reason. */
+  private async assertOpensWithoutPassword(pdfBytes: Uint8Array): Promise<void> {
+    if (!mentionsEncryption(pdfBytes)) return;
+    const pdfjs = await this.resolvePdfJs();
+    if (!pdfjs) return;
+    try {
+      const doc = await pdfjs.getDocument({ data: pdfBytes.slice() }).promise;
+      await doc.destroy?.();
+    } catch (err) {
+      if ((err as { name?: string } | null)?.name === "PasswordException") {
+        throw new Error("This PDF is protected with a password. Save a copy without the password and import that.");
+      }
+    }
+  }
+
+  /** A page as a JPEG data URL, at twice its size (less for poster-sized pages); null if it cannot be drawn. */
+  async renderPdfPageToDataUrl(pdfBytes: Uint8Array, pageNumber: number, cacheKey: string): Promise<string | null> {
+    // A first small render tells the size, so that huge pages do not ask for a canvas that cannot exist
+    const probe = await this.renderPdfPageToCanvas(pdfBytes, pageNumber, 0.25, cacheKey);
+    if (!probe) return null;
+    const scale = Math.min(2, 0.25 * Math.sqrt(12e6 / (probe.width * probe.height)));
+    const canvas = await this.renderPdfPageToCanvas(pdfBytes, pageNumber, scale, cacheKey);
+    const url = canvas?.toDataURL("image/jpeg", 0.92);
+    return url?.startsWith("data:image/") ? url : null;
   }
 
   private async resolvePdfJs(): Promise<PdfJsLibGlobal | null> {

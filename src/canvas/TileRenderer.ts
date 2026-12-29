@@ -16,6 +16,7 @@ export class TileRenderer {
   private offscreen: HTMLCanvasElement | null = null;
   private cachedPageId: string | null = null;
   private cachedZoom = -1;
+  private cachedRotation = 0;
   private cachedOffsetX = -1;
   private cachedOffsetY = -1;
   private cachedWidth = -1;
@@ -56,6 +57,7 @@ export class TileRenderer {
       this.cachedPageId !== page.id ||
       this.cachedWidth !== pixelW ||
       this.cachedHeight !== pixelH ||
+      this.cachedRotation !== viewport.rotation ||
       Math.abs(this.cachedZoom - viewport.zoom) > 1e-4 ||
       Math.abs(this.cachedOffsetX - viewport.offsetX) > 0.25 ||
       Math.abs(this.cachedOffsetY - viewport.offsetY) > 0.25 ||
@@ -77,14 +79,7 @@ export class TileRenderer {
       if (octx) {
         octx.setTransform(1, 0, 0, 1, 0, 0);
         octx.clearRect(0, 0, pixelW, pixelH);
-        octx.setTransform(
-          viewport.zoom * dpr,
-          0,
-          0,
-          viewport.zoom * dpr,
-          viewport.offsetX * dpr,
-          viewport.offsetY * dpr,
-        );
+        octx.setTransform(...viewport.canvasTransform(dpr));
         const visibleBounds = viewport.getVisibleWorldBounds(canvasWidthCss, canvasHeightCss);
         this.pageRenderer.renderPage(octx, page, visibleBounds, {
           pdfBackgroundImage: overlay.pdfBackgroundImage,
@@ -100,6 +95,7 @@ export class TileRenderer {
       }
       this.cachedPageId = page.id;
       this.cachedZoom = viewport.zoom;
+      this.cachedRotation = viewport.rotation;
       this.cachedOffsetX = viewport.offsetX;
       this.cachedOffsetY = viewport.offsetY;
       this.cachedWidth = pixelW;
@@ -118,14 +114,7 @@ export class TileRenderer {
     }
 
     // Paint dynamic overlays (active stroke, selection box, lasso, ruler, hover ring)
-    targetCtx.setTransform(
-      viewport.zoom * dpr,
-      0,
-      0,
-      viewport.zoom * dpr,
-      viewport.offsetX * dpr,
-      viewport.offsetY * dpr,
-    );
+    targetCtx.setTransform(...viewport.canvasTransform(dpr));
 
     if (
       overlay.activeStroke ||
@@ -170,7 +159,8 @@ export class TileRenderer {
     this.pageRenderer.renderPage(
       ctx,
       emptyPage,
-      { minX: -1e6, minY: -1e6, maxX: 1e6, maxY: 1e6 },
+      // Only used to look for strokes, and this page has none: a big box means looking through millions of cells
+      { minX: 0, minY: 0, maxX: 1, maxY: 1 },
       {
         activeStroke: overlay.activeStroke,
         draftTape: overlay.draftTape,

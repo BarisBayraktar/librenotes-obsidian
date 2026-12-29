@@ -25,7 +25,7 @@ import type { PageElement } from "../types/elements";
 import { computeChecksum } from "../utils/checksum";
 import { generateId } from "../utils/id";
 import { computeBBox } from "../utils/math";
-import { sanitizeHexColor, sanitizeLinkUri } from "../utils/sanitize";
+import { isPlainName, sanitizeHexColor, sanitizeLinkUri, withoutTraversal } from "../utils/sanitize";
 
 export interface ParseResult<T> {
   data: T;
@@ -196,6 +196,12 @@ function sanitizeElements(rawElements: unknown, warnings: string[]): PageElement
     if ("opacity" in el) el.opacity = Math.max(0, Math.min(1, asFiniteNumber(el.opacity, 1)));
     if ("strokeWidth" in el) el.strokeWidth = Math.max(0, Math.min(200, asFiniteNumber(el.strokeWidth, 2)));
     if ("effect" in el && !(typeof el.effect === "string" && INK_EFFECT_IDS.has(el.effect))) delete el.effect;
+    // Text everywhere that code reads as text: files can be edited by hand or come from elsewhere
+    for (const key of ELEMENT_TEXTS[item.type] ?? []) el[key] = typeof el[key] === "string" ? el[key] : "";
+    for (const key of ["latex", "label", "alias", "title", "alt", "note", "groupId", "by", "svgData", "tintColor"]) {
+      if (key in el && typeof el[key] !== "string") delete el[key];
+    }
+    if (item.type === "image") el.src = withoutTraversal(el.src as string);
     if (item.type === "pdf-annotation") {
       el.rects = (Array.isArray(item.rects) ? item.rects : []).filter(isRecord).map((r) => ({
         minX: asFiniteNumber(r.minX, 0),
@@ -208,6 +214,14 @@ function sanitizeElements(rawElements: unknown, warnings: string[]): PageElement
   }
   return valid;
 }
+
+/** Text fields each element type cannot do without */
+const ELEMENT_TEXTS: Record<string, readonly string[]> = {
+  text: ["content"],
+  image: ["src"],
+  "sticky-note": ["content"],
+  wikilink: ["target"],
+};
 
 const VALID_PDF_NAMED_ACTIONS = new Set<PdfNamedAction>([
   "NextPage",
@@ -297,6 +311,7 @@ function sanitizePdfOutline(rawOutline: unknown, depth = 0): PdfOutlineNode[] | 
       id: typeof item.id === "string" && item.id ? item.id : generateId("out"),
       title: item.title.trim(),
       pdfPageNumber: pageNum,
+      ...(typeof item.pdfPath === "string" && item.pdfPath ? { pdfPath: withoutTraversal(item.pdfPath) } : {}),
       action,
       children: sanitizePdfOutline(item.children, depth + 1) ?? [],
     });
@@ -419,7 +434,7 @@ export function parsePageData(
         : undefined,
     customBackgroundPath:
       typeof rawTemplate.customBackgroundPath === "string"
-        ? rawTemplate.customBackgroundPath
+        ? withoutTraversal(rawTemplate.customBackgroundPath)
         : undefined,
   };
 
@@ -427,7 +442,7 @@ export function parsePageData(
   const page: PageData = {
     formatVersion: FORMAT_VERSION,
     id:
-      typeof record.id === "string" && record.id.length > 0
+      typeof record.id === "string" && isPlainName(record.id)
         ? record.id
         : fallbackMeta?.id ?? generateId("pg"),
     pageNumber: Math.max(
@@ -450,7 +465,7 @@ export function parsePageData(
 
   if (isRecord(record.pdfBackground) && typeof record.pdfBackground.pdfPath === "string") {
     page.pdfBackground = {
-      pdfPath: record.pdfBackground.pdfPath,
+      pdfPath: withoutTraversal(record.pdfBackground.pdfPath),
       pdfPageNumber: Math.max(1, Math.floor(asFiniteNumber(record.pdfBackground.pdfPageNumber, 1))),
       rotation: asFiniteNumber(record.pdfBackground.rotation, 0),
     };
@@ -535,6 +550,16 @@ function salvageTruncatedPageJson(rawText: string, warnings: string[]): Record<s
   return { strokes: salvagedStrokes, elements: [] };
 }
 
+function sanitizePageRemovals(raw: Record<string, unknown>): NonNullable<NotebookMetadata["pageRemovals"]> {
+  const out: NonNullable<NotebookMetadata["pageRemovals"]> = {};
+  for (const [id, entry] of Object.entries(raw)) {
+    if (!isRecord(entry) || typeof entry.t !== "number" || !Number.isFinite(entry.t)) continue;
+    // A device whose clock is far ahead must not win forever
+    out[id] = { t: Math.min(entry.t, Date.now() + 86_400_000), gone: entry.gone === true };
+  }
+  return out;
+}
+
 /**
  * Validates and migrates notebook.json / NotebookMetadata.
  */
@@ -581,7 +606,7 @@ export function parseNotebookMetadata(
           ? sanitizeHexColor(rawCover.customSpineColor, "#0f172a")
           : undefined,
       customImagePath:
-        typeof rawCover.customImagePath === "string" ? rawCover.customImagePath : undefined,
+        typeof rawCover.customImagePath === "string" ? withoutTraversal(rawCover.customImagePath) : undefined,
       customImageDataUrl:
         typeof rawCover.customImageDataUrl === "string" &&
         rawCover.customImageDataUrl.startsWith("data:image/")
@@ -612,7 +637,7 @@ export function parseNotebookMetadata(
       lineSpacingPt: Math.max(8, Math.min(200, asFiniteNumber(rawTemplate.lineSpacingPt, 24))),
       marginLeftPt: asFiniteNumber(rawTemplate.marginLeftPt, 64),
       ...(typeof rawTemplate.customBackgroundPath === "string"
-        ? { customBackgroundPath: rawTemplate.customBackgroundPath }
+        ? { customBackgroundPath: withoutTraversal(rawTemplate.customBackgroundPath) }
         : {}),
     },
     tags: Array.isArray(rec.tags)
@@ -621,18 +646,19 @@ export function parseNotebookMetadata(
     isFavorite: Boolean(rec.isFavorite),
     isArchived: Boolean(rec.isArchived),
     pageOrder: Array.isArray(rec.pageOrder)
-      ? rec.pageOrder.filter((id): id is string => typeof id === "string")
+      ? [...new Set(rec.pageOrder.filter((id): id is string => typeof id === "string" && isPlainName(id)))]
       : [],
     pageFiles: isRecord(rec.pageFiles)
       ? Object.fromEntries(
           Object.entries(rec.pageFiles).filter(
-            (entry): entry is [string, string] => typeof entry[1] === "string",
+            (entry): entry is [string, string] => typeof entry[1] === "string" && isPlainName(entry[1]),
           ),
         )
       : {},
-    audioRecordings: Array.isArray(rec.audioRecordings)
-      ? (rec.audioRecordings as NotebookMetadata["audioRecordings"])
-      : [],
+    ...(isRecord(rec.pageRemovals) ? { pageRemovals: sanitizePageRemovals(rec.pageRemovals) } : {}),
+    audioRecordings: (Array.isArray(rec.audioRecordings) ? rec.audioRecordings : [])
+      .filter((r): r is Record<string, unknown> => isRecord(r) && typeof r.id === "string" && typeof r.filePath === "string")
+      .map((r) => ({ ...r, filePath: withoutTraversal(r.filePath as string) }) as unknown as NotebookMetadata["audioRecordings"][number]),
     ...(sanitizePdfOutline(rec.pdfOutline) ? { pdfOutline: sanitizePdfOutline(rec.pdfOutline) } : {}),
     createdAt: asFiniteNumber(rec.createdAt, now),
     updatedAt: asFiniteNumber(rec.updatedAt, now),

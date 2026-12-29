@@ -84,7 +84,13 @@ export class VersionHistoryManager {
     try {
       const raw = await this.fs.readText(mPath);
       const list: unknown = JSON.parse(raw);
-      return Array.isArray(list) ? (list as PageVersionSnapshot[]) : [];
+      if (!Array.isArray(list)) return [];
+      // The notebook may have been renamed or moved since: the files are always next to this list
+      const dir = this.pageHistoryDir(notebookDir, pageId);
+      return (list as PageVersionSnapshot[]).flatMap((entry) => {
+        const name = typeof entry?.snapshotPath === "string" ? entry.snapshotPath.split("/").pop() ?? "" : "";
+        return name.endsWith(".ink") ? [{ ...entry, snapshotPath: joinVaultPath(dir, name) }] : [];
+      });
     } catch {
       return [];
     }

@@ -19,7 +19,8 @@ import { generateId } from "../utils/id";
 import { joinVaultPath } from "../utils/sanitize";
 
 export interface SlideRenderer {
-  renderPdfPageToCanvas(pdfBytes: Uint8Array, pageNumber: number, scale?: number): Promise<HTMLCanvasElement | null>;
+  renderPdfPageToCanvas(pdfBytes: Uint8Array, pageNumber: number, scale?: number, cacheKey?: string): Promise<HTMLCanvasElement | null>;
+  clearCache?(): void;
 }
 
 export async function applySlideLayout(
@@ -31,7 +32,13 @@ export async function applySlideLayout(
   pdf: SlideRenderer,
 ): Promise<void> {
   if (layout === "interleaved") await interleaveNotesPages(store, loaded, paper);
-  else if (layout === "side") await sideBySide(store, fs, loaded, paper, pdf);
+  else if (layout === "side") {
+    try {
+      await sideBySide(store, fs, loaded, paper, pdf);
+    } finally {
+      pdf.clearCache?.();
+    }
+  }
   if (layout !== "annotate") {
     loaded.handle.metadata.defaultTemplate = { ...paper };
     await store.saveMetadata(loaded.handle.dirPath, loaded.handle.metadata);
@@ -81,7 +88,8 @@ async function sideBySide(
         bytes = await fs.readBinary(joinVaultPath(dir, ref.pdfPath));
         pdfBytes.set(ref.pdfPath, bytes);
       }
-      const canvas = await pdf.renderPdfPageToCanvas(bytes, ref.pdfPageNumber, Math.min(3, 1600 / Math.max(1, w)));
+      // The key reuses one opened document; without it each slide would open (and keep) another
+      const canvas = await pdf.renderPdfPageToCanvas(bytes, ref.pdfPageNumber, Math.min(3, 1600 / Math.max(1, w)), ref.pdfPath);
       const png = canvas ? await new Promise<Blob | null>((resolve) => canvas.toBlob(resolve, "image/png")) : null;
       if (png) {
         const rel = await store.saveAttachment(dir, `slide-${String(n).padStart(3, "0")}.png`, new Uint8Array(await png.arrayBuffer()));

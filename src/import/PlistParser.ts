@@ -72,7 +72,8 @@ function decodeBase64(text: string): Uint8Array {
 }
 
 export function parseXmlPlist(xml: string): PlistValue {
-  const tokenRe = /<(\/?)([a-zA-Z]+)(\s[^>]*)?(\/?)>|([^<]+)/g;
+  // Attributes stop at the next "<": a tag that never closes must not scan the rest of the file
+  const tokenRe = /<(\/?)([a-zA-Z]+)(\s[^<>]*)?(\/?)>|([^<]+)/g;
   type Frame = { kind: "dict"; obj: { [k: string]: PlistValue }; key: string | null } | { kind: "array"; arr: PlistValue[] };
   const stack: Frame[] = [];
   let root: PlistValue | undefined;

@@ -48,8 +48,10 @@ export class SpeechTranscriber {
     const blob = new Blob([audioBytes.slice().buffer], { type: mimeType || "audio/webm" });
     form.append("file", blob, "recording.webm");
     form.append("response_format", "verbose_json");
-    if (settings.language) {
-      form.append("language", settings.language);
+    // "" and "auto" leave the choice to the server
+    const language = (settings.language ?? "").trim();
+    if (language && language.toLowerCase() !== "auto") {
+      form.append("language", language);
     }
 
     const res = await fetcher(settings.localEndpointUrl, {

@@ -1258,6 +1258,8 @@
   flex-direction: column;
   gap: 8px;
   padding: 8px 6px;
+  box-sizing: border-box;
+  max-height: calc(100% - 16px);
   border-radius: 999px;
   background: rgba(20, 24, 32, 0.86);
   backdrop-filter: blur(8px);
@@ -1340,6 +1342,16 @@
 .ln-modal button.ln-ghost-icon-btn:hover {
   background: var(--background-modifier-hover);
   background-color: var(--background-modifier-hover);
+}
+
+/* The reset above outranks the plain .is-active rules, so the selected tool is restated here.
+ * The highlighter keeps its own yellow state. */
+.ln-canvas-root button.ln-tool-btn.is-active:not(.ln-highlighter-btn),
+.ln-canvas-root button.ln-icon-btn.is-active {
+  background: var(--background-primary);
+  background-color: var(--background-primary);
+  border-color: var(--interactive-accent);
+  box-shadow: 0 2px 6px rgba(0, 0, 0, 0.12);
 }
 
 .ln-library-root button.ln-nav-item.is-active {
@@ -2403,6 +2415,50 @@
   transform: translateX(-7px) scale(1.1);
 }
 
+/* The dock scrolls when it cannot fit: on a short stage (landscape phone, split pane) or with many favourites.
+ * Only then, because a scrolling box clips the selected pen, which otherwise sticks out of the dock. */
+.ln-canvas-stage {
+  container: ln-stage / size;
+}
+
+@container ln-stage (max-height: 512px) {
+  .ln-fav-pens-dock {
+    overflow: hidden auto;
+    overscroll-behavior: contain;
+    touch-action: pan-y;
+    /* A scrollbar would widen the dock and cover the narrow pens */
+    scrollbar-width: none;
+    border-radius: 29px;
+  }
+
+  .ln-fav-pens-dock > * {
+    flex-shrink: 0;
+  }
+
+  .ln-canvas-root .ln-fav-pens-dock button.ln-fav-3d-btn:hover,
+  .ln-canvas-root .ln-fav-pens-dock button.ln-fav-3d-btn.is-active {
+    transform: none;
+  }
+}
+
+/* 12 or more favourites outgrow an ordinary laptop window too */
+.ln-fav-pens-dock:has(> :nth-child(19)) {
+  overflow: hidden auto;
+  overscroll-behavior: contain;
+  touch-action: pan-y;
+  scrollbar-width: none;
+  border-radius: 29px;
+}
+
+.ln-fav-pens-dock:has(> :nth-child(19)) > * {
+  flex-shrink: 0;
+}
+
+.ln-canvas-root .ln-fav-pens-dock:has(> :nth-child(19)) button.ln-fav-3d-btn:hover,
+.ln-canvas-root .ln-fav-pens-dock:has(> :nth-child(19)) button.ln-fav-3d-btn.is-active {
+  transform: none;
+}
+
 .ln-3d-pen-wrap {
   display: inline-flex;
   align-items: center;
@@ -3374,6 +3430,11 @@
   overflow: hidden;
 }
 
+/* The editor stays dark in both themes, so its buttons cannot inherit the theme's text colour */
+.ln-inline-editor.is-latex {
+  color: #e2e8f0;
+}
+
 .ln-inline-editor.is-sticky {
   color: #1e293b;
   border-color: rgba(15, 23, 42, 0.28);
@@ -3594,13 +3655,14 @@
 
 .ln-calc-expr-input {
   width: 100%;
-  color: #e2e8f0;
   font-size: 14px;
   text-align: right;
   padding: 2px 0;
 }
 
+/* The id outranks Obsidian's input[type='text'] colour, which is dark in the light theme */
 .ln-calc-expr-input:not(#librenotes-boost) {
+  color: #e2e8f0;
   border: none;
   outline: none;
   box-shadow: none;
@@ -4582,6 +4644,24 @@
   flex: 0 0 auto;
   height: 18px;
   margin: 0 3px;
+}
+
+/* Too narrow for one row (phones, split panes): the tools get their own row instead of being squeezed away.
+ * Queries the view's width, not the window's. */
+.ln-canvas-root {
+  container: ln-canvas / inline-size;
+}
+
+@container ln-canvas (max-width: 600px) {
+  .ln-canvas-root .ln-topbar-minimal {
+    flex-wrap: wrap;
+  }
+
+  .ln-canvas-root .ln-topbar-minimal .ln-pill-center {
+    order: 1;
+    flex: 1 0 100%;
+    box-sizing: border-box;
+  }
 }
 
 /* ─── Sticker & Heading Picker (Noteshelf-style thumbnails) ───────────────── */
@@ -5626,7 +5706,7 @@
 }
 
 /* Binding: a soft crease near the spine */
-.ln-nb-cover::after {
+.ln-nb-stage .ln-nb-cover::after {
   content: "";
   position: absolute;
   inset: 0 auto 0 0;
@@ -6552,7 +6632,7 @@
 }
 
 /* Dashboard */
-.ln-lecture-dash-modal .modal {
+.modal.ln-lecture-dash-modal {
   width: min(720px, calc(100vw - 32px));
 }
 
@@ -7219,4 +7299,25 @@ textarea.ln-presenter-notes-text {
 .ln-collab-seen {
   color: var(--text-muted);
   font-size: var(--font-ui-smaller);
+}
+
+/* Touch screens have no hover to reveal the delete crosses */
+@media (hover: none) {
+  .ln-stamp-delete,
+  .ln-create-mycover-del {
+    display: inline-flex;
+  }
+}
+
+/* The button resets remove the theme's box-shadow focus ring. Drawn flush so scrolling rows do not clip it. */
+.ln-library-root button:focus-visible:not(#librenotes-boost),
+.ln-canvas-root button:focus-visible:not(#librenotes-boost),
+.ln-side-root button:focus-visible:not(#librenotes-boost),
+.ln-settings-root button:focus-visible:not(#librenotes-boost),
+.ln-tips-root button:focus-visible:not(#librenotes-boost),
+.ln-create button:focus-visible:not(#librenotes-boost),
+.ln-modal button[class*="ln-"]:focus-visible:not(#librenotes-boost),
+.ln-modal-footer button:focus-visible:not(#librenotes-boost) {
+  outline: 2px solid var(--interactive-accent);
+  outline-offset: 0;
 }

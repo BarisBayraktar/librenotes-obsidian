@@ -10,7 +10,7 @@ Notebooks/<OptionalFolder>/<NotebookTitle>/
 ├── notebook.json             # Notebook metadata (JSON v1)
 ├── pages/
 │   ├── 001.ink               # Page 1 vector ink & elements (JSON v1 + checksum)
-│   └── 002.ink               # Page 2 ...
+│   └── 002-k3f9x1.ink        # A page added later (the ending keeps two devices from picking one name)
 ├── index/
 │   └── handwriting.json      # Offline handwriting/math search index
 ├── audio/
@@ -21,11 +21,15 @@ Notebooks/<OptionalFolder>/<NotebookTitle>/
 └── .recovery/                # Transient write-ahead crash recovery journal
 ```
 
+`Notebooks/Exports/.librenotes-exports.json` records which notebook wrote each exported file, so that two notebooks with the same title do not overwrite each other's exports.
+
 Deleted pages and notebooks are moved to `Notebooks/.trash/` with a `manifest.json` so they can be restored cleanly.
 
 ## `.ink` Page Schema (`formatVersion: 1`)
 
-Each `pages/<NNN>.ink` file is UTF-8 formatted JSON:
+Page order and file names are in `notebook.json` (`pageOrder`, `pageFiles`); the number in a file name is only where the page was when it was added. `pageRemovals` (`{ <pageId>: { t, gone } }`) records when a page was moved to Trash or restored, so that a device which has not synced yet does not bring it back.
+
+Each `pages/*.ink` file is UTF-8 formatted JSON:
 
 ```json
 {
@@ -97,9 +101,9 @@ A `.librenote` file is a standard ZIP archive containing `notebook.json`, `pages
 
 ## Collaboration files (`collab/`, optional)
 
-Written only while collaboration is on. Each device writes only its own files, so a sync tool never has to merge them.
+Written while collaboration is on, and afterwards for pages that already have a log. Each device writes only its own files, so a sync tool never has to merge them.
 
 - `collab/devices/<deviceId>.json`: `{ id, name, color, lastSeen, pageId? }`
-- `collab/<pageId>/<deviceId>.json`: `{ device, items: { <itemId>: { t, kind, v } } }`, the newest change this device made to each item. `kind` is `stroke`, `element` or `meta` (key `@meta`: page settings), `t` is the time in ms, and `v` is the item, or `null` when it was deleted.
+- `collab/<pageId>/<deviceId>.json`: `{ device, items: { <itemId>: { t, kind, v } } }`, the newest change this device made to each item. `kind` is `stroke`, `element` or `meta` (key `@meta`: page settings), `t` is the time in ms, and `v` is the item, or `null` when it was deleted. `t` is `0` for what was on the page before changes were recorded: any other change beats it.
 
 For each item the change with the highest `t` wins (then the highest device id). Strokes and elements carry an optional `by`: the id of the device that added them. The `.ink` files stay complete on their own and can be read without this folder.

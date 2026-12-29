@@ -13,12 +13,14 @@
  * - Calc (.ods): each sheet as a table.
  */
 
-import type { Point2D } from "../types/ink";
 import type { ImageElement, PageElement, RichParagraphStyle, RichTextParagraph, RichTextRun, ShapeElement, TextElement } from "../types/elements";
 import { paragraphsToPlainText } from "../canvas/RichText";
 import { generateId } from "../utils/id";
-import { childElements, findFirst, firstChild, parseXml, textContent, type XmlNode } from "./XmlLite";
-import type { AttachFn, FlowBlock, PageSpec } from "./DocumentFlow";
+import { childElements, findAll, findFirst, firstChild, parseXml, textContent, type XmlNode } from "./XmlLite";
+import { pictureFile, type AttachFn, type FlowBlock, type PageSpec } from "./DocumentFlow";
+import { starMathToLatex } from "./StarMath";
+import type { Point2D, Stroke, StrokePoint } from "../types/ink";
+import { computeBBox } from "../utils/math";
 
 type Files = Record<string, Uint8Array>;
 type Props = Record<string, string>;
@@ -333,6 +335,10 @@ class ParagraphReader {
     rows.forEach((row, ri) => {
       const cells = childElements(row).filter((c) => c.name === "table:table-cell" || c.name === "table:covered-table-cell");
       const texts = cells.map((c) => textContent(c).replace(/\s+/g, " ").trim());
+      // Pictures and formulas in cells follow the table (text boxes are already part of the cell text)
+      for (const cell of cells) {
+        this.frames.push(...findAll(cell, "draw:frame").filter((f) => firstChild(f, "draw:image") || firstChild(f, "draw:object")));
+      }
       if (texts.every((t) => !t)) return;
       out.push({ runs: [{ text: texts.join("\t"), ...(ri === 0 ? { bold: true } : {}) }] });
     });
@@ -407,6 +413,10 @@ function imageName(href: string): string {
 
 class DrawingReader {
   elements: PageElement[] = [];
+  strokes: Stroke[] = [];
+  /** Objects with nothing that can be imported, and shapes that lose their outline or fill */
+  skipped = 0;
+  approximated = 0;
   images = 0;
   texts = 0;
   shapes = 0;
@@ -424,11 +434,13 @@ class DrawingReader {
   }
 
   private async image(data: Uint8Array, name: string, b: Box): Promise<void> {
+    const src = await this.attach(data, name);
+    if (src === null) return;
     const now = Date.now();
     const el: ImageElement = {
       id: generateId("img"),
       type: "image",
-      src: await this.attach(data, name),
+      src,
       alt: name,
       opacity: 1,
       x: b.x,
@@ -514,13 +526,15 @@ class DrawingReader {
     const g = this.styles.resolve(n.attrs["draw:style-name"] ?? n.attrs["presentation:style-name"], n.attrs["presentation:style-name"] && !n.attrs["draw:style-name"] ? "presentation" : "graphic");
     switch (n.name) {
       case "draw:g":
+      case "draw:a":
         for (const c of childElements(n)) await this.node(c);
         return;
       case "draw:frame": {
         const b = boxOf(n);
         if (!b) return;
         const tb = firstChild(n, "draw:text-box");
-        const img = firstChild(n, "draw:image");
+        // A frame may offer one picture in several formats: take one that can be shown
+        const img = this.picture(n);
         const table = firstChild(n, "table:table");
         if (tb) {
           const r = this.reader();
@@ -529,15 +543,12 @@ class DrawingReader {
         } else if (table) {
           const r = this.reader();
           this.text(r.table(table), r, b);
+          this.skipped += r.frames.length;
         } else if (img) {
-          const href = img.attrs["xlink:href"];
-          let data = this.file(href);
-          if (!data) {
-            const bin = firstChild(img, "office:binary-data");
-            if (bin) data = base64Bytes(textContent(bin));
-          }
-          if (data) await this.image(data, imageName(href ?? "image.png"), b);
-        }
+          const data = this.imageData(img);
+          if (data) await this.image(data, imageName(img.attrs["xlink:href"] ?? "image.png"), b);
+          else this.skipped++;
+        } else this.skipped++;
         return;
       }
       case "draw:rect":
@@ -553,7 +564,8 @@ class DrawingReader {
         const geom = firstChild(n, "draw:enhanced-geometry");
         const type = geom?.attrs["draw:type"] ?? "";
         // Picture fill: draw the picture in the shape's box
-        if (g.graphic["draw:fill"] === "bitmap") {
+        if (n.name === "draw:path") this.path(n, g.graphic, b);
+        else if (g.graphic["draw:fill"] === "bitmap") {
           const data = this.file(this.styles.fillImages.get(g.graphic["draw:fill-image-name"] ?? ""));
           if (data) await this.image(data, imageName(this.styles.fillImages.get(g.graphic["draw:fill-image-name"] ?? "") ?? "fill.png"), b);
         } else if (n.name === "draw:ellipse" || n.name === "draw:circle" || /ellipse|circle/.test(type)) this.shape("ellipse", g.graphic, b);
@@ -566,7 +578,12 @@ class DrawingReader {
             const verts = pts.map(([px, py]) => ({ x: ((px - vb[0]) / vb[2]) * b.width, y: ((py - vb[1]) / vb[3]) * b.height }));
             this.shape("polygon", n.name === "draw:polyline" ? { ...g.graphic, "draw:fill": "none" } : g.graphic, b, verts);
           }
-        } else if (n.name !== "draw:path") this.shape("rectangle", g.graphic, b);
+        } else {
+          const before = this.shapes;
+          this.shape("rectangle", g.graphic, b);
+          // Only a shape that shows loses anything by becoming a rectangle
+          if (this.shapes > before && (n.name === "draw:regular-polygon" || (type && !/rect|quadrat|non-primitive|mso-spt202/.test(type)))) this.approximated++;
+        }
         // Text inside the shape
         if (childElements(n).some((c) => c.name === "text:p" || c.name === "text:list")) {
           const r = this.reader();
@@ -596,10 +613,147 @@ class DrawingReader {
         this.shape("line", { ...g.graphic, "draw:fill": "none" }, b, [{ x: x1 - b.x, y: y1 - b.y }, { x: x2 - b.x, y: y2 - b.y }]);
         return;
       }
+      case "draw:caption": {
+        const b = boxOf(n);
+        if (!b) return;
+        this.shape("rectangle", g.graphic, b);
+        const r = this.reader();
+        this.text(r.blocks(n), r, b);
+        return;
+      }
       default:
+        if (/^(draw|dr3d):/.test(n.name) && n.name !== "draw:page-thumbnail" && n.name !== "draw:layer-set") this.skipped++;
         return;
     }
   }
+
+  private imageData(img: XmlNode): Uint8Array | undefined {
+    const bin = firstChild(img, "office:binary-data");
+    return this.file(img.attrs["xlink:href"]) ?? (bin ? base64Bytes(textContent(bin)) : undefined);
+  }
+
+  private picture(frame: XmlNode): XmlNode | undefined {
+    return showable(childElements(frame, "draw:image"), (img) => this.imageData(img));
+  }
+
+  /** A free-form line or curve becomes editable ink that follows its path. */
+  private path(n: XmlNode, g: Props, b: Box): void {
+    const view = (n.attrs["svg:viewBox"] ?? "").trim().split(/\s+/).map(Number);
+    const lines = flattenPath(n.attrs["svg:d"] ?? "");
+    if (view.length !== 4 || !(view[2] > 0) || !(view[3] > 0) || !lines) {
+      this.skipped++;
+      return;
+    }
+    const filled = g["draw:fill"] !== undefined && g["draw:fill"] !== "none";
+    if (g["draw:stroke"] === "none" && !filled) return; // invisible in the original too
+    const color = g["draw:stroke"] === "none" ? hex(g["draw:fill-color"]) ?? "#3465a4" : hex(g["svg:stroke-color"]) ?? "#3465a4";
+    const width = Math.max(0.75, odfLength(g["svg:stroke-width"]) || 0.75);
+    if (filled) this.approximated++;
+    const cos = Math.cos(b.rotation);
+    const sin = Math.sin(b.rotation);
+    const cx = b.x + b.width / 2;
+    const cy = b.y + b.height / 2;
+    const now = Date.now();
+    for (const line of lines) {
+      const points: StrokePoint[] = line.map((p, i) => {
+        const dx = ((p.x - view[0]) / view[2]) * b.width - b.width / 2;
+        const dy = ((p.y - view[1]) / view[3]) * b.height - b.height / 2;
+        return { x: cx + dx * cos - dy * sin, y: cy + dx * sin + dy * cos, pressure: 0.5, tiltX: 0, tiltY: 0, timestamp: now + i };
+      });
+      if (points.length < 2) continue;
+      this.strokes.push({
+        id: generateId("str"),
+        points,
+        style: { brush: "ballpoint", width, color, opacity: 1, smoothing: 0, pressureSensitivity: 0, tiltSensitivity: 0 },
+        bbox: computeBBox(points, width * 1.5),
+        createdAt: now,
+        layer: "ink",
+      });
+    }
+  }
+}
+
+/** The shapes and frames of a drawing group, through nested groups. */
+function groupMembers(group: XmlNode): XmlNode[] {
+  return childElements(group).flatMap((c) => (c.name === "draw:g" || c.name === "draw:a" ? groupMembers(c) : [c]));
+}
+
+/** The first of several renditions whose bytes a browser can draw, else the first one. */
+function showable(images: XmlNode[], data: (img: XmlNode) => Uint8Array | undefined): XmlNode | undefined {
+  return (
+    images.find((img) => {
+      const bytes = data(img);
+      return bytes !== undefined && pictureFile(bytes, img.attrs["xlink:href"] ?? "").drawable;
+    }) ?? images[0]
+  );
+}
+
+/** SVG path data (the commands LibreOffice writes) → polylines; null when it cannot be read. */
+function flattenPath(d: string): Point2D[][] | null {
+  const tokens = d.match(/[A-Za-z]|[-+]?(?:\d+\.?\d*|\.\d+)(?:e[-+]?\d+)?/gi) ?? [];
+  const sizes: Record<string, number> = { M: 2, L: 2, H: 1, V: 1, C: 6, S: 4, Q: 4, T: 2, A: 7, Z: 0 };
+  const lines: Point2D[][] = [];
+  let line: Point2D[] = [];
+  let at: Point2D = { x: 0, y: 0 };
+  let start = at;
+  let control: Point2D | null = null;
+  let command = "";
+  let i = 0;
+  while (i < tokens.length) {
+    if (/^[a-z]$/i.test(tokens[i])) command = tokens[i++];
+    const upper = command.toUpperCase();
+    const size = sizes[upper];
+    if (size === undefined) return null;
+    if (upper === "Z") {
+      if (line.length) line.push(start);
+      at = start;
+      command = "";
+      continue;
+    }
+    const v = tokens.slice(i, i + size).map(Number);
+    if (v.length < size || v.some((x) => !Number.isFinite(x))) return null;
+    i += size;
+    const rel = command !== upper;
+    const point = (k: number): Point2D => ({ x: v[k] + (rel ? at.x : 0), y: v[k + 1] + (rel ? at.y : 0) });
+    if (upper === "M") {
+      if (line.length > 1) lines.push(line);
+      at = start = point(0);
+      line = [at];
+      command = rel ? "l" : "L"; // further pairs are lines
+      control = null;
+      continue;
+    }
+    if (line.length === 0) line = [at];
+    const mirrored: Point2D = control ? { x: 2 * at.x - control.x, y: 2 * at.y - control.y } : at;
+    let to: Point2D;
+    if (upper === "C" || upper === "S" || upper === "Q" || upper === "T") {
+      const quadratic = upper === "Q" || upper === "T";
+      const c1 = upper === "C" || upper === "Q" ? point(0) : mirrored;
+      const c2 = upper === "C" ? point(2) : upper === "S" ? point(0) : c1;
+      to = point(size - 2);
+      for (let step = 1; step <= 16; step++) {
+        const t = step / 16;
+        const u = 1 - t;
+        line.push(
+          quadratic
+            ? { x: u * u * at.x + 2 * u * t * c1.x + t * t * to.x, y: u * u * at.y + 2 * u * t * c1.y + t * t * to.y }
+            : {
+                x: u * u * u * at.x + 3 * u * u * t * c1.x + 3 * u * t * t * c2.x + t * t * t * to.x,
+                y: u * u * u * at.y + 3 * u * u * t * c1.y + 3 * u * t * t * c2.y + t * t * t * to.y,
+              },
+        );
+      }
+      control = quadratic ? c1 : c2;
+    } else {
+      if (upper === "A") return null;
+      to = upper === "H" ? { x: v[0] + (rel ? at.x : 0), y: at.y } : upper === "V" ? { x: at.x, y: v[0] + (rel ? at.y : 0) } : point(0);
+      line.push(to);
+      control = null;
+    }
+    at = to;
+  }
+  if (line.length > 1) lines.push(line);
+  return lines;
 }
 
 function base64Bytes(b64: string): Uint8Array | undefined {
@@ -648,13 +802,17 @@ export function readOpenDocument(files: Files): OdfResult {
   const doc = body ? childElements(body)[0] : undefined;
   if (!doc) throw new Error("This OpenDocument file is empty.");
 
+  const notes: string[] = [];
   if (doc.name === "office:presentation" || doc.name === "office:drawing") {
     return {
       kind: "slides",
       title,
-      notes: [],
+      notes,
       pages: async (attach) => {
         const specs: PageSpec[] = [];
+        let skipped = 0;
+        let approximated = 0;
+        let spoken = 0;
         for (const page of childElements(doc, "draw:page")) {
           const master = page.attrs["draw:master-page-name"] ?? "";
           const layout = styles.pageLayouts.get(styles.masterLayout.get(master) ?? "") ?? [...styles.pageLayouts.values()][0] ?? {};
@@ -672,16 +830,23 @@ export function readOpenDocument(files: Files): OdfResult {
             }
           }
           for (const c of childElements(page)) if (c.name !== "presentation:notes") await r.node(c);
+          if (findAll(page, "presentation:notes").some((n) => findAll(n, "draw:text-box").some((t) => textContent(t).trim()))) spoken++;
+          skipped += r.skipped;
+          approximated += r.approximated;
           specs.push({
             width: Math.min(30000, width),
             height: Math.min(30000, height),
             elements: r.elements,
+            strokes: r.strokes,
             paperColor: paper && paper !== "#ffffff" ? paper : undefined,
             bookmark: page.attrs["draw:name"] && !/^(page|slide)\s*\d+$/i.test(page.attrs["draw:name"])
               ? { id: generateId("bm"), title: page.attrs["draw:name"].slice(0, 80), color: "#7c3aed", createdAt: Date.now() }
               : undefined,
           });
         }
+        if (skipped > 0) notes.push(`${skipped} object(s) (such as embedded media, 3D scenes or unreadable drawings) could not be imported.`);
+        if (approximated > 0) notes.push(`${approximated} shape(s) were simplified: special outlines are rectangles, and free-form shapes keep only their line.`);
+        if (spoken > 0) notes.push(`Speaker notes on ${spoken} slide(s) were not imported.`);
         return specs;
       },
     };
@@ -691,9 +856,11 @@ export function readOpenDocument(files: Files): OdfResult {
     return {
       kind: "sheet",
       title,
-      notes: [],
+      notes,
       blocks: async () => {
         const blocks: FlowBlock[] = [];
+        let cutRows = 0;
+        let cutCells = 0;
         for (const table of childElements(doc, "table:table")) {
           const paras: RichTextParagraph[] = [{ style: "h2", runs: [{ text: table.attrs["table:name"] ?? "Sheet" }] }];
           let emptyRun = 0;
@@ -701,18 +868,23 @@ export function readOpenDocument(files: Files): OdfResult {
           const collect = (n: XmlNode) => {
             for (const c of childElements(n)) {
               if (c.name === "table:table-row") {
-                const rep = Math.min(500, parseInt(c.attrs["table:number-rows-repeated"] ?? "1", 10) || 1);
+                const repeated = parseInt(c.attrs["table:number-rows-repeated"] ?? "1", 10) || 1;
+                // Rows past the limits are only counted when they hold something
+                const rep = Math.max(0, Math.min(500, repeated, 5000 - rows.length));
                 for (let k = 0; k < rep; k++) rows.push(c);
+                if (repeated > rep && textContent(c).trim()) cutRows += repeated - rep;
               } else if (/table:table-(header-)?rows|table:table-row-group/.test(c.name)) collect(c);
             }
           };
           collect(table);
-          for (const row of rows.slice(0, 5000)) {
+          for (const row of rows) {
             const cells: string[] = [];
             for (const cell of childElements(row)) {
               if (cell.name !== "table:table-cell" && cell.name !== "table:covered-table-cell") continue;
-              const rep = Math.min(64, parseInt(cell.attrs["table:number-columns-repeated"] ?? "1", 10) || 1);
+              const repeated = parseInt(cell.attrs["table:number-columns-repeated"] ?? "1", 10) || 1;
+              const rep = Math.min(64, repeated);
               const t = textContent(cell).replace(/\s+/g, " ").trim();
+              if (repeated > rep && t) cutCells += repeated - rep;
               for (let k = 0; k < rep; k++) cells.push(t);
             }
             while (cells.length && !cells[cells.length - 1]) cells.pop();
@@ -725,6 +897,10 @@ export function readOpenDocument(files: Files): OdfResult {
           }
           blocks.push({ kind: "text", paras, fontSize: 10 }, { kind: "pagebreak" });
         }
+        if (cutRows > 0) notes.push(`${cutRows} row(s) past the limit of 5000 per sheet (500 for one repeated row) were not imported.`);
+        if (cutCells > 0) notes.push(`${cutCells} repeated cell(s) past the limit of 64 in a row were not imported.`);
+        const drawings = findAll(doc, "draw:frame").length;
+        if (drawings > 0) notes.push(`${drawings} chart(s) or picture(s) on the sheets were not imported.`);
         return blocks;
       },
     };
@@ -734,7 +910,7 @@ export function readOpenDocument(files: Files): OdfResult {
   return {
     kind: "text",
     title,
-    notes: [],
+    notes,
     blocks: async () => {
       const blocks: FlowBlock[] = [];
       const reader = new ParagraphReader(styles, 12);
@@ -743,32 +919,63 @@ export function readOpenDocument(files: Files): OdfResult {
         if (paras.length) blocks.push({ kind: "text", paras });
         paras = [];
       };
-      const emitFrames = () => {
-        for (const f of reader.frames.splice(0)) {
-          const img = findFirst(f, "draw:image");
-          const obj = findFirst(f, "draw:object");
-          if (obj) {
-            const href = (obj.attrs["xlink:href"] ?? "").replace(/^\.\//, "");
-            const formula = readXml(files, `${href}/content.xml`);
-            const ann = formula ? findFirst(formula, "annotation") : undefined;
-            const text = ann ? textContent(ann).trim() : formula ? textContent(formula).trim() : "";
-            if (text) {
-              flush();
-              blocks.push({ kind: "math", latex: text });
-              continue;
-            }
-          }
-          const href = img?.attrs["xlink:href"];
-          const data = href && !/^[a-z]+:/i.test(href) ? files[href.replace(/^\.\//, "")] : undefined;
-          if (data) {
-            flush();
-            const w = odfLength(f.attrs["svg:width"]);
-            const h = odfLength(f.attrs["svg:height"]);
-            blocks.push({ kind: "image", data, name: imageName(href!), width: w > 0 ? w : undefined, height: h > 0 ? h : undefined });
-          }
-          const tb = firstChild(f, "draw:text-box");
-          if (tb) paras.push(...reader.blocks(tb));
+      let sourceFormulas = 0;
+      let objects = 0;
+      const data = (img: XmlNode): Uint8Array | undefined => {
+        const href = img.attrs["xlink:href"];
+        const bin = firstChild(img, "office:binary-data");
+        const file = href && !/^[a-z]+:/i.test(href) ? files[href.replace(/^\.\//, "")] : undefined;
+        return file ?? (bin ? base64Bytes(textContent(bin)) : undefined);
+      };
+      /** A formula object as a math block or, when it cannot be converted, as its source text. */
+      const formula = (object: XmlNode): boolean => {
+        const href = (object.attrs["xlink:href"] ?? "").replace(/^\.\//, "");
+        let root: XmlNode | null;
+        try {
+          root = readXml(files, `${href}/content.xml`);
+        } catch {
+          return false;
         }
+        if (!root || !/(^|:)math$/.test(root.name)) return false; // a chart or another embedded document
+        const annotation = findFirst(root, "annotation") ?? findFirst(root, "math:annotation");
+        const source = textContent(annotation ?? root).trim();
+        if (!source) return false;
+        const encoding = annotation?.attrs.encoding ?? annotation?.attrs["math:encoding"] ?? "";
+        const latex = !annotation ? null : /tex/i.test(encoding) ? source : starMathToLatex(source);
+        if (latex !== null) {
+          flush();
+          blocks.push({ kind: "math", latex });
+        } else {
+          sourceFormulas++;
+          paras.push({ style: "code", runs: [{ text: source.replace(/\s+/g, " ") }] });
+        }
+        return true;
+      };
+      const emitFrames = () => {
+        // A queue: a text box can hold further frames, which join the end
+        for (let i = 0; i < reader.frames.length; i++) {
+          const f = reader.frames[i];
+          const grouped = f.name !== "draw:frame";
+          if (grouped) paras.push(...reader.blocks(f)); // text written directly in a shape
+          const inside = grouped ? groupMembers(f) : [];
+          for (const shape of inside.filter((n) => n.name === "draw:custom-shape")) paras.push(...reader.blocks(shape));
+          for (const frame of grouped ? inside.filter((n) => n.name === "draw:frame") : [f]) {
+            const object = firstChild(frame, "draw:object");
+            if (object && formula(object)) continue;
+            const img = showable(childElements(frame, "draw:image"), data);
+            const bytes = img ? data(img) : undefined;
+            if (bytes) {
+              flush();
+              const w = odfLength(frame.attrs["svg:width"]);
+              const h = odfLength(frame.attrs["svg:height"]);
+              blocks.push({ kind: "image", data: bytes, name: imageName(img!.attrs["xlink:href"] ?? "image.png"), width: w > 0 ? w : undefined, height: h > 0 ? h : undefined });
+            }
+            const tb = firstChild(frame, "draw:text-box");
+            if (tb) paras.push(...reader.blocks(tb));
+            else if (!bytes) objects++;
+          }
+        }
+        reader.frames.length = 0;
       };
       const walk = (container: XmlNode) => {
         for (const c of childElements(container)) {
@@ -789,9 +996,10 @@ export function readOpenDocument(files: Files): OdfResult {
             emitFrames();
           } else if (c.name === "table:table") {
             paras.push(...reader.table(c));
+            emitFrames();
           } else if (c.name === "text:section" || c.name === "text:table-of-content" || c.name === "text:index-body" || c.name === "text:illustration-index" || c.name === "text:alphabetical-index" || c.name === "text:bibliography") {
             walk(c);
-          } else if (c.name === "draw:frame" || c.name === "draw:custom-shape") {
+          } else if (c.name === "draw:frame" || c.name === "draw:custom-shape" || c.name === "draw:g") {
             reader.frames.push(c);
             emitFrames();
           }
@@ -799,6 +1007,8 @@ export function readOpenDocument(files: Files): OdfResult {
       };
       walk(doc);
       flush();
+      if (sourceFormulas > 0) notes.push(`${sourceFormulas} formula(s) use features that can't be converted; their source text was kept.`);
+      if (objects > 0) notes.push(`${objects} embedded object(s) (such as charts or spreadsheets) could not be imported.`);
       const body = reader.dominant(reader.sizeVotes);
       const fontSize = body ? Math.max(9, Math.min(16, body)) : 12;
       for (const b of blocks) if (b.kind === "text") b.fontSize = fontSize;

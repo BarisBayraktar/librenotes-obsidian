@@ -11,7 +11,10 @@ export interface GestureCallbacks {
   onViewportChanged: () => void;
   onTwoFingerUndo: () => void;
   onThreeFingerRedo: () => void;
+  /** The tap's place inside the canvas */
   onDoubleTapZoom: (screenX: number, screenY: number) => void;
+  /** Where the canvas starts in the window; zooming needs places inside the canvas. Default: the corner. */
+  canvasOrigin?: () => { x: number; y: number };
   /** Optional single-finger tap hook (e.g. tapping PDF navigation tabs/links while S Pen palm rejection is ON). Return true if handled. */
   onSingleTap?: (clientX: number, clientY: number) => boolean;
 }
@@ -39,6 +42,8 @@ interface TrackedTouch {
 export class GestureEngine {
   private readonly touches = new Map<number, TrackedTouch>();
   private maxConcurrentTouches = 0;
+  /** Some finger of this gesture moved, stayed or was cancelled, so lifting the last one is no tap */
+  private notATap = false;
   private lastPinchDistance: number | null = null;
   private lastPinchMidX = 0;
   private lastPinchMidY = 0;
@@ -93,6 +98,7 @@ export class GestureEngine {
     const dx = input.clientX - tracked.x;
     const dy = input.clientY - tracked.y;
     tracked.movedDistance += Math.hypot(dx, dy);
+    if (tracked.movedDistance >= 14) this.notATap = true;
     tracked.x = input.clientX;
     tracked.y = input.clientY;
 
@@ -111,7 +117,8 @@ export class GestureEngine {
       if (this.lastPinchDistance && this.lastPinchDistance > 8) {
         const scaleFactor = dist / this.lastPinchDistance;
         this.viewport.panBy(midX - this.lastPinchMidX, midY - this.lastPinchMidY);
-        this.viewport.zoomByFactor(scaleFactor, midX, midY);
+        const origin = this.callbacks.canvasOrigin?.() ?? { x: 0, y: 0 };
+        this.viewport.zoomByFactor(scaleFactor, midX - origin.x, midY - origin.y);
         this.callbacks.onViewportChanged();
       }
       this.lastPinchDistance = dist;
@@ -128,7 +135,7 @@ export class GestureEngine {
     if (!tracked) return;
 
     const elapsed = nowMs - tracked.startTime;
-    const wasTap = elapsed < 280 && tracked.movedDistance < 14;
+    if (elapsed >= 280 || tracked.movedDistance >= 14) this.notATap = true;
 
     this.touches.delete(input.pointerId);
 
@@ -137,7 +144,7 @@ export class GestureEngine {
     }
 
     if (this.touches.size === 0) {
-      if (wasTap) {
+      if (!this.notATap) {
         if (this.touchUndoRedoEnabled && this.maxConcurrentTouches === 2) {
           this.callbacks.onTwoFingerUndo();
         } else if (this.touchUndoRedoEnabled && this.maxConcurrentTouches === 3) {
@@ -153,7 +160,8 @@ export class GestureEngine {
               tracked.y - this.lastSingleTapY,
             );
             if (dt < 320 && tapDist < 36) {
-              this.callbacks.onDoubleTapZoom(tracked.x, tracked.y);
+              const origin = this.callbacks.canvasOrigin?.() ?? { x: 0, y: 0 };
+              this.callbacks.onDoubleTapZoom(tracked.x - origin.x, tracked.y - origin.y);
               this.lastSingleTapTime = 0;
             } else {
               this.lastSingleTapTime = nowMs;
@@ -164,10 +172,19 @@ export class GestureEngine {
         }
       }
       this.maxConcurrentTouches = 0;
+      this.notATap = false;
     }
   }
 
+  /** The system took a touch away (palm, edge swipe): it must not count as a tap. */
+  onTouchCancel(input: NormalizedPointerInput): void {
+    if (!this.touches.has(input.pointerId)) return;
+    this.notATap = true;
+    this.onTouchUp(input);
+  }
+
   reset(): void {
+    this.notATap = false;
     this.touches.clear();
     this.lastPinchDistance = null;
     this.maxConcurrentTouches = 0;

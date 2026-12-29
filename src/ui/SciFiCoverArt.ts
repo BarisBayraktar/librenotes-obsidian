@@ -194,9 +194,14 @@ export function sciFiCoverArt(style: CoverStyle, uid: string): string | null {
   return null;
 }
 
+/** The first `max` characters. Cuts between code points: half an emoji makes the whole SVG unparsable. */
+export function clipTitle(title: string, max: number): string {
+  return Array.from(title).slice(0, max).join("");
+}
+
 /** Title placement for these covers (null = the default top label). */
 export function sciFiCoverLabel(style: CoverStyle, title: string): string | null {
-  const t = escapeXml(title.slice(0, 18));
+  const t = escapeXml(clipTitle(title, 18));
   if (style in LOG) return `<text x="134" y="164" text-anchor="middle" font-family="sans-serif" font-weight="700" font-size="11" fill="#141414">${t}</text>`;
   if (style in ACADEMY) return `<text x="98" y="222" text-anchor="middle" font-family="sans-serif" font-weight="700" font-size="11" fill="${ACADEMY[style].metal}">${t}</text>`;
   if (style in FLEET) return `<text x="96" y="200" text-anchor="middle" font-family="sans-serif" font-weight="700" font-size="11" letter-spacing="1" fill="${FLEET[style].metal}">${t}</text>`;

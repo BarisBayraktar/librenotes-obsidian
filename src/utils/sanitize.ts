@@ -41,6 +41,20 @@ export function sanitizeVaultPath(rawPath: string): string {
   return segments.join("/");
 }
 
+/** A path inside a notebook as read from a file: ".." must not lead out of the notebook. */
+export function withoutTraversal(path: string): string {
+  if (!/(^|[\\/])\.\.([\\/]|$)/.test(path)) return path;
+  return path
+    .split(/[\\/]+/)
+    .filter((part) => part !== "..")
+    .join("/");
+}
+
+/** True for a name that can be used as one file or folder name (no separators, not "." or ".."). */
+export function isPlainName(name: string): boolean {
+  return name.length > 0 && !/[\\/]/.test(name) && name !== "." && name !== "..";
+}
+
 /**
  * Joins vault path segments cleanly using forward slashes.
  */

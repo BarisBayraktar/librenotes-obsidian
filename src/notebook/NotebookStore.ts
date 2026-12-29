@@ -37,11 +37,15 @@ import {
   type DeviceChanges,
   type ItemChange,
   type PageBaseline,
+  seedChanges,
+  type WinningChange,
 } from "./PageMerge";
 import { RecoveryJournal, type JournalRecoveryReport } from "./RecoveryJournal";
 import { renderNotebookMarkdown } from "./MarkdownBridge";
 import { VersionHistoryManager } from "../history/VersionHistory";
-import { formatPageFilename, generateId } from "../utils/id";
+import type { PageElement } from "../types/elements";
+import type { Stroke } from "../types/ink";
+import { formatPageFilename, generateId, newPageFilename } from "../utils/id";
 import { joinVaultPath, sanitizeFilename, sanitizeVaultPath } from "../utils/sanitize";
 
 export interface CreateNotebookOptions {
@@ -89,6 +93,13 @@ export interface LoadedNotebook {
   warnings: string[];
 }
 
+/** Short name for a file's content: the same bytes give the same tag on every device. */
+function contentTag(data: Uint8Array): string {
+  let h = 0x811c9dc5;
+  for (const byte of data) h = Math.imul(h ^ byte, 0x01000193);
+  return (h >>> 0).toString(36).padStart(7, "0").slice(-6);
+}
+
 /**
  * Vault-backed Notebook Store implementing LibreNotes' open directory layout:
  *
@@ -113,6 +124,11 @@ export class NotebookStore {
   public readonly versionHistory: VersionHistoryManager;
   /** Set while collaboration is on */
   public collabDevice: CollabDevice | null = null;
+  /**
+   * This device's id, also while collaboration is off. Pages that already have change logs keep
+   * getting this device's edits in its own log, or turning collaboration on again would undo them.
+   */
+  public deviceId: string | null = null;
 
   /** Per open page: its content when last read/written, and the fingerprint of that file (null: never saved cleanly) */
   private readonly baselines = new WeakMap<PageData, PageBaseline & { disk: string | null }>();
@@ -181,6 +197,16 @@ export class NotebookStore {
     if (!(await this.fs.exists(copy))) await this.fs.writeText(copy, raw);
   }
 
+  /**
+   * With several devices adding files at once, two different ones must not get the same name: the
+   * vault's sync would keep only one of them.
+   */
+  private sharedName(name: string, tag: string): string {
+    if (!this.collabDevice) return name;
+    const dot = name.lastIndexOf(".");
+    return dot > 0 ? `${name.slice(0, dot)}-${tag}${name.slice(dot)}` : `${name}-${tag}`;
+  }
+
   /** First free path for `name` in `dir`: "photo.png", "photo 2.png"… */
   private async freePath(dir: string, name: string): Promise<string> {
     const dot = name.lastIndexOf(".");
@@ -221,7 +247,10 @@ export class NotebookStore {
 
     // Avoid overwriting an existing notebook with the same name
     let suffix = 1;
-    while (await this.fs.exists(this.notebookMetadataPath(baseDir))) {
+    while (
+      (await this.fs.exists(this.notebookMetadataPath(baseDir))) ||
+      (await this.fs.exists(joinVaultPath(baseDir, "pages", formatPageFilename(1)))) // Its notebook.json has not synced yet
+    ) {
       suffix++;
       baseDir = joinVaultPath(this.notebooksRoot, cleanFolder, `${cleanTitle} ${suffix}`);
     }
@@ -437,21 +466,26 @@ export class NotebookStore {
     const parentDir = handle.dirPath.slice(0, Math.max(0, handle.dirPath.lastIndexOf("/"))) || this.notebooksRoot;
     let destDir = joinVaultPath(parentDir, cleanTitle);
     let suffix = 1;
-    while (destDir !== handle.dirPath && (await this.fs.exists(destDir))) {
+    // "physics" → "Physics": on macOS and Windows the new name already "exists", as this same folder
+    const recased =
+      destDir !== handle.dirPath &&
+      destDir.toLowerCase() === handle.dirPath.toLowerCase() &&
+      !(await this.fs.list(parentDir)).folders.includes(destDir);
+    while (!recased && destDir !== handle.dirPath && (await this.fs.exists(destDir))) {
       suffix++;
       destDir = joinVaultPath(parentDir, `${cleanTitle} ${suffix}`);
     }
     const finalTitle = suffix > 1 ? `${cleanTitle} ${suffix}` : cleanTitle;
 
     const oldMdFilename = `${sanitizeFilename(handle.metadata.title)}.note.md`;
-    if (destDir !== handle.dirPath) {
-      await this.fs.rename(handle.dirPath, destDir);
-    }
+    if (recased) await this.renameCase(handle.dirPath, destDir);
+    else if (destDir !== handle.dirPath) await this.fs.rename(handle.dirPath, destDir);
 
     const oldMdInNewDir = joinVaultPath(destDir, oldMdFilename);
     const newMdPath = this.notebookMarkdownPath(destDir, finalTitle);
     if (oldMdInNewDir !== newMdPath && (await this.fs.exists(oldMdInNewDir))) {
-      await this.fs.rename(oldMdInNewDir, newMdPath);
+      if (recased) await this.renameCase(oldMdInNewDir, newMdPath);
+      else await this.fs.rename(oldMdInNewDir, newMdPath);
     }
 
     // On top of what is on disk: the caller's copy may be older (the Library caches its list)
@@ -478,6 +512,18 @@ export class NotebookStore {
     }
 
     return updatedHandle;
+  }
+
+  /** Changes only upper and lower case in a name, by way of another name so no file system refuses it. */
+  private async renameCase(from: string, to: string): Promise<void> {
+    const between = `${to}.${generateId().slice(-6)}`;
+    await this.fs.rename(from, between);
+    try {
+      await this.fs.rename(between, to);
+    } catch (err) {
+      await this.fs.rename(between, from);
+      throw err;
+    }
   }
 
   /**
@@ -669,6 +715,14 @@ export class NotebookStore {
     let untrackedById: Map<string, string> | null = null;
     let trashedPageIds: Set<string> | null = null;
     for (const pageId of metadata.pageOrder) {
+      if (metadata.pageRemovals?.[pageId]?.gone) {
+        // In Trash. Its file may not have been removed here yet, or was edited since (see below)
+        const file = metadata.pageFiles[pageId];
+        delete metadata.pageFiles[pageId];
+        if (file) knownFiles.delete(file);
+        metadataRepaired = true;
+        continue;
+      }
       let filename = metadata.pageFiles[pageId] ?? formatPageFilename(pageNum);
       let pPath = joinVaultPath(pagesDir, filename);
       if (!(await this.fs.exists(pPath))) {
@@ -740,10 +794,20 @@ export class NotebookStore {
       try {
         const raw = await this.fs.readText(fPath);
         const parsed = parsePageData(raw, { pageNumber: pageNum });
+        const removal = metadata.pageRemovals?.[parsed.data.id];
+        if (removal?.gone) {
+          if (parsed.data.updatedAt <= removal.t) continue; // Trashed; the deletion has not synced yet
+          this.markRemoval(metadata, parsed.data.id, false); // Written on after it was trashed: keep it
+        }
         const twin = pages.find((p) => p.id === parsed.data.id);
         if (twin && /conflict/i.test(name)) {
           // A sync tool kept two versions of one page: put the ink of both on it
           mergedCopies.push({ path: fPath, page: twin });
+          // The copy may be older than a deletion that is on record
+          const changes = winningChanges(await this.readChangeLogs(dirPath, twin.id));
+          const deleted = (item: { id: string }) => changes.get(item.id)?.v === null;
+          parsed.data.strokes = parsed.data.strokes.filter((s) => !deleted(s));
+          parsed.data.elements = parsed.data.elements.filter((e) => !deleted(e));
           if (mergePageInto(twin, parsed.data, null)) {
             warnings.push(`Merged the ink of ${name} into page ${twin.pageNumber}.`);
           }
@@ -826,7 +890,16 @@ export class NotebookStore {
   async saveMetadata(dirPath: string, metadata: NotebookMetadata): Promise<void> {
     await this.exclusive(this.notebookMetadataPath(dirPath), async () => {
       metadata.updatedAt = Date.now();
-      const merged = await this.withAdditionsFromDisk(dirPath, metadata);
+      let merged = await this.withAdditionsFromDisk(dirPath, metadata);
+      const gone = (id: string) => metadata.pageRemovals?.[id]?.gone === true;
+      if (merged.pageOrder.some(gone)) {
+        // Trashed on another device while it is still open here
+        merged = {
+          ...merged,
+          pageOrder: merged.pageOrder.filter((id) => !gone(id)),
+          pageFiles: Object.fromEntries(Object.entries(merged.pageFiles).filter(([id]) => !gone(id))),
+        };
+      }
       await this.fs.writeText(this.notebookMetadataPath(dirPath), JSON.stringify(merged, null, 2));
       this.rememberIds(metadata);
     });
@@ -847,6 +920,7 @@ export class NotebookStore {
       return metadata;
     }
     if (disk.data.id !== metadata.id) return metadata;
+    this.mergeRemovals(metadata, disk.data);
     for (const rec of disk.data.audioRecordings) {
       if (rec?.id && !known.audio.has(rec.id) && !metadata.audioRecordings.some((r) => r.id === rec.id)) {
         metadata.audioRecordings.push(rec);
@@ -862,6 +936,19 @@ export class NotebookStore {
     return merged;
   }
 
+  /** Takes over which pages other devices trashed or restored: the newest entry per page wins. */
+  private mergeRemovals(metadata: NotebookMetadata, disk: NotebookMetadata): void {
+    for (const [id, theirs] of Object.entries(disk.pageRemovals ?? {})) {
+      const mine = metadata.pageRemovals?.[id];
+      if (!mine || theirs.t > mine.t) (metadata.pageRemovals ??= {})[id] = { ...theirs };
+    }
+  }
+
+  private markRemoval(metadata: NotebookMetadata, id: string, gone: boolean): void {
+    const before = metadata.pageRemovals?.[id]?.t ?? 0;
+    (metadata.pageRemovals ??= {})[id] = { t: Math.max(Date.now(), before + 1), gone };
+  }
+
   private pagesAddedOnDisk(
     metadata: NotebookMetadata,
     disk: NotebookMetadata,
@@ -873,7 +960,13 @@ export class NotebookStore {
     let after: string | null = null;
     for (const id of disk.pageOrder) {
       if (order.has(id)) after = id;
-      else if (!known.has(id) && disk.pageFiles[id] && !files.has(disk.pageFiles[id])) {
+      else if (
+        // Known but not in the order: trashed here, unless it was restored since
+        (!known.has(id) || metadata.pageRemovals?.[id]?.gone === false) &&
+        !metadata.pageRemovals?.[id]?.gone &&
+        disk.pageFiles[id] &&
+        !files.has(disk.pageFiles[id])
+      ) {
         added.push({ id, after });
         after = id;
       }
@@ -974,7 +1067,7 @@ export class NotebookStore {
   private async writePage(handle: NotebookHandle, page: PageData): Promise<void> {
     let filename = handle.metadata.pageFiles[page.id];
     if (!filename) {
-      const free = await this.freePath(joinVaultPath(handle.dirPath, "pages"), formatPageFilename(page.pageNumber));
+      const free = await this.freePath(joinVaultPath(handle.dirPath, "pages"), newPageFilename(page.pageNumber));
       filename = free.split("/").pop()!;
       handle.metadata.pageFiles[page.id] = filename;
     }
@@ -992,20 +1085,34 @@ export class NotebookStore {
         await this.keepDamagedCopy(handle.dirPath, filename, onDisk);
       } else if (theirs.data.id === page.id && known) {
         mergePageInto(page, theirs.data, known);
+        // Later than anything in that file, so an edit made now wins even with this device's clock behind
+        page.updatedAt = Math.max(page.updatedAt, Math.min(theirs.data.updatedAt, Date.now() + 86_400_000));
       } else {
         await this.versionHistory.createSnapshot(handle.dirPath, theirs.data, "Replaced file");
       }
     }
 
-    if (this.collabDevice) await this.publishChanges(handle, page);
-
-    page.updatedAt = Date.now();
-    const written = this.journal.safeWritePage(handle.dirPath, targetPath, page);
-    // Taken in the same tick as the text being written; edits made while it is written stay "unsaved"
+    const log = await this.changeLogFor(handle, page);
+    // From here to the first write nothing may be awaited: the change log, the page's text and the
+    // baseline must be the same moment. Ink added while they are written stays "unsaved".
+    const now = this.baselines.get(page);
+    // The same time for the file and the log: whoever has either one makes later changes with a later time
+    const clock = Date.now();
+    page.updatedAt = Math.max(clock, Math.min(page.updatedAt, clock + 86_400_000) + 1, (log?.newest ?? 0) + 1);
+    let changed = false;
+    if (log && now) {
+      if (log.first) changed = seedChanges(page, now, log.winners, log.changes);
+      changed = recordChanges(page, now, log.changes, page.updatedAt) || changed;
+    }
     const raw = serializePageData(page);
     const base = takeBaseline(page);
-    await written;
-    this.baselines.set(page, { ...base, disk: fingerprint(raw) });
+    const gone = new Set([...(now?.gone ?? []), ...(now?.items.keys() ?? [])].filter((id) => !base.items.has(id)));
+    if (log && changed) {
+      await this.fs.writeText(log.file, JSON.stringify(log.changes));
+      this.changeLogCache.delete(log.file);
+    }
+    await this.journal.safeWritePage(handle.dirPath, targetPath, page, raw);
+    this.baselines.set(page, { ...base, gone, disk: fingerprint(raw) });
   }
 
   // ─── Collaboration through a synced vault ──────────────────────────────────
@@ -1067,6 +1174,23 @@ export class NotebookStore {
 
   /** Brings other devices' changes onto `page`. Unsaved edits made here are left alone. */
   async pullChanges(handle: NotebookHandle, page: PageData, includeOwn = false): Promise<boolean> {
+    // Not while the page is being saved: that replaces the baseline these changes are recorded in
+    return this.exclusive(`${handle.metadata.id}/${page.id}`, async () => {
+      const changed = await this.pullChangesNow(handle, page, includeOwn);
+      if (!includeOwn && this.collabDevice) {
+        // The first time with collaboration on: what is on the page already goes into the log as well
+        const log = await this.changeLogFor(handle, page);
+        const base = this.baselines.get(page);
+        if (log?.first && base && seedChanges(page, base, log.winners, log.changes)) {
+          await this.fs.writeText(log.file, JSON.stringify(log.changes));
+          this.changeLogCache.delete(log.file);
+        }
+      }
+      return changed;
+    });
+  }
+
+  private async pullChangesNow(handle: NotebookHandle, page: PageData, includeOwn = false): Promise<boolean> {
     const base = this.baselines.get(page);
     if (!base || !this.collabDevice) return false;
     const logs = await this.readChangeLogs(handle.dirPath, page.id);
@@ -1074,30 +1198,42 @@ export class NotebookStore {
     return applyChanges(page, winningChanges(logs), base, includeOwn ? undefined : this.collabDevice.id);
   }
 
-  private async publishChanges(handle: NotebookHandle, page: PageData): Promise<void> {
-    const device = this.collabDevice;
+  /** This device's own change log of a page, ready to record in; null when the page needs none. */
+  private async changeLogFor(
+    handle: NotebookHandle,
+    page: PageData,
+  ): Promise<{ file: string; changes: DeviceChanges; newest: number; first: boolean; winners: Map<string, WinningChange> } | null> {
+    const device = this.collabDevice?.id ?? this.deviceId;
     const base = this.baselines.get(page);
-    if (!device || !base) return;
-    await this.pullChanges(handle, page);
+    if (!device || !base) return null;
+    if (!this.collabDevice && !(await this.fs.exists(this.changesDir(handle.dirPath, page.id)))) return null;
+    await this.pullChangesNow(handle, page);
     const logs = await this.readChangeLogs(handle.dirPath, page.id);
     let newest = 0;
     for (const log of logs) for (const change of Object.values(log.items)) newest = Math.max(newest, change.t);
-    const own = logs.find((l) => l.device === device.id);
-    const next: DeviceChanges = { device: device.id, items: { ...own?.items } };
-    if (!recordChanges(page, base, next, newest)) return;
-    const file = joinVaultPath(this.changesDir(handle.dirPath, page.id), `${sanitizeFilename(device.id, "device")}.json`);
-    await this.fs.writeText(file, JSON.stringify(next));
-    this.changeLogCache.delete(file);
+    const own = logs.find((l) => l.device === device);
+    const next: DeviceChanges = { device, items: { ...own?.items } };
+    const file = joinVaultPath(this.changesDir(handle.dirPath, page.id), `${sanitizeFilename(device, "device")}.json`);
+    return { file, changes: next, newest, first: !own, winners: winningChanges(logs) };
   }
 
-  /** Adds pages other devices created to the open notebook. Returns how many arrived. */
-  async pullPages(handle: NotebookHandle, pages: PageData[]): Promise<number> {
+  /**
+   * Adds pages other devices created to the open notebook. Returns how many arrived. All of them go
+   * into `pages` in one go, inside `around`, so the caller can keep track of the page on screen.
+   * Pages trashed on another device leave `pages` at the same time, unless they have unsaved edits.
+   */
+  async pullPages(
+    handle: NotebookHandle,
+    pages: PageData[],
+    around: (insert: () => void) => void = (insert) => insert(),
+  ): Promise<number> {
     const known = this.knownIds.get(handle.metadata);
     const path = this.notebookMetadataPath(handle.dirPath);
     if (!known || !(await this.fs.exists(path))) return 0;
     const disk = parseNotebookMetadata(await this.fs.readText(path));
     if (disk.recovered || disk.data.id !== handle.metadata.id) return 0;
-    let count = 0;
+    this.mergeRemovals(handle.metadata, disk.data);
+    const arrived: { page: PageData; after: string | null; filename: string }[] = [];
     for (const { id, after } of this.pagesAddedOnDisk(handle.metadata, disk.data, known.pages)) {
       const filename = disk.data.pageFiles[id];
       const file = joinVaultPath(handle.dirPath, "pages", filename);
@@ -1108,15 +1244,35 @@ export class NotebookStore {
       parsed.data.id = id;
       this.remember(parsed.data, parsed.warnings.length > 0 ? null : raw);
       await this.pullChanges(handle, parsed.data, true);
-      if (pages.some((p) => p.id === id)) continue;
-      const at = after ? pages.findIndex((p) => p.id === after) + 1 : 0;
-      pages.splice(at, 0, parsed.data);
-      handle.metadata.pageOrder.splice(at, 0, id);
-      handle.metadata.pageFiles[id] = filename;
-      known.pages.add(id);
-      count++;
+      arrived.push({ page: parsed.data, after, filename });
     }
-    if (count > 0) this.renumberPages(pages);
+    let count = 0;
+    const insert = () => {
+      for (const { page, after, filename } of arrived) {
+        // Added or trashed here while the files were being read
+        const removal = handle.metadata.pageRemovals?.[page.id];
+        if (pages.some((p) => p.id === page.id) || removal?.gone || (known.pages.has(page.id) && !removal)) continue;
+        const at = after ? pages.findIndex((p) => p.id === after) + 1 : 0;
+        pages.splice(at, 0, page);
+        handle.metadata.pageOrder.splice(at, 0, page.id);
+        handle.metadata.pageFiles[page.id] = filename;
+        known.pages.add(page.id);
+        count++;
+      }
+      for (const id of trashed()) {
+        const at = pages.findIndex((p) => p.id === id);
+        if (pages.length <= 1 || this.hasUnsavedChanges(pages[at])) {
+          this.markRemoval(handle.metadata, id, false);
+          continue;
+        }
+        pages.splice(at, 1);
+        handle.metadata.pageOrder = handle.metadata.pageOrder.filter((other) => other !== id);
+        delete handle.metadata.pageFiles[id];
+      }
+      this.renumberPages(pages);
+    };
+    const trashed = () => pages.flatMap((p) => (handle.metadata.pageRemovals?.[p.id]?.gone ? [p.id] : []));
+    if (arrived.length > 0 || trashed().length > 0) around(insert);
     return count;
   }
 
@@ -1247,11 +1403,8 @@ export class NotebookStore {
       const dims = resolvePageDimensions(sizePreset, orientation, opts.customDimensions);
       const id = opts.id && !handle.metadata.pageFiles[opts.id] ? opts.id : generateId("pg");
 
-      let filename = formatPageFilename(fileNum);
-      while (usedFiles.has(filename)) {
-        fileNum++;
-        filename = formatPageFilename(fileNum);
-      }
+      let filename = newPageFilename(fileNum);
+      while (usedFiles.has(filename)) filename = newPageFilename(fileNum);
       usedFiles.add(filename);
       fileNum++;
 
@@ -1320,14 +1473,25 @@ export class NotebookStore {
       pdfLinks: src.pdfLinks ? src.pdfLinks.map((l) => ({ ...l, bbox: { ...l.bbox }, action: { ...l.action } })) : undefined,
     });
     cloned.rotation = src.rotation;
-    cloned.strokes = src.strokes.map((s) => ({
-      ...s,
-      id: generateId("str"),
-      points: s.points.map((pt) => ({ ...pt })),
-      style: { ...s.style },
-      bbox: { ...s.bbox },
-    }));
-    cloned.elements = src.elements.map((el) => ({ ...el, id: generateId("el") }));
+    if (src.title !== undefined) cloned.title = src.title;
+    if (src.bookmark) cloned.bookmark = { ...src.bookmark, id: generateId("bm") };
+    // Deep copies: text runs and shape corners must not be shared with the original
+    const copy = <T extends Stroke | PageElement>(item: T, id: string): T => {
+      const made = { ...(JSON.parse(JSON.stringify(item)) as T), id };
+      delete made.by;
+      return made;
+    };
+    const newIds = new Map(src.elements.map((el) => [el.id, generateId("el")]));
+    cloned.strokes = src.strokes.map((s) => copy(s, generateId("str")));
+    cloned.elements = src.elements.map((el) => {
+      const made = copy(el, newIds.get(el.id)!);
+      if (made.type === "connector") {
+        // Tied to the copied shapes, not to those on the other page
+        if (made.fromElementId) made.fromElementId = newIds.get(made.fromElementId) ?? made.fromElementId;
+        if (made.toElementId) made.toElementId = newIds.get(made.toElementId) ?? made.toElementId;
+      }
+      return made;
+    });
     await this.savePage(handle, cloned, pages);
     return cloned;
   }
@@ -1401,6 +1565,7 @@ export class NotebookStore {
 
     handle.metadata.pageOrder = handle.metadata.pageOrder.filter((id) => id !== pageId);
     delete handle.metadata.pageFiles[pageId];
+    this.markRemoval(handle.metadata, pageId, true);
     this.renumberPages(pages);
     await this.saveMetadata(handle.dirPath, handle.metadata);
     await this.syncMarkdownBridge(handle, pages);
@@ -1495,6 +1660,7 @@ export class NotebookStore {
       const id = meta.pageOrder.includes(page.id) ? generateId("pg") : page.id;
       meta.pageOrder.push(id);
       meta.pageFiles[id] = target.split("/").pop()!;
+      if (meta.pageRemovals?.[id]) this.markRemoval(meta, id, false);
     });
   }
 
@@ -1538,7 +1704,7 @@ export class NotebookStore {
     filename: string,
     data: Uint8Array,
   ): Promise<string> {
-    const safeName = sanitizeFilename(filename, "attachment.bin");
+    const safeName = this.sharedName(sanitizeFilename(filename, "attachment.bin"), contentTag(data));
     const dir = joinVaultPath(dirPath, "attachments");
     const wanted = joinVaultPath(dir, safeName);
     if ((await this.fs.exists(wanted)) && (await this.fs.stat(wanted))?.size === data.byteLength) {
@@ -1559,7 +1725,10 @@ export class NotebookStore {
     audioBytes: Uint8Array,
     extension = "webm",
   ): Promise<AudioRecordingMeta> {
-    const safeName = sanitizeFilename(`${recordingMeta.title || recordingMeta.id}.${extension}`);
+    const safeName = this.sharedName(
+      sanitizeFilename(`${recordingMeta.title || recordingMeta.id}.${extension}`),
+      recordingMeta.id.slice(-6),
+    );
     const fullPath = await this.freePath(joinVaultPath(handle.dirPath, "audio"), safeName);
     const relPath = joinVaultPath("audio", fullPath.split("/").pop()!);
     await this.fs.writeBinary(fullPath, audioBytes);

@@ -62,7 +62,7 @@ export const TIP_SECTIONS: TipSection[] = [
       {
         id: "start-autosave",
         title: "There is no Save button",
-        body: "Every stroke is autosaved a moment after you lift the pen, with a write-ahead recovery journal, so a crash or a closed laptop never loses more than the last stroke. Older states of each page are kept in Page Version History.",
+        body: "Your strokes are autosaved a moment after you lift the pen, and at least every few seconds while you keep writing, with a write-ahead recovery journal: a crash or a closed laptop loses at most the last few seconds. Older states of each page are kept in Page Version History.",
         level: "start",
       },
       {
@@ -339,7 +339,7 @@ export const TIP_SECTIONS: TipSection[] = [
       {
         id: "pages-options",
         title: "Page options",
-        body: "The sliders button opens page options: change this page's paper and tint, rotate it 90°, duplicate it, move it up or down, move it to Trash, open its version history, toggle palm rejection and record audio or video.",
+        body: "The sliders button opens page options: change this page's paper and tint, open its version history, toggle palm rejection and record audio or video. Rotate, duplicate and trash pages from the page sidebar.",
         level: "everyday",
       },
       {
@@ -419,7 +419,7 @@ export const TIP_SECTIONS: TipSection[] = [
       {
         id: "export-formats",
         title: "Export in open formats",
-        body: "The export button saves a vector PDF (links kept, with an invisible searchable text layer), SVG, PNG, Markdown with SVGs, or a .librenote archive that another LibreNotes can open losslessly.",
+        body: "The export button saves a vector PDF (links kept, with an invisible searchable text layer), SVG, Markdown with SVGs, or a .librenote archive that another LibreNotes can open losslessly.",
         level: "everyday",
       },
     ],
@@ -649,7 +649,7 @@ export const TIP_SECTIONS: TipSection[] = [
       {
         id: "lib-organise",
         title: "Favorites, tags and trash",
-        body: "Star notebooks to pin them in Favorites, filter by tag, and restore anything from Trash within the retention period (Settings → Trash retention).",
+        body: "Star notebooks to pin them in Favorites, filter by tag, and restore anything from Trash. Nothing there is deleted on its own; items older than Settings → Trash retention can be cleared together.",
         level: "everyday",
       },
     ],
@@ -675,7 +675,7 @@ export const TIP_SECTIONS: TipSection[] = [
       {
         id: "priv-collab",
         title: "Work together on one notebook",
-        body: "Share the vault with Obsidian Sync, Syncthing or similar, then turn on Settings → Collaboration on every device and name each one. Ink from all devices is merged after each sync, and Page options → Collaborate shows who wrote what.",
+        body: "Share the vault with Obsidian Sync, Syncthing or similar, then turn on Settings → Troubleshooting → Collaboration on every device and name each one. Ink from all devices is merged after each sync, and Page options → Collaborate shows who wrote what.",
       },
       {
         id: "priv-reindex",

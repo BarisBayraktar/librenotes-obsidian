@@ -75,8 +75,9 @@ describe("PDF Export & Import, SVG Export, Markdown Export & Multi-Format Archiv
 
     // 3. SVG Export: verifies galaxy linearGradient AND safe XML escaping of <script>
     const svg = new SvgExporter().exportPageToSvg(loaded.pages[0]);
-    expect(svg).toContain('id="ln-eff-galaxy"');
-    expect(svg).toContain("url(#ln-eff-galaxy)");
+    const gradient = /<linearGradient id="(ln-eff-galaxy-[\w-]+)"/.exec(svg)?.[1];
+    expect(gradient).toBeTruthy();
+    expect(svg).toContain(`url(#${gradient})`);
     expect(svg).not.toContain("<script>");
     expect(svg).toContain("&lt;script&gt;");
 

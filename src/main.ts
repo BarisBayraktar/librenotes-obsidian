@@ -78,9 +78,12 @@ export default class LibreNotesPlugin extends Plugin {
 
     // Native Obsidian page links point at stable blocks in the generated .note.md bridge.
     // Intercept those exact links so clicking a backlink/search result opens the ink canvas page.
-    this.registerDomEvent(document, "click", (ev: MouseEvent) => {
-      void this.obsidianIntegration.handleInternalLinkClick(ev);
-    }, { capture: true });
+    const followPageLinks = (doc: Document) =>
+      this.registerDomEvent(doc, "click", (ev: MouseEvent) => {
+        void this.obsidianIntegration.handleInternalLinkClick(ev);
+      }, { capture: true });
+    followPageLinks(document);
+    this.registerEvent(this.app.workspace.on("window-open", (_view, win) => followPageLinks(win.document)));
 
     // Register custom LibreNotes crystal + open book + fountain nib ribbon icon
     addIcon("librenotes-logo", LIBRENOTES_RIBBON_ICON_INNER);
@@ -184,6 +187,16 @@ export default class LibreNotesPlugin extends Plugin {
     this.registerCanvasCommands();
 
     this.addSettingTab(new LibreNotesSettingTab(this.app, this));
+
+    // Obsidian waits a moment for these when it closes: the page being written and a running recording
+    this.registerEvent(
+      this.app.workspace.on("quit", (tasks) => {
+        for (const leaf of this.app.workspace.getLeavesOfType(VIEW_TYPE_LIBRENOTES_CANVAS)) {
+          const view = leaf.view;
+          if (view instanceof CanvasView) tasks.add(() => view.settleNotebook());
+        }
+      }),
+    );
 
     // Index existing notebooks & pin LibreNotes shortcut in Left Sidebar once layout is ready
     this.app.workspace.onLayoutReady(() => {
@@ -303,9 +316,11 @@ export default class LibreNotesPlugin extends Plugin {
   async rebuildVaultSearchIndex(): Promise<void> {
     this.searchEngine.clear();
     const notebooks = await this.store.listNotebooks();
+    const rescued: string[] = [];
     for (const handle of notebooks) {
       try {
         const loaded = await this.store.loadNotebook(handle.dirPath);
+        if (loaded.recoveryReport.recoveredPages.length > 0) rescued.push(loaded.handle.metadata.title);
         this.searchEngine.indexNotebook(
           loaded.handle.dirPath,
           loaded.handle.metadata,
@@ -315,6 +330,9 @@ export default class LibreNotesPlugin extends Plugin {
       } catch {
         // Skip corrupt folders gracefully
       }
+    }
+    if (rescued.length > 0) {
+      new Notice(`LibreNotes brought back writing that was not saved when Obsidian last closed, in: ${rescued.join(", ")}`, 10000);
     }
   }
 
@@ -386,6 +404,7 @@ export default class LibreNotesPlugin extends Plugin {
 
   applyCollab(): void {
     this.store.collabDevice = this.settings.collabEnabled ? { ...this.device } : null;
+    this.store.deviceId = this.device.id;
   }
 
   // ─── Renaming, moving and trashing notebooks that are open ─────────────────
@@ -436,5 +455,12 @@ export default class LibreNotesPlugin extends Plugin {
 
   async saveSettings(): Promise<void> {
     await this.saveData(this.settings);
+  }
+
+  /** Makes open notebooks use pen, gesture and undo settings that were just changed. */
+  applySettingsToOpenViews(): void {
+    for (const leaf of this.app.workspace.getLeavesOfType(VIEW_TYPE_LIBRENOTES_CANVAS)) {
+      if (leaf.view instanceof CanvasView) leaf.view.applySettings();
+    }
   }
 }

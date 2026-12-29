@@ -83,6 +83,8 @@ export class EraserEngine {
         // Also check eraser endpoints against stroke segment for fast thin strokes
         if (pointToSegmentDistance(e0, pts[i - 1], pts[i]) <= threshold) return true;
         if (pointToSegmentDistance(e1, pts[i - 1], pts[i]) <= threshold) return true;
+        // A fast swipe can cross a long segment far from all four ends
+        if (segmentsCross(e0, e1, pts[i - 1], pts[i])) return true;
       }
     }
     return false;
@@ -156,4 +158,10 @@ export class EraserEngine {
       audioEndMs: frag[frag.length - 1].audioTimeMs ?? stroke.audioEndMs,
     }));
   }
+}
+
+/** Whether segments AB and CD cross each other (touching ends are found by distance instead). */
+function segmentsCross(a: Point2D, b: Point2D, c: Point2D, d: Point2D): boolean {
+  const side = (p: Point2D, q: Point2D, r: Point2D) => (q.x - p.x) * (r.y - p.y) - (q.y - p.y) * (r.x - p.x);
+  return side(a, b, c) * side(a, b, d) < 0 && side(c, d, a) * side(c, d, b) < 0;
 }

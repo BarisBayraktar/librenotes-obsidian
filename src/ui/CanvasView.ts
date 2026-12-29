@@ -15,7 +15,7 @@ import { StrokeEngine } from "../ink/StrokeEngine";
 import { BrushEngine, INK_EFFECTS, getInkEffectDef } from "../ink/BrushEngine";
 import { EraserEngine } from "../ink/EraserEngine";
 import { StylusInputManager, type NormalizedPointerInput } from "../ink/StylusInputManager";
-import { Viewport } from "../canvas/Viewport";
+import { quarterTurns, Viewport } from "../canvas/Viewport";
 import { GestureEngine } from "../canvas/GestureEngine";
 import { PageRenderer, type RenderOverlayState } from "../canvas/PageRenderer";
 import { TileRenderer } from "../canvas/TileRenderer";
@@ -45,7 +45,7 @@ import { AudioSyncEngine, type CompletedRecording } from "../audio/AudioSyncEngi
 import { CanvasVideoRecorder } from "../audio/CanvasVideoRecorder";
 import { SpeechTranscriber } from "../audio/SpeechTranscriber";
 import { MarkdownConverter, type ConversionTarget } from "../recognition/MarkdownConverter";
-import { PdfImporter } from "../pdf/PdfImporter";
+import { outlineOfFile, PdfImporter } from "../pdf/PdfImporter";
 import { PdfAnnotator } from "../pdf/PdfAnnotator";
 import {
   joinPieces,
@@ -82,6 +82,7 @@ import { CalculatorPanel } from "./CalculatorPanel";
 import { formatLatexForCanvas } from "../tools/ScientificCalculator";
 import { fitTextBox } from "../canvas/RichText";
 import { generateId } from "../utils/id";
+import { imageMime } from "../utils/image";
 import { bboxIntersects, mergeBBoxes } from "../utils/math";
 import type { LectureMarker, LectureMarkerKind } from "../types/notebook";
 import type { RichTextParagraph } from "../types/elements";
@@ -150,6 +151,56 @@ const PEN_SIZES = [1, 1.8, 2.4, 3.6, 5, 8];
 const HIGHLIGHTER_SIZES = [8, 12, 16, 22, 30];
 
 /** Undoes a removal: removed items return to their old stacking place, anything added since is kept. */
+/** Edits wait at most this long for a save, however busy the pen is. */
+const MAX_UNSAVED_MS = 5000;
+
+/** Rotation (radians) that makes a new element stand upright on a page shown turned. */
+function uprightAngle(page: PageData): number {
+  const turns = quarterTurns(page.rotation);
+  return turns === 0 ? 0 : -(turns * Math.PI) / 2;
+}
+
+function rotatePoint(p: Point2D, angle: number): Point2D {
+  const cos = Math.cos(angle);
+  const sin = Math.sin(angle);
+  return { x: p.x * cos - p.y * sin, y: p.x * sin + p.y * cos };
+}
+
+/** Where the element's own top-left corner is on the page. Elements turn around their centre. */
+function topLeftCorner(el: PageElement): Point2D {
+  if (!el.rotation) return { x: el.x, y: el.y };
+  const half = rotatePoint({ x: -el.width / 2, y: -el.height / 2 }, el.rotation);
+  return { x: el.x + el.width / 2 + half.x, y: el.y + el.height / 2 + half.y };
+}
+
+function moveCornerTo(el: PageElement, corner: Point2D): void {
+  const now = topLeftCorner(el);
+  el.x += corner.x - now.x;
+  el.y += corner.y - now.y;
+}
+
+/** Turns a new element, laid out around `at` as on an unturned page, so it reads upright on screen. */
+function standUpright(page: PageData, el: PageElement, at: Point2D): void {
+  const angle = uprightAngle(page);
+  if (angle === 0) return;
+  const offset = rotatePoint({ x: el.x - at.x, y: el.y - at.y }, angle);
+  el.rotation = angle;
+  moveCornerTo(el, { x: at.x + offset.x, y: at.y + offset.y });
+}
+
+/** Changes an element's size without its top-left corner moving. */
+function keepingCorner(el: PageElement, resize: () => void): void {
+  const corner = topLeftCorner(el);
+  resize();
+  moveCornerTo(el, corner);
+}
+
+/** True when `p` is on the element (which may be turned), or at most `pad` away. */
+function hitsElement(el: PageElement, p: Point2D, pad = 0, height = el.height): boolean {
+  const d = rotatePoint({ x: p.x - topLeftCorner(el).x, y: p.y - topLeftCorner(el).y }, -(el.rotation || 0));
+  return d.x >= -pad && d.x <= el.width + pad && d.y >= -pad && d.y <= height + pad;
+}
+
 function putBack<T extends { id: string }>(before: readonly T[], removed: ReadonlySet<string>, now: readonly T[]): T[] {
   const current = new Set(now.map((item) => item.id));
   const known = new Set(before.map((item) => item.id));
@@ -275,6 +326,9 @@ export class CanvasView extends ItemView {
   private spotlightScreenPos: Point2D | null = null;
   private hoveredPdfLinkId: string | null = null;
   private searchHighlights: BoundingBox[] = [];
+  private searchQuery = "";
+  /** Put the cursor back into the search box when the workspace around it is rebuilt */
+  private focusSearch = false;
 
   // Lecture workspace
   private lectureNeighbours: { prev?: LectureEntry; next?: LectureEntry } = {};
@@ -308,6 +362,8 @@ export class CanvasView extends ItemView {
 
   // Interactive on-canvas editor state (Text / Sticky Note / LaTeX)
   private editingElementId: string | null = null;
+  /** The box being typed in as it was before, so the whole edit is one undo step (null: just created) */
+  private editSession: { page: PageData; id: string; before: PageElement | null; list: PageElement[] } | null = null;
   private overlayLayerEl: HTMLElement | null = null;
   private activeEditorEl: HTMLElement | null = null;
   private textMeasureCtx: CanvasRenderingContext2D | null = null;
@@ -318,8 +374,9 @@ export class CanvasView extends ItemView {
   private coverBgKey = "";
 
   // PDF / Link jump history stack (supports Back/Forward buttons & PDF /Named /GoBack /GoForward)
-  private navBackStack: number[] = [];
-  private navForwardStack: number[] = [];
+  // Page ids, because page numbers change when pages are added, moved or trashed
+  private navBackStack: string[] = [];
+  private navForwardStack: string[] = [];
 
   // Runtime caches (bounded LRU for huge 700+ page PDFs)
   private pdfCanvasCache = new Map<string, HTMLCanvasElement>();
@@ -328,6 +385,8 @@ export class CanvasView extends ItemView {
   private readonly maxCachedPdfThumbs = 60;
   private thumbObserver: IntersectionObserver | null = null;
   private imageCache = new Map<string, HTMLImageElement>();
+  /** The drawing each cached sticker picture was made from; undo or another device can change it */
+  private readonly stickerSvgs = new Map<string, string>();
   private backfilledPdfPaths = new Set<string>();
 
   // Pointer interaction state
@@ -372,6 +431,24 @@ export class CanvasView extends ItemView {
   private playbackRafId: number | null = null;
   private pendingEraseRemoved: Stroke[] = [];
   private pendingEraseAdded: Stroke[] = [];
+  /** The ink before the current erase, to put erased strokes back in their old order */
+  private eraseBefore: readonly Stroke[] = [];
+  /** Takes back what a finger's touch-down already did, if a second finger turns it into a pinch */
+  private undoTouchDown: (() => void) | null = null;
+  /** Since when there are edits waiting for the autosave */
+  private unsavedSinceMs: number | null = null;
+  /** A notebook is being read: the old one is still on screen but must not take new ink */
+  private openingNotebook = false;
+  /** Pages arrived while the pen was down: rebuild the page list at the next look */
+  private pageListChanged = false;
+  private windowListeners: AbortController | null = null;
+  /** The recording picked in the playback bar, while another one may still be loaded */
+  private chosenRecordingId: string | null = null;
+  private playbackRate = 1;
+  private audioPlayBtn: HTMLElement | null = null;
+  /** The pen and highlighter preset that changes to size and colour are saved in */
+  private lastPenPresetId: string | undefined;
+  private lastHighlighterPresetId: string | undefined;
   /** Fading glowing Laser Pointer trail (never modifies page strokes!) */
   private laserTrail: { x: number; y: number; time: number }[] = [];
   /** Vertical space insertion anchor Y */
@@ -402,11 +479,12 @@ export class CanvasView extends ItemView {
       plugin.settings.penPresets.find((p) => p.id === plugin.settings.activePresetId) ??
       plugin.settings.penPresets[0];
     this.activeStyle = { ...activePreset.style };
-    const defaultPen =
-      plugin.settings.penPresets.find((p) => !p.style.brush.startsWith("highlighter")) ??
-      activePreset;
-    const defaultHl =
-      plugin.settings.penPresets.find((p) => p.style.brush.startsWith("highlighter")) ?? {
+    const isHighlighter = (p: PenPreset) => p.style.brush.startsWith("highlighter");
+    const defaultPen = isHighlighter(activePreset)
+      ? plugin.settings.penPresets.find((p) => !isHighlighter(p)) ?? activePreset
+      : activePreset;
+    const defaultHl: { id?: string; style: StrokeStyle } =
+      (isHighlighter(activePreset) ? activePreset : plugin.settings.penPresets.find(isHighlighter)) ?? {
         style: {
           brush: "highlighter-chisel",
           width: 16,
@@ -421,6 +499,8 @@ export class CanvasView extends ItemView {
       };
     this.lastPenStyle = { ...defaultPen.style };
     this.lastHighlighterStyle = { ...defaultHl.style };
+    this.lastPenPresetId = isHighlighter(defaultPen) ? undefined : defaultPen.id;
+    this.lastHighlighterPresetId = defaultHl.id;
     this.eraserMode = plugin.settings.defaultEraserMode;
     this.eraserRadius = plugin.settings.eraserRadiusPt;
     this.showPageSidebar = plugin.settings.showPageThumbnailsSidebar;
@@ -446,6 +526,14 @@ export class CanvasView extends ItemView {
       // Samsung S Pen side button arrives as buttons=1 + pressure=0 in Android WebView
       zeroPressureBarrelQuirk: Platform.isAndroidApp,
     });
+    this.audioEngine.onInputEnded = () => {
+      new Notice("The microphone was disconnected. Saving what was recorded so far.", 8000);
+      if (this.audioEngine.isRecording()) void this.toggleAudioRecording();
+    };
+    this.videoRecorder.onInputEnded = (stillRecording) => {
+      if (stillRecording) new Notice("The microphone was disconnected. The video goes on without sound.", 8000);
+      else void this.stopVideoRecordingAndSave(true);
+    };
     this.undoManager = new UndoManager(plugin.settings.maxUndoSteps);
     this.mdConverter = new MarkdownConverter(plugin.recognizer);
 
@@ -454,6 +542,10 @@ export class CanvasView extends ItemView {
       onTwoFingerUndo: () => this.performUndo(),
       onThreeFingerRedo: () => this.performRedo(),
       onSingleTap: (clientX, clientY) => this.handleInteractiveTap(clientX, clientY),
+      canvasOrigin: () => {
+        const rect = this.canvasEl?.getBoundingClientRect();
+        return { x: rect?.left ?? 0, y: rect?.top ?? 0 };
+      },
       onDoubleTapZoom: (sx, sy) => {
         if (Math.abs(this.viewport.zoom - 1.0) < 0.25) {
           this.viewport.zoomAt(2.0, sx, sy);
@@ -465,6 +557,17 @@ export class CanvasView extends ItemView {
     });
     this.gestureEngine.touchUndoRedoEnabled = plugin.settings.stylus.touchUndoRedoGestures;
     this.gestureEngine.doubleTapZoomEnabled = plugin.settings.stylus.doubleTapZoom;
+  }
+
+  /** Takes over pen, gesture and undo settings changed while this notebook is open. */
+  applySettings(): void {
+    const { stylus, maxUndoSteps } = this.plugin.settings;
+    this.stylusManager.updateSettings(stylus);
+    this.strokeEngine.getPressureCurve().setGamma(stylus.pressureGamma);
+    this.undoManager.setMaxSteps(maxUndoSteps);
+    this.gestureEngine.touchUndoRedoEnabled = stylus.touchUndoRedoGestures;
+    this.gestureEngine.doubleTapZoomEnabled = stylus.doubleTapZoom;
+    if (this.notebook && this.activePointerId === null && !this.editingElementId) this.rebuildWorkspace();
   }
 
   getViewType(): string {
@@ -489,16 +592,25 @@ export class CanvasView extends ItemView {
   }
 
   async openNotebook(dirPath: string, initialPageNumber?: number): Promise<void> {
-    if (this.notebook && !this.audienceOf) {
-      try {
-        await this.settleNotebook();
-      } catch (err) {
-        // Switching now would drop the unsaved page
-        new Notice(`Could not save the open notebook, so it stays open: ${err instanceof Error ? err.message : String(err)}`, 8000);
-        return;
+    if (this.openingNotebook) return;
+    this.openingNotebook = true;
+    try {
+      if (this.notebook && !this.audienceOf) {
+        try {
+          await this.settleNotebook();
+        } catch (err) {
+          // Switching now would drop the unsaved page
+          new Notice(`Could not save the open notebook, so it stays open: ${err instanceof Error ? err.message : String(err)}`, 8000);
+          return;
+        }
       }
+      const loaded = await this.plugin.store.loadNotebook(dirPath, { opened: true });
+      // The old notebook takes no new ink meanwhile, but a menu or a dialog may still have changed it
+      if (this.notebook && !this.audienceOf) await this.saveOpenPage();
+      this.notebook = loaded;
+    } finally {
+      this.openingNotebook = false;
     }
-    this.notebook = await this.plugin.store.loadNotebook(dirPath, { opened: true });
     if (this.notebook.warnings.length > 0) {
       new Notice(`LibreNotes: ${this.notebook.warnings[0]}`, 5000);
     }
@@ -516,6 +628,14 @@ export class CanvasView extends ItemView {
     this.undoManager.clear();
     this.lassoTool.clearSelection();
     this.searchHighlights = [];
+    this.searchQuery = "";
+    // Pictures are cached by their path inside the notebook: "attachments/photo.png" is another one here
+    this.imageCache.clear();
+    this.stickerSvgs.clear();
+    this.coverBgImage = null;
+    this.coverBgKey = "";
+    // The old notebook's recording must not go on playing, or tie new ink to it
+    this.stopAudioPlayback();
     this.pdfCanvasCache.clear();
     this.pdfThumbCache.clear();
     this.thumbObserver?.disconnect();
@@ -552,17 +672,40 @@ export class CanvasView extends ItemView {
     const page = this.getCurrentPage();
     if (!store.collabDevice || !nb || !page || this.audienceOf || this.collabBusy) return;
     // Not in the middle of a stroke or while typing
-    if (this.activePointerId !== null || this.editingElementId) return;
+    if (this.activePointerId !== null || this.barrelEraseLast || this.editingElementId || this.openingNotebook) return;
     this.collabBusy = true;
     try {
       await this.announcePresence(nb, page);
-      const arrived = await store.pullPages(nb.handle, nb.pages);
-      if (arrived > 0 && this.notebook === nb) {
-        const shown = this.getCurrentPage() === page ? page : null;
-        const at = nb.pages.indexOf(shown ?? page);
+      let trashed = null as number | null;
+      const arrived = await store.pullPages(nb.handle, nb.pages, (insert) => {
+        // The page on screen keeps its place, whatever its number is afterwards
+        const shown = this.notebook === nb ? this.getCurrentPage() : null;
+        if (shown) this.finishGesture();
+        const before = nb.pages.slice();
+        insert();
+        if (before.some((p) => !nb.pages.includes(p))) this.pageListChanged = true;
+        if (!shown) return;
+        const at = nb.pages.indexOf(shown);
         if (at >= 0) this.currentPageIndex = at;
+        else trashed = Math.min(before.indexOf(shown), nb.pages.length - 1);
+      });
+      if (trashed !== null && this.notebook === nb) {
+        this.currentPageIndex = trashed;
+        this.undoManager.clear();
+        this.lassoTool.clearSelection();
+        this.pdfSelection = null;
+        this.updateSearchHighlights();
+        this.fitPageToWidth();
+        new Notice("The page you were on was moved to Trash on another device.");
+        await this.preloadCurrentPageAssets();
+      }
+      if (arrived > 0 && this.notebook === nb) {
         new Notice(arrived === 1 ? "A new page arrived from another device." : `${arrived} new pages arrived from other devices.`);
-        if (!this.editingElementId && this.activePointerId === null) this.rebuildWorkspace();
+        this.pageListChanged = true;
+      }
+      if (this.pageListChanged && this.notebook === nb && !this.editingElementId && this.activePointerId === null) {
+        this.pageListChanged = false;
+        this.rebuildWorkspace();
       }
       const changed = await store.pullChanges(nb.handle, page);
       if (this.showAuthors) this.devices = await store.listDevices(nb.handle.dirPath);
@@ -610,12 +753,15 @@ export class CanvasView extends ItemView {
     const zoom = this.viewport.zoom;
     const byDevice = new Map<string, BoundingBox[]>();
     const add = (by: string | undefined, box: BoundingBox) => {
-      if (by) byDevice.set(by, [...(byDevice.get(by) ?? []), box]);
+      if (!by) return;
+      const boxes = byDevice.get(by);
+      if (boxes) boxes.push(box);
+      else byDevice.set(by, [box]);
     };
     for (const s of page.strokes) add(s.by, s.bbox);
     for (const e of page.elements) add(e.by, { minX: e.x, minY: e.y, maxX: e.x + e.width, maxY: e.y + e.height });
     ctx.save();
-    ctx.setTransform(zoom * dpr, 0, 0, zoom * dpr, this.viewport.offsetX * dpr, this.viewport.offsetY * dpr);
+    ctx.setTransform(...this.viewport.canvasTransform(dpr));
     for (const [id, boxes] of byDevice) {
       const own = this.plugin.device.id === id ? this.plugin.device : undefined;
       const device = own ?? this.devices.find((d) => d.id === id);
@@ -656,10 +802,12 @@ export class CanvasView extends ItemView {
   /** Saves the open page and any running recording into this notebook, before it is left, renamed or moved. */
   async settleNotebook(): Promise<void> {
     for (const finish of [...this.windowDragCleanups]) finish();
+    this.finishGesture();
+    this.closeEditor();
     try {
       await this.finishRecordings();
     } finally {
-      await this.flushAutosave();
+      await this.saveOpenPage();
     }
   }
 
@@ -682,17 +830,40 @@ export class CanvasView extends ItemView {
     if (!nb) return;
     if (this.audioEngine.isRecording()) {
       const done = await this.audioEngine.stopRecording();
-      if (done) await this.storeAudioRecording(nb, done);
+      if (done) await this.storeAudioRecording(nb, done).catch((err: unknown) => this.offerRetry("audio recording", err, () => this.storeAudioRecording(nb, done)));
     }
     if (this.videoRecorder.isRecording()) await this.stopVideoRecordingAndSave(false);
   }
 
   private async storeAudioRecording(nb: LoadedNotebook, done: CompletedRecording): Promise<AudioRecordingMeta> {
-    if (this.recordingPageTimeline.length > 0) done.meta.pageTimeline = this.recordingPageTimeline;
-    this.recordingPageTimeline = [];
-    const saved = await this.plugin.store.saveAudioRecording(nb.handle, done.meta, done.bytes, done.extension);
-    await this.plugin.store.syncMarkdownBridge(nb.handle, nb.pages, nb.index);
+    if (!done.meta.pageTimeline) {
+      // Not on a second try: by then the list may belong to the next recording
+      if (this.recordingPageTimeline.length > 0) done.meta.pageTimeline = this.recordingPageTimeline;
+      this.recordingPageTimeline = [];
+    }
+    const store = this.plugin.store;
+    // A second try: the sound may already be in the vault, with only notebook.json missing it
+    const known = nb.handle.metadata.audioRecordings.find((r) => r.id === done.meta.id);
+    if (known) await store.saveMetadata(nb.handle.dirPath, nb.handle.metadata);
+    const saved = known ?? (await store.saveAudioRecording(nb.handle, done.meta, done.bytes, done.extension));
+    this.audioEngine.markSaved(done);
+    await store.syncMarkdownBridge(nb.handle, nb.pages, nb.index);
     return saved;
+  }
+
+  /** A recording that could not be written stays in memory, with a notice to tap for another try. */
+  private offerRetry(what: string, err: unknown, save: () => Promise<unknown>): void {
+    const reason = err instanceof Error ? err.message : String(err);
+    const notice = new Notice(`The ${what} could not be saved: ${reason}. Tap here to try again. It is lost if Obsidian closes first.`, 0);
+    notice.noticeEl?.addEventListener("click", () => {
+      save().then(
+        () => {
+          new Notice(`Saved the ${what}.`);
+          if (this.notebook) this.rebuildWorkspace();
+        },
+        (again: unknown) => this.offerRetry(what, again, save),
+      );
+    });
   }
 
   /**
@@ -729,24 +900,18 @@ export class CanvasView extends ItemView {
 
   async onOpen(): Promise<void> {
     this.registerInterval(window.setInterval(() => void this.pullCollaborators(), 4000));
-    this.registerDomEvent(window, "keydown", (ev: KeyboardEvent) => this.handleKeyDown(ev));
-    this.registerDomEvent(window, "resize", () => this.resizeCanvas());
-    // Stylus debugger: record where press events land window-wide (capture phase), to spot a
-    // platform redirecting S Pen contacts away from the canvas. No-op unless the debugger is on.
-    // Move/up types too, so a copied log shows whether Android delivers the button-held pen as
-    // mouse/touch events while its pen stream is silent (the ~1s delay before erasing starts).
-    for (const type of [
-      "pointerdown", "touchstart", "mousedown", "contextmenu", "selectstart",
-      "pointermove", "pointerup", "pointercancel", "mousemove", "mouseup", "auxclick",
-      "touchmove", "touchend", "touchcancel",
-    ] as const) {
-      this.registerDomEvent(window, type, (ev: Event) => this.logWindowEventForStylusDebug(ev), { capture: true });
+    this.listenToWindow(this.containerEl.win ?? window);
+    if (typeof this.containerEl.onWindowMigrated === "function") {
+      this.register(
+        this.containerEl.onWindowMigrated((win) => {
+          // Dragged into its own window or back: that window sends the key and resize events now
+          this.rafId = null;
+          this.listenToWindow(win);
+          if (this.notebook) this.rebuildWorkspace();
+        }),
+      );
     }
-    // Samsung S Pen: pressing the side button while hovering makes Android fire a mouse `contextmenu`
-    // that lands on Obsidian's workspace, not the canvas. Keep it away from Obsidian.
-    this.registerDomEvent(window, "contextmenu", (ev: MouseEvent) => this.swallowHoverBarrelContextMenu(ev), {
-      capture: true,
-    });
+    this.register(() => this.windowListeners?.abort());
     if (!this.notebook) {
       this.contentEl.empty();
       const empty = this.contentEl.createDiv({ cls: "ln-empty-state" });
@@ -758,6 +923,29 @@ export class CanvasView extends ItemView {
       btn.createSpan({ text: "Open Library" });
       btn.addEventListener("click", () => void this.plugin.openLibraryView());
     }
+  }
+
+  /** Listeners on the whole window this view is in. Replaces those on the window it was in before. */
+  private listenToWindow(win: Window): void {
+    this.windowListeners?.abort();
+    this.windowListeners = new AbortController();
+    const signal = this.windowListeners.signal;
+    win.addEventListener("keydown", (ev) => this.handleKeyDown(ev), { signal });
+    win.addEventListener("resize", () => this.resizeCanvas(), { signal });
+    // Stylus debugger: record where press events land window-wide (capture phase), to spot a
+    // platform redirecting S Pen contacts away from the canvas. No-op unless the debugger is on.
+    // Move/up types too, so a copied log shows whether Android delivers the button-held pen as
+    // mouse/touch events while its pen stream is silent (the ~1s delay before erasing starts).
+    for (const type of [
+      "pointerdown", "touchstart", "mousedown", "contextmenu", "selectstart",
+      "pointermove", "pointerup", "pointercancel", "mousemove", "mouseup", "auxclick",
+      "touchmove", "touchend", "touchcancel",
+    ] as const) {
+      win.addEventListener(type, (ev: Event) => this.logWindowEventForStylusDebug(ev), { signal, capture: true });
+    }
+    // Samsung S Pen: pressing the side button while hovering makes Android fire a mouse `contextmenu`
+    // that lands on Obsidian's workspace, not the canvas. Keep it away from Obsidian.
+    win.addEventListener("contextmenu", (ev) => this.swallowHoverBarrelContextMenu(ev), { signal, capture: true });
   }
 
   async onClose(): Promise<void> {
@@ -814,6 +1002,9 @@ export class CanvasView extends ItemView {
       return;
     }
     const root = this.contentEl;
+    const searchBox = root.querySelector<HTMLInputElement>(".ln-notebook-search");
+    if (searchBox && searchBox === root.ownerDocument.activeElement) this.focusSearch = true;
+    this.audioPlayBtn = null;
     root.empty();
     root.addClass("ln-canvas-root");
     if (this.plugin.settings.leftHandedMode) root.addClass("is-left-handed");
@@ -1108,7 +1299,7 @@ export class CanvasView extends ItemView {
         this.showPenPopover = false;
         this.showStickerDrawer = false;
         this.showPageOptions = false;
-        this.editingElementId = null;
+        this.closeEditor();
       }
       this.buildWorkspaceDom();
       this.resizeCanvas();
@@ -1147,7 +1338,7 @@ export class CanvasView extends ItemView {
 
     const exportBtn = rightPill.createEl("button", {
       cls: "ln-icon-btn",
-      attr: { type: "button", title: "Export Notebook / PDF / SVG / PNG", "aria-label": "Export" },
+      attr: { type: "button", title: "Export notebook (PDF, SVG, Markdown…)", "aria-label": "Export" },
     });
     appendIcon(exportBtn, "export", 16);
     exportBtn.addEventListener("click", () => {
@@ -1161,6 +1352,8 @@ export class CanvasView extends ItemView {
     appendIcon(searchBtn, "search", 16);
     searchBtn.addEventListener("click", () => {
       this.showSearchBar = !this.showSearchBar;
+      this.focusSearch = this.showSearchBar;
+      this.updateSearchHighlights();
       this.buildWorkspaceDom();
       this.resizeCanvas();
       this.scheduleRender();
@@ -1561,7 +1754,7 @@ export class CanvasView extends ItemView {
     this.showStickerDrawer = false;
     this.showSearchBar = false;
     this.editingFavDock = false;
-    this.editingElementId = null;
+    this.closeEditor();
     this.buildWorkspaceDom();
     this.fitPageToWidth();
     this.tileRenderer.markDirty();
@@ -2216,18 +2409,6 @@ export class CanvasView extends ItemView {
     appendIcon(titleWrap, "plus", 15);
     titleWrap.createSpan({ text: "Add Page & Insert" });
     const headActions = head.createDiv({ cls: "ln-inline-flex" });
-    if (this.plugin.settings.penPresets.length > 1) {
-      const delPresetBtn = headActions.createEl("button", {
-        cls: "ln-ghost-icon-btn ln-ghost-icon-sm",
-        attr: { type: "button", title: "Delete this preset from dock", "aria-label": "Delete preset" },
-      });
-      appendIcon(delPresetBtn, "trash", 14);
-      delPresetBtn.addEventListener("click", () => {
-        this.showPenPopover = false;
-        void this.deletePreset(this.plugin.settings.activePresetId);
-      });
-    }
-
     const closeBtn = headActions.createEl("button", {
       cls: "ln-ghost-icon-btn ln-ghost-icon-sm",
       text: "×",
@@ -2745,6 +2926,7 @@ export class CanvasView extends ItemView {
       const hlWrap = bar.createDiv({ cls: "ln-lasso-hl", attr: { title: "Highlight selected text" } });
       hlWrap.createSpan({ cls: "ln-subbar-label", text: "Highlight:" });
       const applyHl = (color: string | null) => {
+        const before = this.snapshotSelection(page);
         for (const el of selectedText) {
           const paras = getParagraphs(el);
           for (const para of paras) {
@@ -2756,6 +2938,7 @@ export class CanvasView extends ItemView {
           el.paragraphs = paras;
           el.updatedAt = Date.now();
         }
+        this.pushSelectionChange(page, "Highlight text", before);
         this.tileRenderer.markDirty();
         this.queueAutosave();
         this.scheduleRender();
@@ -2872,10 +3055,14 @@ export class CanvasView extends ItemView {
       const page = this.getCurrentPage();
       if (page) {
         let changed = false;
+        const before = this.snapshotSelection(page);
         for (const el of this.lassoTool.getSelectedElements(page)) {
           if (el.type === "sticker" && this.retintSticker(el, color)) changed = true;
         }
-        if (changed) this.queueAutosave();
+        if (changed) {
+          this.pushSelectionChange(page, "Recolor sticker", before);
+          this.queueAutosave();
+        }
       }
       paintColors();
       paintGrid();
@@ -3134,9 +3321,12 @@ export class CanvasView extends ItemView {
       sel.createEl("option", { value: r.id, text: `${r.title} (${formatClock(r.durationMs)})` });
     }
     const playing = this.audioEngine.getPlaybackState();
-    if (playing && recordings.some((r) => r.id === playing.audioId)) sel.value = playing.audioId;
+    const wanted = this.chosenRecordingId ?? playing?.audioId;
+    if (wanted && recordings.some((r) => r.id === wanted)) sel.value = wanted;
 
-    const playBtn = bar.createEl("button", { cls: "ln-btn-sm", text: "▶ Play" });
+    const playBtn = bar.createEl("button", { cls: "ln-btn-sm" });
+    this.audioPlayBtn = playBtn;
+    playBtn.setText(playing?.isPlaying && playing.audioId === sel.value ? "⏸ Pause" : "▶ Play");
     playBtn.addEventListener("click", () => void (async () => {
       const rec = recordings.find((r) => r.id === sel.value) ?? recordings[0];
       if (!rec) return;
@@ -3145,7 +3335,12 @@ export class CanvasView extends ItemView {
         this.audioEngine.pause();
         playBtn.setText("▶ Play");
       } else {
-        await this.ensureAudioLoaded(rec.id);
+        try {
+          await this.ensureAudioLoaded(rec.id);
+        } catch (err) {
+          new Notice(`This recording could not be opened: ${err instanceof Error ? err.message : String(err)}`);
+          return;
+        }
         this.audioEngine.play();
         playBtn.setText("⏸ Pause");
         this.startPlaybackRenderLoop();
@@ -3155,10 +3350,11 @@ export class CanvasView extends ItemView {
     const speedSel = bar.createEl("select", { cls: "ln-compact-select" });
     for (const spd of [0.75, 1, 1.25, 1.5, 2]) {
       const opt = speedSel.createEl("option", { value: String(spd), text: `${spd}x` });
-      if (spd === 1) opt.selected = true;
+      if (spd === this.playbackRate) opt.selected = true;
     }
     speedSel.addEventListener("change", () => {
-      this.audioEngine.setPlaybackRate(parseFloat(speedSel.value));
+      this.playbackRate = parseFloat(speedSel.value);
+      this.audioEngine.setPlaybackRate(this.playbackRate);
     });
 
     const selected = recordings.find((r) => r.id === sel.value) ?? recordings[0];
@@ -3184,6 +3380,8 @@ export class CanvasView extends ItemView {
 
     this.renderAudioTimeline(bar, () => recordings.find((r) => r.id === sel.value) ?? recordings[0]);
     sel.addEventListener("change", () => {
+      this.chosenRecordingId = sel.value;
+      this.audioEngine.pause();
       this.buildWorkspaceDom();
       this.resizeCanvas();
     });
@@ -3223,27 +3421,45 @@ export class CanvasView extends ItemView {
   private renderInNotebookSearchBar(root: HTMLElement): void {
     const bar = root.createDiv({ cls: "ln-subbar" });
     const input = bar.createEl("input", {
-      cls: "ln-search-input",
+      cls: "ln-search-input ln-notebook-search",
       attr: { type: "search", placeholder: "Search this notebook (handwriting, LaTeX, text, audio)…" },
     });
+    input.value = this.searchQuery;
     const resultsInfo = bar.createSpan({ cls: "ln-subbar-label" });
+    const showCount = () => resultsInfo.setText(this.searchQuery.trim() ? `${this.searchHits().length} match(es)` : "");
+    showCount();
 
     input.addEventListener("input", () => {
-      const hits = this.plugin.searchEngine.search(input.value, {
-        notebookId: this.notebook!.handle.metadata.id,
-      });
-      resultsInfo.setText(`${hits.length} match(es)`);
-      const page = this.getCurrentPage();
-      if (hits.length > 0 && hits[0].pageNumber && hits[0].pageNumber - 1 !== this.currentPageIndex) {
-        void this.goToPage(hits[0].pageNumber - 1);
-      }
-      this.searchHighlights = hits
-        .filter((h) => h.pageId === page?.id && h.bbox)
-        .map((h) => h.bbox!);
-      this.tileRenderer.markDirty();
-      this.scheduleRender();
+      this.searchQuery = input.value;
+      showCount();
+      const hits = this.searchHits();
+      const target = hits[0]?.pageNumber;
+      const here = this.getCurrentPage()?.id;
+      // Stay where there is a match; otherwise go to the best one
+      if (target && !hits.some((h) => h.pageId === here)) void this.goToPage(target - 1);
+      this.updateSearchHighlights();
     });
-    input.focus();
+    if (this.focusSearch) {
+      this.focusSearch = false;
+      input.focus();
+      input.setSelectionRange(input.value.length, input.value.length);
+    }
+  }
+
+  private searchHits(): ReturnType<LibreNotesPlugin["searchEngine"]["search"]> {
+    const id = this.notebook?.handle.metadata.id;
+    if (!id || !this.searchQuery.trim()) return [];
+    return this.plugin.searchEngine.search(this.searchQuery, { notebookId: id });
+  }
+
+  /** Marks the matches on the page on screen; none when the search bar is closed. */
+  private updateSearchHighlights(): void {
+    const pageId = this.getCurrentPage()?.id;
+    this.searchHighlights = this.showSearchBar
+      ? this.searchHits().flatMap((h) => (h.pageId === pageId && h.bbox ? [h.bbox] : []))
+      : [];
+    this.tileRenderer.markDirty();
+    this.scheduleRender();
   }
 
   private renderPageNavigatorSidebar(body: HTMLElement): void {
@@ -3426,11 +3642,14 @@ export class CanvasView extends ItemView {
       appendIcon(rot, "rotate", 13);
       rot.addEventListener("click", (e) => void (async () => {
         e.stopPropagation();
+        this.finishGesture();
+        this.closeEditor();
         await this.plugin.store.rotatePage(nb.handle, nb.pages, p.id, 90);
-        this.tileRenderer.markDirty();
-        this.scheduleRender();
         this.buildWorkspaceDom();
         this.resizeCanvas();
+        if (this.getCurrentPage() === p) this.fitPageToWidth();
+        this.tileRenderer.markDirty();
+        this.scheduleRender();
       })());
       if (nb.pages.length > 1) {
         const del = ops.createEl("button", {
@@ -3464,14 +3683,17 @@ export class CanvasView extends ItemView {
     if (!nb || !canvas.isConnected) return;
 
     const targetCssW = 160;
-    const aspect = Math.max(0.45, Math.min(2.2, page.height / Math.max(1, page.width)));
+    const view = new Viewport();
+    view.setPage(page);
+    const shown = view.shownSize;
+    const aspect = Math.max(0.45, Math.min(2.2, shown.height / Math.max(1, shown.width)));
     const targetCssH = Math.round(targetCssW * aspect);
     const dpr = Math.min(2, window.devicePixelRatio || 1);
 
     canvas.width = Math.max(1, Math.round(targetCssW * dpr));
     canvas.height = Math.max(1, Math.round(targetCssH * dpr));
     canvas.addClass("ln-full-width");
-    canvas.style.aspectRatio = `${page.width} / ${page.height}`;
+    canvas.style.aspectRatio = `${shown.width} / ${shown.height}`;
 
     const drawWithAssets = (
       pdfImg: HTMLCanvasElement | null,
@@ -3480,11 +3702,12 @@ export class CanvasView extends ItemView {
       if (!canvas.isConnected) return;
       const ctx = canvas.getContext("2d");
       if (!ctx) return;
-      const scaleX = canvas.width / Math.max(1, page.width);
-      const scaleY = canvas.height / Math.max(1, page.height);
+      const scaleX = canvas.width / Math.max(1, shown.width);
+      const scaleY = canvas.height / Math.max(1, shown.height);
       ctx.setTransform(1, 0, 0, 1, 0, 0);
       ctx.clearRect(0, 0, canvas.width, canvas.height);
       ctx.setTransform(scaleX, 0, 0, scaleY, 0, 0);
+      ctx.transform(...view.canvasTransform(1));
       this.pageRenderer.renderPage(
         ctx,
         page,
@@ -3506,6 +3729,7 @@ export class CanvasView extends ItemView {
       const cover = nb.handle.metadata.cover;
       const img = new Image();
       img.onload = () => {
+        if (this.notebook !== nb) return;
         this.coverBgImage = img;
         drawWithAssets(null, img);
       };
@@ -3574,9 +3798,9 @@ export class CanvasView extends ItemView {
           }
           row.addEventListener("click", () => {
             if (node.action) {
-              void this.executePdfLinkAction(node.action);
+              void this.executePdfLinkAction(node.action, node.pdfPath);
             } else if (node.pdfPageNumber) {
-              void this.executePdfLinkAction({ kind: "goto", pdfPageNumber: node.pdfPageNumber });
+              void this.executePdfLinkAction({ kind: "goto", pdfPageNumber: node.pdfPageNumber }, node.pdfPath);
             }
           });
           if (node.children.length > 0) {
@@ -3812,12 +4036,14 @@ export class CanvasView extends ItemView {
   private clientToWorld(clientX: number, clientY: number): Point2D {
     if (!this.canvasEl) return { x: 0, y: 0 };
     const rect = this.canvasEl.getBoundingClientRect();
+    const page = this.getCurrentPage();
+    if (page) this.viewport.setPage(page);
     return this.viewport.screenToWorld(clientX - rect.left, clientY - rect.top);
   }
 
   private onPointerDown(ev: PointerEvent): void {
     const page = this.getCurrentPage();
-    if (!page || !this.canvasEl) return;
+    if (!page || !this.canvasEl || this.openingNotebook) return;
 
     const sample = this.stylusManager.extractSingleSample(ev);
     if (this.isPenButtonAsMouse(sample)) {
@@ -3923,7 +4149,9 @@ export class CanvasView extends ItemView {
     const world = this.clientToWorld(sample.clientX, sample.clientY);
     this.activePointerId = sample.pointerId;
     this.activePointerIsPen = sample.pointerType === "pen";
-    this.drawingTouch = null;
+    // Any finger's work can still turn into a pinch when a second one lands
+    this.drawingTouch = sample.pointerType === "touch" ? sample : null;
+    this.undoTouchDown = null;
     this.penContactStartMs = Date.now();
     this.penContactMaxDistPx = 0;
     try {
@@ -3947,14 +4175,7 @@ export class CanvasView extends ItemView {
       : (this.tempOverrideTool ?? this.activeTool);
 
     // If an interactive Text/Sticky/LaTeX editor is open and user clicks on canvas, commit & close it
-    if (this.editingElementId) {
-      this.removeIfEmptyText(page, this.editingElementId);
-      this.editingElementId = null;
-      this.renderInteractiveEditorOverlay();
-      this.tileRenderer.markDirty();
-      this.queueAutosave();
-      this.scheduleRender();
-    }
+    this.closeEditor();
 
     // Check ruler rotation handles & body drag first
     if (this.rulerTool.hitTestRotateHandle(world)) {
@@ -4019,7 +4240,6 @@ export class CanvasView extends ItemView {
     if (effectiveTool === "eraser") {
       this.pendingEraseRemoved = [];
       this.pendingEraseAdded = [];
-      if (sample.pointerType === "touch") this.drawingTouch = sample;
       this.applyEraserSegment(page, world, world);
       return;
     }
@@ -4035,15 +4255,22 @@ export class CanvasView extends ItemView {
     }
 
     if (effectiveTool === "text") {
+      this.undoTouchDown = () => this.closeEditor();
       this.openOrPlaceInteractiveText(page, world, false);
       return;
     }
     if (effectiveTool === "latex") {
+      this.undoTouchDown = () => this.closeEditor();
       this.openOrPlaceInteractiveText(page, world, true);
       return;
     }
     if (effectiveTool === "sticky") {
+      const known = new Set(page.elements.map((e) => e.id));
       this.openOrPlaceInteractiveSticky(page, world);
+      this.undoTouchDown = () => {
+        this.closeEditor();
+        if (page.elements.some((e) => !known.has(e.id))) this.undoManager.undo();
+      };
       return;
     }
     if (effectiveTool === "tape") {
@@ -4051,6 +4278,9 @@ export class CanvasView extends ItemView {
       const hitTape = this.hitTestTape(page, world);
       if (hitTape) {
         hitTape.revealed = !hitTape.revealed;
+        this.undoTouchDown = () => {
+          hitTape.revealed = !hitTape.revealed;
+        };
         this.tileRenderer.markDirty();
         this.queueAutosave();
         this.scheduleRender();
@@ -4096,11 +4326,12 @@ export class CanvasView extends ItemView {
         return;
       }
       this.placeSticker(page, world);
+      this.undoTouchDown = () => this.undoManager.undo();
       return;
     }
     if (effectiveTool === "wikilink") {
       new InsertWikilinkModal(this.app, this.plugin, (target, alias) => {
-        page.elements.push({
+        this.addElement(page, "Add link", {
           id: generateId("lnk"),
           type: "wikilink",
           target,
@@ -4110,20 +4341,16 @@ export class CanvasView extends ItemView {
           y: world.y,
           width: Math.max(110, (alias || target).length * 8.5 + 32),
           height: 30,
-          rotation: 0,
+          rotation: uprightAngle(page),
           zIndex: page.elements.length,
           createdAt: Date.now(),
           updatedAt: Date.now(),
         });
-        this.tileRenderer.markDirty();
-        this.queueAutosave();
-        this.scheduleRender();
       }).open();
       return;
     }
 
     // Pen / Highlighter / Shape drawing
-    if (sample.pointerType === "touch") this.drawingTouch = sample;
     const constrained = this.rulerTool.beginStrokeNearRuler(world);
     this.strokeEngine.beginStroke(
       constrained.x,
@@ -4141,29 +4368,59 @@ export class CanvasView extends ItemView {
     this.scheduleRender();
   }
 
-  /** A second finger landed while the first was drawing: drop that mark and hand both to the gestures. */
+  /** A second finger landed while the first was at work: take that back and hand both to the gestures. */
   private turnDrawingIntoPinch(page: PageData, first: NormalizedPointerInput): void {
     this.clearHoldToSnapTimer();
     this.strokeEngine.cancelStroke();
     this.rulerTool.endStroke();
     if (this.pendingEraseRemoved.length > 0) {
       const added = new Set(this.pendingEraseAdded.map((s) => s.id));
-      page.strokes = page.strokes.filter((s) => !added.has(s.id));
-      page.strokes.push(...this.pendingEraseRemoved.filter((s) => !added.has(s.id)));
-      this.tileRenderer.markDirty();
+      const removed = new Set(this.pendingEraseRemoved.map((s) => s.id));
+      page.strokes = putBack(this.eraseBefore, removed, page.strokes.filter((s) => !added.has(s.id)));
     }
     this.pendingEraseRemoved = [];
     this.pendingEraseAdded = [];
-    if (this.snapAdjust) {
-      this.snapAdjust = null;
-      this.queueAutosave();
+    this.snapAdjust = null;
+    if (this.selectionGestureBefore) {
+      const before = this.selectionGestureBefore;
+      this.pushSelectionChange(page, "Move selection", before);
+      this.undoManager.undo();
     }
+    this.selectionGesture = null;
+    this.draggingSelection = false;
+    this.selectionGestureBefore = null;
+    if (this.addSpaceItems) this.shiftItemsDown(this.addSpaceItems, -this.addSpaceItems.totalDy);
+    this.addSpaceItems = null;
+    this.addSpaceOriginY = null;
+    this.snipDrag = null;
+    this.tapeDragStart = null;
+    this.draftTape = null;
+    if (this.lassoTapStart) this.lassoTool.clearSelection();
+    this.lassoTapStart = null;
+    if (this.pdfSelection?.dragging) this.pdfSelection = null;
+    this.draggingRuler = false;
+    this.rotatingRuler = false;
+    this.panningWithMouse = false;
+    this.undoTouchDown?.();
+    this.undoTouchDown = null;
+    this.tempOverrideTool = null;
     this.activePointerId = null;
     this.drawingTouch = null;
     this.lastWorldPoint = null;
     this.pointerDownClientPos = null;
     this.gestureEngine.onTouchDown(first);
+    this.tileRenderer.markDirty();
+    this.queueAutosave();
     this.scheduleRender();
+  }
+
+  /** Ends whatever the pen, finger or mouse is doing now, as if it had been lifted here. */
+  private finishGesture(): void {
+    const page = this.getCurrentPage();
+    this.endBarrelDragErase(page);
+    if (this.activePointerId === null) return;
+    this.pointerDownClientPos = null; // not a click
+    this.finalizeActivePointer({ pointerId: this.activePointerId } as NormalizedPointerInput, page);
   }
 
   private onPointerMove(ev: PointerEvent): void {
@@ -4452,7 +4709,8 @@ export class CanvasView extends ItemView {
     this.stylusManager.onPointerUp(sample);
 
     if (sample.pointerType === "touch" && this.activePointerId !== sample.pointerId) {
-      this.gestureEngine.onTouchUp(sample);
+      if (ev.type === "pointercancel") this.gestureEngine.onTouchCancel(sample);
+      else this.gestureEngine.onTouchUp(sample);
       return;
     }
 
@@ -4465,6 +4723,7 @@ export class CanvasView extends ItemView {
     if (this.activePointerId !== sample.pointerId) return;
     this.activePointerId = null;
     this.drawingTouch = null;
+    this.undoTouchDown = null;
     if (this.activePointerIsPen) {
       const live = this.strokeEngine.getActiveStroke();
       const now = Date.now();
@@ -4604,13 +4863,15 @@ export class CanvasView extends ItemView {
       return;
     }
 
+    // Shapes are told apart better by every point the pen gave than by the thinned-out stroke
+    const rawPoints = this.strokeEngine.getActiveStroke()?.points.slice();
     const finished = this.strokeEngine.endStroke();
     this.rulerTool.endStroke();
     if (!finished) return;
 
     // Auto-recognize geometric shape when using Shape tool
     if (effectiveTool === "shape") {
-      const recognized = this.shapeRecognizer.recognize(finished);
+      const recognized = this.shapeRecognizer.recognize(rawPoints ? { ...finished, points: rawPoints } : finished);
       if (recognized) {
         const el = recognized.element;
         el.zIndex = page.elements.length;
@@ -4652,6 +4913,7 @@ export class CanvasView extends ItemView {
       const removedIds = new Set(this.pendingEraseRemoved.map((s) => s.id));
       const removed = this.pendingEraseRemoved.filter((s) => !addedIds.has(s.id));
       const added = this.pendingEraseAdded.filter((s) => !removedIds.has(s.id));
+      const before = this.eraseBefore;
       this.undoManager.pushExecuted({
         label: "Erase ink",
         timestamp: Date.now(),
@@ -4662,8 +4924,7 @@ export class CanvasView extends ItemView {
         },
         undo: () => {
           const addSet = new Set(added.map((s) => s.id));
-          page.strokes = page.strokes.filter((s) => !addSet.has(s.id));
-          page.strokes.push(...removed);
+          page.strokes = putBack(before, new Set(removed.map((s) => s.id)), page.strokes.filter((s) => !addSet.has(s.id)));
         },
       });
       this.queueAutosave();
@@ -4727,6 +4988,7 @@ export class CanvasView extends ItemView {
     );
     if (res.removedStrokeIds.length === 0) return;
 
+    if (this.pendingEraseRemoved.length === 0) this.eraseBefore = page.strokes;
     const remSet = new Set(res.removedStrokeIds);
     for (const s of page.strokes) {
       if (remSet.has(s.id)) this.pendingEraseRemoved.push(s);
@@ -4758,7 +5020,11 @@ export class CanvasView extends ItemView {
 
   /** Records an edit already made to the selected items (same items, new values) as one undo step. */
   private pushSelectionChange(page: PageData, label: string, before: SelectionSnapshot): void {
-    const after = this.snapshotSelection(page);
+    this.pushItemsChange(page, label, before, this.snapshotSelection(page));
+  }
+
+  /** One undo step for items that went from `before` to `after` (deep copies). */
+  private pushItemsChange(page: PageData, label: string, before: SelectionSnapshot, after: SelectionSnapshot): void {
     // Only the fields this edit changed, so undoing a move keeps text typed after it
     const put = (live: object, saved: object, other: object | undefined) => {
       const to = JSON.parse(JSON.stringify(saved)) as Record<string, unknown>;
@@ -5078,8 +5344,10 @@ export class CanvasView extends ItemView {
     }
     const bar = this.pdfTextBarEl;
     const box = mergeBBoxes(sel.rects);
-    const top = this.viewport.worldToScreen(box.minX, box.minY);
-    const bottom = this.viewport.worldToScreen(box.maxX, box.maxY);
+    const a = this.viewport.worldToScreen(box.minX, box.minY);
+    const b = this.viewport.worldToScreen(box.maxX, box.maxY);
+    const top = { x: Math.min(a.x, b.x), y: Math.min(a.y, b.y) };
+    const bottom = { x: Math.max(a.x, b.x), y: Math.max(a.y, b.y) };
     const maxLeft = Math.max(8, this.stageEl.clientWidth - bar.offsetWidth - 8);
     const maxTop = Math.max(8, this.stageEl.clientHeight - bar.offsetHeight - 8);
     const above = top.y - bar.offsetHeight - 10;
@@ -5351,7 +5619,7 @@ export class CanvasView extends ItemView {
 
     if (target === "wikilink") {
       const clean = res.output.replace(/^\[\[|\]\]$/g, "");
-      page.elements.push({
+      this.addElement(page, "Convert to link", {
         id: generateId("lnk"),
         type: "wikilink",
         target: clean,
@@ -5366,7 +5634,7 @@ export class CanvasView extends ItemView {
         updatedAt: Date.now(),
       });
     } else {
-      page.elements.push({
+      this.addElement(page, "Convert to text", {
         id: generateId("txt"),
         type: "text",
         content: res.output,
@@ -5392,6 +5660,29 @@ export class CanvasView extends ItemView {
     new Notice(`Converted to ${target}: ${res.output}`);
   }
 
+  /** Puts a new element on `page` as one undo step. The page may have been turned while a dialog was open. */
+  private addElement(page: PageData, label: string, el: PageElement, nb = this.notebook): void {
+    if (this.getCurrentPage() !== page) {
+      if (!nb?.pages.includes(page)) return;
+      page.elements.push(el);
+      this.plugin.store
+        .savePage(nb.handle, page, nb.pages, nb.index, { syncMarkdown: this.plugin.settings.autoSyncMarkdown })
+        .catch((err: unknown) => new Notice(`Could not save page ${page.pageNumber}: ${err instanceof Error ? err.message : String(err)}`));
+      return;
+    }
+    this.undoManager.execute({
+      label,
+      timestamp: Date.now(),
+      execute: () => page.elements.push(el),
+      undo: () => {
+        page.elements = page.elements.filter((e) => e.id !== el.id);
+      },
+    });
+    this.tileRenderer.markDirty();
+    this.queueAutosave();
+    this.scheduleRender();
+  }
+
   private hitTestTape(page: PageData, world: Point2D): TapeElement | null {
     for (let i = page.elements.length - 1; i >= 0; i--) {
       const e = page.elements[i];
@@ -5413,16 +5704,10 @@ export class CanvasView extends ItemView {
 
   private openOrPlaceInteractiveText(page: PageData, world: Point2D, asLatex: boolean): void {
     const existing = page.elements.find(
-      (e): e is TextElement =>
-        e.type === "text" &&
-        world.x >= e.x - 6 &&
-        world.x <= e.x + e.width + 6 &&
-        world.y >= e.y - 6 &&
-        world.y <= e.y + e.height + 6,
+      (e): e is TextElement => e.type === "text" && hitsElement(e, world, 6),
     );
     if (existing) {
-      this.editingElementId = existing.id;
-      this.renderInteractiveEditorOverlay();
+      this.openEditor(page, existing);
       return;
     }
 
@@ -5449,26 +5734,21 @@ export class CanvasView extends ItemView {
       createdAt: Date.now(),
       updatedAt: Date.now(),
     };
+    standUpright(page, el, world);
     page.elements.push(el);
-    this.editingElementId = el.id;
+    this.openEditor(page, el, true);
     this.tileRenderer.markDirty();
     this.queueAutosave();
-    this.renderInteractiveEditorOverlay();
     this.scheduleRender();
   }
 
   private openOrPlaceInteractiveSticky(page: PageData, world: Point2D): void {
     const existing = page.elements.find(
       (e): e is StickyNoteElement =>
-        e.type === "sticky-note" &&
-        world.x >= e.x &&
-        world.x <= e.x + e.width &&
-        world.y >= e.y &&
-        world.y <= e.y + (e.collapsed ? 30 : e.height),
+        e.type === "sticky-note" && hitsElement(e, world, 0, e.collapsed ? 30 : e.height),
     );
     if (existing) {
-      this.editingElementId = existing.id;
-      this.renderInteractiveEditorOverlay();
+      this.openEditor(page, existing);
       return;
     }
 
@@ -5488,11 +5768,11 @@ export class CanvasView extends ItemView {
       createdAt: Date.now(),
       updatedAt: Date.now(),
     };
+    standUpright(page, el, world);
     page.elements.push(el);
-    this.editingElementId = el.id;
+    this.openEditor(page, el, true);
     this.tileRenderer.markDirty();
     this.queueAutosave();
-    this.renderInteractiveEditorOverlay();
     this.scheduleRender();
   }
 
@@ -5515,23 +5795,74 @@ export class CanvasView extends ItemView {
       y: center.y - 28,
       width: Math.max(180, latexExpr.length * 11 + 36),
       height: 46,
-      rotation: 0,
+      rotation: uprightAngle(page),
       zIndex: page.elements.length,
       createdAt: Date.now(),
       updatedAt: Date.now(),
     };
-    this.undoManager.execute({
-      label: "Insert math equation",
-      timestamp: Date.now(),
-      execute: () => page.elements.push(el),
-      undo: () => {
-        page.elements = page.elements.filter((e) => e.id !== el.id);
-      },
-    });
+    this.addElement(page, "Insert math equation", el);
+    new Notice("Inserted equation onto page.");
+  }
+
+  /** Starts typing in a text box, sticky note or equation. `created`: it was just put on the page. */
+  private openEditor(page: PageData, el: PageElement, created = false): void {
+    this.closeEditor();
+    this.editSession = {
+      page,
+      id: el.id,
+      before: created ? null : (JSON.parse(JSON.stringify(el)) as PageElement),
+      list: page.elements,
+    };
+    this.editingElementId = el.id;
+    this.renderInteractiveEditorOverlay();
+  }
+
+  /** Ends typing. Everything done to the box since it was opened becomes one undo step. */
+  private closeEditor(): void {
+    const session = this.editSession;
+    const id = this.editingElementId;
+    this.editSession = null;
+    this.editingElementId = null;
+    if (id === null) return;
+    this.renderInteractiveEditorOverlay();
+    if (!session) return;
+    const { page, before, list } = session;
+    const placed = page.elements.find((e) => e.id === id);
+    this.removeIfEmptyText(page, id);
+    const now = page.elements.find((e) => e.id === id);
+    const remove = () => {
+      page.elements = page.elements.filter((e) => e.id !== id);
+    };
+    if (!before && now) {
+      this.undoManager.pushExecuted({
+        label: now.type === "sticky-note" ? "Add sticky note" : "Add text",
+        timestamp: Date.now(),
+        execute: () => page.elements.push(now),
+        undo: remove,
+      });
+    } else if (before && now) {
+      const { updatedAt: _a, ...was } = before;
+      const { updatedAt: _b, ...is } = now;
+      if (JSON.stringify(was) !== JSON.stringify(is)) {
+        now.updatedAt = Date.now();
+        const after = JSON.parse(JSON.stringify(now)) as PageElement;
+        this.pushItemsChange(page, "Edit text", { strokes: [], elements: [before] }, { strokes: [], elements: [after] });
+      }
+    } else if (before && (placed || list.some((e) => e.id === id))) {
+      // Deleted with its bin button, or emptied
+      const old = list.map((e) => (e.id === id ? before : e));
+      this.undoManager.pushExecuted({
+        label: "Delete text",
+        timestamp: Date.now(),
+        execute: remove,
+        undo: () => {
+          page.elements = putBack(old, new Set([id]), page.elements);
+        },
+      });
+    }
     this.tileRenderer.markDirty();
     this.queueAutosave();
     this.scheduleRender();
-    new Notice("Inserted equation onto page.");
   }
 
   private renderInteractiveEditorOverlay(): void {
@@ -5568,18 +5899,20 @@ export class CanvasView extends ItemView {
     let origY = el.y;
     const onMove = (ev: PointerEvent) => {
       if (!dragging) return;
-      el.x = origX + (ev.clientX - startClientX) / this.viewport.zoom;
-      el.y = origY + (ev.clientY - startClientY) / this.viewport.zoom;
+      const moved = this.viewport.screenVectorToWorld(ev.clientX - startClientX, ev.clientY - startClientY);
+      el.x = origX + moved.x;
+      el.y = origY + moved.y;
       this.syncInteractiveEditorPosition();
       this.tileRenderer.markDirty();
       this.scheduleRender();
     };
+    const win = card.win ?? window;
     const onUp = () => {
       if (!dragging) return;
       dragging = false;
-      window.removeEventListener("pointermove", onMove);
-      window.removeEventListener("pointerup", onUp);
-      window.removeEventListener("pointercancel", onUp);
+      win.removeEventListener("pointermove", onMove);
+      win.removeEventListener("pointerup", onUp);
+      win.removeEventListener("pointercancel", onUp);
       this.windowDragCleanups.delete(onUp);
       this.queueAutosave();
     };
@@ -5590,9 +5923,9 @@ export class CanvasView extends ItemView {
       startClientY = ev.clientY;
       origX = el.x;
       origY = el.y;
-      window.addEventListener("pointermove", onMove);
-      window.addEventListener("pointerup", onUp);
-      window.addEventListener("pointercancel", onUp);
+      win.addEventListener("pointermove", onMove);
+      win.addEventListener("pointerup", onUp);
+      win.addEventListener("pointercancel", onUp);
       this.windowDragCleanups.add(onUp);
     });
 
@@ -5685,11 +6018,7 @@ export class CanvasView extends ItemView {
     appendIcon(delBtn, "trash", 12);
     delBtn.addEventListener("click", () => {
       page.elements = page.elements.filter((item) => item.id !== el.id);
-      this.editingElementId = null;
-      this.renderInteractiveEditorOverlay();
-      this.tileRenderer.markDirty();
-      this.queueAutosave();
-      this.scheduleRender();
+      this.closeEditor();
     });
 
     const doneBtn = toolbar.createEl("button", {
@@ -5697,16 +6026,7 @@ export class CanvasView extends ItemView {
       text: "Done",
       attr: { type: "button" },
     });
-    doneBtn.addEventListener("click", () => {
-      if (el.type === "text" && !el.content.trim() && !(el.latex && el.latex.trim())) {
-        page.elements = page.elements.filter((item) => item.id !== el.id);
-      }
-      this.editingElementId = null;
-      this.renderInteractiveEditorOverlay();
-      this.tileRenderer.markDirty();
-      this.queueAutosave();
-      this.scheduleRender();
-    });
+    doneBtn.addEventListener("click", () => this.closeEditor());
 
     // Live LaTeX Preview + Quick Chips when editing LaTeX
     let latexPreview: HTMLElement | null = null;
@@ -5836,19 +6156,24 @@ export class CanvasView extends ItemView {
     let origH = el.height;
     const onResizeMove = (ev: PointerEvent) => {
       if (!resizing) return;
-      el.width = Math.max(afterResize ? 48 : 120, origW + (ev.clientX - rsX) / this.viewport.zoom);
-      el.height = Math.max(48, origH + (ev.clientY - rsY) / this.viewport.zoom);
+      const moved = this.viewport.screenVectorToWorld(ev.clientX - rsX, ev.clientY - rsY);
+      const along = rotatePoint(moved, -(el.rotation || 0));
+      keepingCorner(el, () => {
+        el.width = Math.max(afterResize ? 48 : 120, origW + along.x);
+        el.height = Math.max(48, origH + along.y);
+      });
       afterResize?.();
       this.syncInteractiveEditorPosition();
       this.tileRenderer.markDirty();
       this.scheduleRender();
     };
+    const win = card.win ?? window;
     const onResizeUp = () => {
       if (!resizing) return;
       resizing = false;
-      window.removeEventListener("pointermove", onResizeMove);
-      window.removeEventListener("pointerup", onResizeUp);
-      window.removeEventListener("pointercancel", onResizeUp);
+      win.removeEventListener("pointermove", onResizeMove);
+      win.removeEventListener("pointerup", onResizeUp);
+      win.removeEventListener("pointercancel", onResizeUp);
       this.windowDragCleanups.delete(onResizeUp);
       this.queueAutosave();
     };
@@ -5860,9 +6185,9 @@ export class CanvasView extends ItemView {
       rsY = ev.clientY;
       origW = el.width;
       origH = el.height;
-      window.addEventListener("pointermove", onResizeMove);
-      window.addEventListener("pointerup", onResizeUp);
-      window.addEventListener("pointercancel", onResizeUp);
+      win.addEventListener("pointermove", onResizeMove);
+      win.addEventListener("pointerup", onResizeUp);
+      win.addEventListener("pointercancel", onResizeUp);
       this.windowDragCleanups.add(onResizeUp);
     });
 
@@ -5874,7 +6199,12 @@ export class CanvasView extends ItemView {
     if (!card || !page || !this.editingElementId) return;
     const el = page.elements.find((e) => e.id === this.editingElementId);
     if (!el) return;
-    const pos = this.viewport.worldToScreen(el.x, el.y);
+    const corner = topLeftCorner(el);
+    const pos = this.viewport.worldToScreen(corner.x, corner.y);
+    const turn = (el.rotation || 0) + (this.viewport.rotation * Math.PI) / 180;
+    const upright = Math.abs(Math.sin(turn)) < 1e-6 && Math.cos(turn) > 0;
+    card.style.transformOrigin = "0 0";
+    card.style.transform = upright ? "" : `rotate(${turn}rad)`;
     card.style.left = `${Math.round(pos.x)}px`;
     card.style.top = `${Math.round(pos.y)}px`;
     if (card.hasClass("is-onenote")) {
@@ -5894,7 +6224,14 @@ export class CanvasView extends ItemView {
     if (!this.textMeasureCtx) this.textMeasureCtx = activeDocument.createElement("canvas").getContext("2d");
     const ctx = this.textMeasureCtx;
     if (!ctx) return;
-    fitTextBox(ctx, el, Math.max(120, page.width - el.x - 24));
+    // From the box's corner to the edge of the page, in the direction the text runs
+    const corner = topLeftCorner(el);
+    const along = rotatePoint({ x: 1, y: 0 }, el.rotation || 0);
+    const room = Math.min(
+      along.x > 1e-6 ? (page.width - corner.x) / along.x : along.x < -1e-6 ? -corner.x / along.x : Infinity,
+      along.y > 1e-6 ? (page.height - corner.y) / along.y : along.y < -1e-6 ? -corner.y / along.y : Infinity,
+    );
+    keepingCorner(el, () => fitTextBox(ctx, el, Math.max(120, (Number.isFinite(room) ? room : page.width) - 24)));
   }
 
   /** Finishing a box that was never typed in removes it (OneNote never leaves empty containers). */
@@ -5937,23 +6274,13 @@ export class CanvasView extends ItemView {
             y: center.y - h * 0.5,
             width: w,
             height: h,
-            rotation: 0,
+            rotation: uprightAngle(page),
             zIndex: page.elements.length,
             createdAt: Date.now(),
             updatedAt: Date.now(),
           };
-          this.imageCache.set(relPath, img);
-          this.undoManager.execute({
-            label: "Insert image",
-            timestamp: Date.now(),
-            execute: () => page.elements.push(el),
-            undo: () => {
-              page.elements = page.elements.filter((e) => e.id !== el.id);
-            },
-          });
-          this.tileRenderer.markDirty();
-          this.queueAutosave();
-          this.scheduleRender();
+          if (this.notebook === nb) this.imageCache.set(relPath, img);
+          this.addElement(page, "Insert image", el, nb);
           new Notice(`Added image "${file.name}" to page.`);
         };
         img.src = blobUrl;
@@ -6181,6 +6508,18 @@ export class CanvasView extends ItemView {
     });
     // Select it so it can be moved, resized or recoloured straight away
     this.lassoTool.selectByIds([...ids], [], page);
+    const box = this.lassoTool.getSelectionState(page).bbox;
+    if (box && uprightAngle(page) !== 0) {
+      this.lassoTool.applyTransform(page, {
+        dx: 0,
+        dy: 0,
+        scaleX: 1,
+        scaleY: 1,
+        rotation: uprightAngle(page),
+        pivotX: (box.minX + box.maxX) * 0.5,
+        pivotY: (box.minY + box.maxY) * 0.5,
+      });
+    }
     this.tileRenderer.markDirty();
     this.queueAutosave();
     this.scheduleRender();
@@ -6210,7 +6549,7 @@ export class CanvasView extends ItemView {
         y: world.y - stamp.height / 2,
         width: stamp.width,
         height: stamp.height,
-        rotation: 0,
+        rotation: uprightAngle(page),
         zIndex: page.elements.length,
         createdAt: now,
         updatedAt: now,
@@ -6252,7 +6591,7 @@ export class CanvasView extends ItemView {
       y: world.y - def.defaultHeight * 0.5,
       width: def.defaultWidth,
       height: def.defaultHeight,
-      rotation: 0,
+      rotation: uprightAngle(page),
       zIndex: page.elements.length,
       createdAt: Date.now(),
       updatedAt: Date.now(),
@@ -6393,7 +6732,18 @@ export class CanvasView extends ItemView {
           `${now.getFullYear()}${pad(now.getMonth() + 1)}${pad(now.getDate())}-` +
           `${pad(now.getHours())}${pad(now.getMinutes())}${pad(now.getSeconds())}`;
         const filename = `lecture-video-${stamp}.${done.extension}`;
-        const relPath = await this.plugin.store.saveAttachment(nbDir, filename, done.bytes);
+        const save = async () => {
+          const path = await this.plugin.store.saveAttachment(nb.handle.dirPath, filename, done.bytes);
+          this.videoRecorder.markSaved(done);
+          return path;
+        };
+        let relPath: string;
+        try {
+          relPath = await save();
+        } catch (err) {
+          this.offerRetry("lecture video", err, save);
+          return;
+        }
         const fullPath = joinVaultPath(nbDir, relPath);
         const durLabel = this.formatDurationMs(done.durationMs);
         new Notice(`Saved lecture video (${durLabel}) to ${fullPath}`, 6000);
@@ -6774,6 +7124,8 @@ export class CanvasView extends ItemView {
   private async followReplayPage(audioId: string, timeMs: number): Promise<void> {
     const nb = this.notebook;
     if (!nb || this.replayTurningPage || !this.isInkReplayOn(audioId)) return;
+    // Someone is writing or typing here: turning the page now would tear that apart
+    if (this.activePointerId !== null || this.barrelEraseLast || this.editingElementId) return;
     const rec = nb.handle.metadata.audioRecordings.find((r) => r.id === audioId);
     if (!rec) return;
     let pageId: string | undefined;
@@ -6866,7 +7218,9 @@ export class CanvasView extends ItemView {
   private fitAudiencePage(): void {
     const page = this.getCurrentPage();
     if (!page || !this.stageEl) return;
-    this.viewport.fitToPage(page.width, page.height, this.stageEl.clientWidth, this.stageEl.clientHeight, 12);
+    this.viewport.setPage(page);
+    const size = this.viewport.shownSize;
+    this.viewport.fitToPage(size.width, size.height, this.stageEl.clientWidth, this.stageEl.clientHeight, 12);
     this.tileRenderer.markDirty();
     this.scheduleRender();
   }
@@ -6902,8 +7256,14 @@ export class CanvasView extends ItemView {
     if (this.audioEngine.isRecording()) {
       const nb = this.notebook;
       const done = await this.audioEngine.stopRecording();
-      if (done) {
-        const savedMeta = await this.storeAudioRecording(nb, done);
+      const savedMeta = done
+        ? await this.storeAudioRecording(nb, done).catch((err: unknown) => {
+            this.offerRetry("audio recording", err, () => this.storeAudioRecording(nb, done));
+            return null;
+          })
+        : null;
+      if (done && savedMeta) {
+        const durationMs = done.meta.durationMs;
         const fullPath = joinVaultPath(nb.handle.dirPath, savedMeta.filePath);
         const durLabel = this.formatDurationMs(done.meta.durationMs);
         new Notice(`Saved synchronized audio "${done.meta.title}".`);
@@ -6916,7 +7276,7 @@ export class CanvasView extends ItemView {
 
         new RecordingPreviewModal(this.app, {
           onClosed: () => {
-            if (lecture && !discarded && this.notebook === nb) this.openLectureDashboard({ durationMs: done.meta.durationMs });
+            if (lecture && !discarded && this.notebook === nb) this.openLectureDashboard({ durationMs });
           },
           kind: "audio",
           bytes: done.bytes,
@@ -6931,6 +7291,7 @@ export class CanvasView extends ItemView {
               (r) => r.id !== savedMeta.id,
             );
             await this.plugin.store.saveMetadata(nb.handle.dirPath, nb.handle.metadata);
+            await this.plugin.store.syncMarkdownBridge(nb.handle, nb.pages, nb.index);
             this.buildWorkspaceDom();
             this.resizeCanvas();
           },
@@ -6980,6 +7341,15 @@ export class CanvasView extends ItemView {
     const fullPath = joinVaultPath(this.notebook.handle.dirPath, rec.filePath);
     const bytes = await this.plugin.fsAdapter.readBinary(fullPath);
     this.audioEngine.loadForPlayback(rec.id, bytes, rec.mimeType);
+    this.audioEngine.setPlaybackRate(this.playbackRate);
+    this.chosenRecordingId = rec.id;
+  }
+
+  private stopAudioPlayback(): void {
+    this.audioEngine.stopPlayback();
+    this.chosenRecordingId = null;
+    if (this.playbackRafId !== null) window.cancelAnimationFrame(this.playbackRafId);
+    this.playbackRafId = null;
   }
 
   private startPlaybackRenderLoop(): void {
@@ -6987,6 +7357,7 @@ export class CanvasView extends ItemView {
       const st = this.audioEngine.getPlaybackState();
       if (!st || !st.isPlaying) {
         this.playbackRafId = null;
+        this.audioPlayBtn?.setText("▶ Play");
         this.tileRenderer.markDirty();
         this.scheduleRender();
         return;
@@ -7029,26 +7400,17 @@ export class CanvasView extends ItemView {
       const hitEditable = page.elements.find(
         (e) =>
           (e.type === "sticky-note" || e.type === "text") &&
-          world.x >= e.x &&
-          world.x <= e.x + e.width &&
-          world.y >= e.y &&
-          world.y <= e.y + (e.type === "sticky-note" && e.collapsed ? 30 : e.height),
+          hitsElement(e, world, 0, e.type === "sticky-note" && e.collapsed ? 30 : e.height),
       );
       if (hitEditable) {
-        this.editingElementId = hitEditable.id;
-        this.renderInteractiveEditorOverlay();
+        this.openEditor(page, hitEditable);
         return true;
       }
     }
 
     // 2. Obsidian [[Wikilink]] chip
     const hitWiki = page.elements.find(
-      (e) =>
-        e.type === "wikilink" &&
-        world.x >= e.x &&
-        world.x <= e.x + e.width &&
-        world.y >= e.y &&
-        world.y <= e.y + e.height,
+      (e) => e.type === "wikilink" && hitsElement(e, world),
     );
     if (hitWiki && hitWiki.type === "wikilink") {
       void this.plugin.obsidianIntegration.openWikilink(
@@ -7071,8 +7433,9 @@ export class CanvasView extends ItemView {
 
   /**
    * Executes a PDF navigation macro or link action (GoTo, Named, URI, Remote GoTo).
+   * `pdfPath` is the PDF the action comes from; the current page's PDF if left out.
    */
-  private async executePdfLinkAction(action: PdfLinkAction): Promise<void> {
+  private async executePdfLinkAction(action: PdfLinkAction, pdfPath?: string): Promise<void> {
     if (!this.notebook) return;
     const page = this.getCurrentPage();
 
@@ -7080,7 +7443,7 @@ export class CanvasView extends ItemView {
       const targetIdx = resolvePdfLinkTargetPageIndex(
         this.notebook.pages,
         action.pdfPageNumber,
-        page?.pdfBackground?.pdfPath,
+        pdfPath ?? page?.pdfBackground?.pdfPath,
       );
       if (targetIdx === null) {
         new Notice(`Target PDF page ${action.pdfPageNumber} is not in this notebook.`);
@@ -7149,17 +7512,22 @@ export class CanvasView extends ItemView {
   }
 
   private async navigateHistoryBack(): Promise<void> {
-    if (this.navBackStack.length === 0) return;
-    const prevIdx = this.navBackStack.pop()!;
-    this.navForwardStack.push(this.currentPageIndex);
-    await this.goToPage(prevIdx, { recordHistory: false });
+    await this.stepHistory(this.navBackStack, this.navForwardStack);
   }
 
   private async navigateHistoryForward(): Promise<void> {
-    if (this.navForwardStack.length === 0) return;
-    const nextIdx = this.navForwardStack.pop()!;
-    this.navBackStack.push(this.currentPageIndex);
-    await this.goToPage(nextIdx, { recordHistory: false });
+    await this.stepHistory(this.navForwardStack, this.navBackStack);
+  }
+
+  private async stepHistory(from: string[], to: string[]): Promise<void> {
+    const here = this.getCurrentPage();
+    for (let id = from.pop(); id !== undefined; id = from.pop()) {
+      const at = this.notebook?.pages.findIndex((p) => p.id === id) ?? -1;
+      if (at < 0 || at === this.currentPageIndex) continue; // Trashed meanwhile
+      if (here) to.push(here.id);
+      await this.goToPage(at, { recordHistory: false });
+      return;
+    }
   }
 
   /**
@@ -7202,7 +7570,10 @@ export class CanvasView extends ItemView {
           }
         }
         if (extracted.outline.length > 0) {
-          nb.handle.metadata.pdfOutline = extracted.outline;
+          nb.handle.metadata.pdfOutline = [
+            ...(nb.handle.metadata.pdfOutline ?? []),
+            ...outlineOfFile(extracted.outline, relPath),
+          ];
           updatedAny = true;
         }
       } catch {
@@ -7220,7 +7591,16 @@ export class CanvasView extends ItemView {
 
   // ─── Undo/Redo, Page Switching, Autosave, Rendering ────────────────────────
 
+  /** A drag that is still moving items has no undo step yet; undoing under it would mix both up. */
+  private dragInProgress(): boolean {
+    return Boolean(
+      this.selectionGestureBefore || this.addSpaceItems || this.draftTape || this.snapAdjust || this.pendingEraseRemoved.length > 0,
+    );
+  }
+
   private performUndo(): void {
+    if (this.dragInProgress()) return;
+    this.closeEditor();
     if (this.undoManager.undo()) {
       this.tileRenderer.markDirty();
       this.queueAutosave();
@@ -7229,6 +7609,8 @@ export class CanvasView extends ItemView {
   }
 
   private performRedo(): void {
+    if (this.dragInProgress()) return;
+    this.closeEditor();
     if (this.undoManager.redo()) {
       this.tileRenderer.markDirty();
       this.queueAutosave();
@@ -7273,16 +7655,22 @@ export class CanvasView extends ItemView {
     this.activeStyle = { ...preset.style };
     const isHl = preset.style.brush.startsWith("highlighter");
     this.activeTool = isHl ? "highlighter" : "pen";
-    if (isHl) this.lastHighlighterStyle = { ...preset.style };
-    else this.lastPenStyle = { ...preset.style };
+    if (isHl) {
+      this.lastHighlighterStyle = { ...preset.style };
+      this.lastHighlighterPresetId = preset.id;
+    } else {
+      this.lastPenStyle = { ...preset.style };
+      this.lastPenPresetId = preset.id;
+    }
     void this.plugin.saveSettings();
   }
 
   private syncActivePreset(): void {
-    const preset = this.plugin.settings.penPresets.find(
-      (p) => p.id === this.plugin.settings.activePresetId,
-    );
-    if (preset) {
+    // Not simply the active preset: with a pen preset active, the highlighter tool must not overwrite it
+    const isHl = this.activeStyle.brush.startsWith("highlighter");
+    const id = isHl ? this.lastHighlighterPresetId : this.lastPenPresetId;
+    const preset = this.plugin.settings.penPresets.find((p) => p.id === id);
+    if (preset && preset.style.brush.startsWith("highlighter") === isHl) {
       preset.style = { ...this.activeStyle };
       void this.plugin.saveSettings();
     }
@@ -7309,39 +7697,56 @@ export class CanvasView extends ItemView {
     index: number,
     options?: { recordHistory?: boolean; scrollToX?: number; scrollToY?: number },
   ): Promise<void> {
-    if (!this.notebook) return;
-    const clamped = Math.max(0, Math.min(this.notebook.pages.length - 1, index));
+    const nb = this.notebook;
+    if (!nb) return;
+    const clamped = Math.max(0, Math.min(nb.pages.length - 1, index));
     if (clamped === this.currentPageIndex) {
       if (options?.scrollToY !== undefined && this.stageEl) {
-        this.viewport.offsetY = Math.min(24, -(options.scrollToY * this.viewport.zoom) + 36);
+        this.scrollToPagePoint(options.scrollToX ?? 0, options.scrollToY);
         this.scheduleRender();
       }
       return;
     }
 
-    if (options?.recordHistory) {
-      this.navBackStack.push(this.currentPageIndex);
+    const target = nb.pages[clamped];
+    const left = this.getCurrentPage();
+    try {
+      await this.saveOpenPage();
+    } catch (err) {
+      new Notice(`This page could not be saved, so it stays open: ${err instanceof Error ? err.message : String(err)}`, 8000);
+      return;
+    }
+    // Meanwhile another notebook may have been opened, or pages added before this one
+    const at = nb.pages.indexOf(target);
+    if (this.notebook !== nb || at < 0) return;
+    if (options?.recordHistory && left) {
+      this.navBackStack.push(left.id);
       if (this.navBackStack.length > 50) this.navBackStack.shift();
       this.navForwardStack = [];
     }
-
-    await this.flushAutosave();
-    this.currentPageIndex = clamped;
+    this.currentPageIndex = at;
     if (this.audioEngine.isRecording()) {
-      this.recordingPageTimeline.push({ timeMs: this.audioEngine.getRecordingElapsedMs(), pageId: this.notebook.pages[clamped].id });
+      this.recordingPageTimeline.push({ timeMs: this.audioEngine.getRecordingElapsedMs(), pageId: target.id });
     }
     this.hoveredPdfLinkId = null;
-    this.notebook.handle.metadata.lastPageId = this.notebook.pages[clamped].id;
+    nb.handle.metadata.lastPageId = target.id;
     this.lassoTool.clearSelection();
     this.undoManager.clear();
+    this.updateSearchHighlights();
+    this.fitPageToWidth();
     await this.preloadCurrentPageAssets();
+    if (this.getCurrentPage() !== target) return; // Turned again while its pictures were loading
     this.buildWorkspaceDom();
     this.fitPageToWidth();
-    if (options?.scrollToY !== undefined) {
-      this.viewport.offsetY = Math.min(24, -(options.scrollToY * this.viewport.zoom) + 36);
-    }
+    if (options?.scrollToY !== undefined) this.scrollToPagePoint(options.scrollToX ?? 0, options.scrollToY);
     this.tileRenderer.markDirty();
     this.scheduleRender();
+  }
+
+  /** Scrolls so a point of the page is near the top of the view. */
+  private scrollToPagePoint(x: number, y: number): void {
+    const p = this.viewport.worldToShown(x, y);
+    this.viewport.offsetY = Math.min(24, -(p.y * this.viewport.zoom) + 36);
   }
 
   private async preloadCurrentPageAssets(): Promise<void> {
@@ -7357,6 +7762,7 @@ export class CanvasView extends ItemView {
         this.coverBgKey = cacheKey;
         const img = new Image();
         img.onload = () => {
+          if (this.coverBgKey !== cacheKey) return; // Another cover was asked for meanwhile
           this.coverBgImage = img;
           this.tileRenderer.markDirty();
           this.scheduleRender();
@@ -7379,13 +7785,14 @@ export class CanvasView extends ItemView {
           const full = joinVaultPath(nb.handle.dirPath, el.src);
           if (await this.plugin.fsAdapter.exists(full)) {
             const bytes = await this.plugin.fsAdapter.readBinary(full);
-            const url = URL.createObjectURL(new Blob([bytes.slice().buffer]));
+            const url = URL.createObjectURL(new Blob([bytes.slice().buffer], { type: imageMime(bytes, el.src) }));
             const img = new Image();
             img.onload = () => {
               this.tileRenderer.markDirty();
               this.scheduleRender();
             };
             img.src = url;
+            if (this.notebook !== nb) return;
             this.imageCache.set(el.src, img);
           }
         } catch {
@@ -7437,7 +7844,8 @@ export class CanvasView extends ItemView {
 
   private cacheStickerSvg(elementId: string, svgMarkup: string): void {
     const key = `sticker:${elementId}`;
-    if (this.imageCache.has(key) || typeof Image === "undefined") return;
+    if (typeof Image === "undefined" || (this.imageCache.has(key) && this.stickerSvgs.get(key) === svgMarkup)) return;
+    this.stickerSvgs.set(key, svgMarkup);
     const img = new Image();
     img.onload = () => {
       this.tileRenderer.markDirty();
@@ -7449,10 +7857,28 @@ export class CanvasView extends ItemView {
 
   private queueAutosave(): void {
     if (this.autosaveTimer !== null) window.clearTimeout(this.autosaveTimer);
+    this.unsavedSinceMs ??= Date.now();
+    // Writing without a pause must not put the save off forever
+    const delay = this.plugin.settings.autosaveDelayMs;
+    const latest = this.unsavedSinceMs + Math.max(MAX_UNSAVED_MS, delay) - Date.now();
     this.autosaveTimer = window.setTimeout(() => {
       this.autosaveTimer = null;
-      void this.flushAutosave();
-    }, this.plugin.settings.autosaveDelayMs);
+      this.flushAutosave().catch((err: unknown) => {
+        new Notice(`LibreNotes could not save this page: ${err instanceof Error ? err.message : String(err)}`, 8000);
+        this.queueAutosave();
+      });
+    }, Math.max(0, Math.min(delay, latest)));
+  }
+
+  /** Saves the open page before it is left, with ink and typing that arrive while it is being saved. */
+  private async saveOpenPage(): Promise<void> {
+    for (;;) {
+      const page = this.getCurrentPage();
+      await this.flushAutosave();
+      this.finishGesture();
+      this.closeEditor();
+      if (!page || this.getCurrentPage() !== page || !this.plugin.store.hasUnsavedChanges(page)) return;
+    }
   }
 
   private async flushAutosave(): Promise<void> {
@@ -7460,6 +7886,7 @@ export class CanvasView extends ItemView {
       window.clearTimeout(this.autosaveTimer);
       this.autosaveTimer = null;
     }
+    this.unsavedSinceMs = null;
     if (!this.notebook) return;
     const page = this.getCurrentPage();
     if (!page) return;
@@ -7469,7 +7896,9 @@ export class CanvasView extends ItemView {
 
     // Offline handwriting indexing
     if (this.plugin.settings.autoIndexHandwriting) {
-      nb.index.pages[page.id] = this.plugin.recognizer.recognizePageStrokes(page.id, page.strokes);
+      // Gives way to the pen now and then, so a full page does not freeze the first time
+      const regions = await this.plugin.recognizer.recognizePageStrokesAsync(page.id, page.strokes.slice());
+      if (regions) nb.index.pages[page.id] = regions;
       await this.plugin.store.saveHandwritingIndex(nb.handle.dirPath, nb.index);
     }
 
@@ -7483,12 +7912,14 @@ export class CanvasView extends ItemView {
     });
 
     this.plugin.searchEngine.indexNotebook(nb.handle.dirPath, nb.handle.metadata, nb.pages, nb.index);
+    if (this.showSearchBar && this.notebook === nb) this.updateSearchHighlights();
   }
 
   private fitPageToWidth(): void {
     const page = this.getCurrentPage();
     if (!page || !this.stageEl) return;
-    this.viewport.fitToWidth(page.width, Math.max(320, this.stageEl.clientWidth), 24);
+    this.viewport.setPage(page);
+    this.viewport.fitToWidth(this.viewport.shownSize.width, Math.max(320, this.stageEl.clientWidth), 24);
   }
 
   private resizeCanvas(): void {
@@ -7517,6 +7948,7 @@ export class CanvasView extends ItemView {
     if (!page || !this.canvasEl || !this.stageEl) return;
     const ctx = this.canvasEl.getContext("2d");
     if (!ctx) return;
+    this.viewport.setPage(page);
 
     for (const el of page.elements) {
       if (el.type === "sticker" && el.svgData) this.cacheStickerSvg(el.id, el.svgData);
@@ -7573,14 +8005,7 @@ export class CanvasView extends ItemView {
     this.laserTrail = this.laserTrail.filter((pt) => now - pt.time < 900);
     if (this.laserTrail.length > 0) {
       ctx.save();
-      ctx.setTransform(
-        this.viewport.zoom * dpr,
-        0,
-        0,
-        this.viewport.zoom * dpr,
-        this.viewport.offsetX * dpr,
-        this.viewport.offsetY * dpr,
-      );
+      ctx.setTransform(...this.viewport.canvasTransform(dpr));
       for (let i = 1; i < this.laserTrail.length; i++) {
         const a = this.laserTrail[i - 1];
         const b = this.laserTrail[i];
@@ -7811,6 +8236,8 @@ export class CanvasView extends ItemView {
     } else if (mod && ev.key.toLowerCase() === "f") {
       ev.preventDefault();
       this.showSearchBar = true;
+      this.focusSearch = true;
+      this.updateSearchHighlights();
       this.buildWorkspaceDom();
       this.resizeCanvas();
     } else if (mod && ev.key.toLowerCase() === "c" && this.currentPdfSelection(page)?.range) {

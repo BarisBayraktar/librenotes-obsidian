@@ -133,7 +133,7 @@ const SECTIONS: SectionMeta[] = [
     title: "Troubleshooting",
     icon: "wrench",
     renderSubtitle: (el) => {
-      el.setText("Search index, cache & diagnostics");
+      el.setText("Search index, collaboration & diagnostics");
     },
   },
 ];
@@ -142,6 +142,8 @@ const SECTIONS: SectionMeta[] = [
 export function resetSettingsToDefaults(current: LibreNotesSettings): LibreNotesSettings {
   return {
     ...DEFAULT_SETTINGS,
+    // Turning it off would silently stop sharing this device's notes
+    collabEnabled: current.collabEnabled,
     notebooksRoot: current.notebooksRoot,
     myStamps: current.myStamps,
     folderColors: current.folderColors ?? {},
@@ -287,9 +289,15 @@ function renderSectionBody(
       renderFilesSection(body, plugin);
       break;
     case "troubleshooting":
-      renderTroubleshootingSection(body, plugin);
+      renderTroubleshootingSection(body, plugin, rerender);
       break;
   }
+}
+
+/** Saves a setting that open notebooks read only when they are created, and hands it to them. */
+async function saveAndApply(plugin: LibreNotesPlugin): Promise<void> {
+  await plugin.saveSettings();
+  plugin.applySettingsToOpenViews();
 }
 
 function renderGeneralSection(containerEl: HTMLElement, plugin: LibreNotesPlugin): void {
@@ -335,7 +343,7 @@ function renderGeneralSection(containerEl: HTMLElement, plugin: LibreNotesPlugin
         .setValue(plugin.settings.maxUndoSteps)
         .onChange(async (v) => {
           plugin.settings.maxUndoSteps = v;
-          await plugin.saveSettings();
+          await saveAndApply(plugin);
         }),
     );
 }
@@ -349,7 +357,7 @@ function renderWritingSection(containerEl: HTMLElement, plugin: LibreNotesPlugin
     .addToggle((toggle) =>
       toggle.setValue(plugin.settings.stylus.palmRejection).onChange(async (v) => {
         plugin.settings.stylus.palmRejection = v;
-        await plugin.saveSettings();
+        await saveAndApply(plugin);
       }),
     );
 
@@ -362,7 +370,7 @@ function renderWritingSection(containerEl: HTMLElement, plugin: LibreNotesPlugin
         .setValue(plugin.settings.stylus.palmRejectionCooldownMs)
         .onChange(async (v) => {
           plugin.settings.stylus.palmRejectionCooldownMs = v;
-          await plugin.saveSettings();
+          await saveAndApply(plugin);
         }),
     );
 
@@ -372,7 +380,7 @@ function renderWritingSection(containerEl: HTMLElement, plugin: LibreNotesPlugin
     .addToggle((toggle) =>
       toggle.setValue(plugin.settings.stylus.wacomTailEraser).onChange(async (v) => {
         plugin.settings.stylus.wacomTailEraser = v;
-        await plugin.saveSettings();
+        await saveAndApply(plugin);
       }),
     );
 
@@ -393,7 +401,7 @@ function renderWritingSection(containerEl: HTMLElement, plugin: LibreNotesPlugin
       for (const [k, label] of Object.entries(buttonActionOptions)) dd.addOption(k, label);
       dd.setValue(plugin.settings.stylus.stylusPrimaryButtonAction).onChange(async (val) => {
         plugin.settings.stylus.stylusPrimaryButtonAction = val as StylusButtonAction;
-        await plugin.saveSettings();
+        await saveAndApply(plugin);
       });
     });
 
@@ -404,7 +412,7 @@ function renderWritingSection(containerEl: HTMLElement, plugin: LibreNotesPlugin
       for (const [k, label] of Object.entries(buttonActionOptions)) dd.addOption(k, label);
       dd.setValue(plugin.settings.stylus.stylusSecondaryButtonAction).onChange(async (val) => {
         plugin.settings.stylus.stylusSecondaryButtonAction = val as StylusButtonAction;
-        await plugin.saveSettings();
+        await saveAndApply(plugin);
       });
     });
 
@@ -417,7 +425,7 @@ function renderWritingSection(containerEl: HTMLElement, plugin: LibreNotesPlugin
       dd.addOption("highlighter-only", "Highlighter Only");
       dd.setValue(plugin.settings.defaultEraserMode).onChange(async (v) => {
         plugin.settings.defaultEraserMode = v as EraserMode;
-        await plugin.saveSettings();
+        await saveAndApply(plugin);
       });
     });
 
@@ -427,7 +435,7 @@ function renderWritingSection(containerEl: HTMLElement, plugin: LibreNotesPlugin
     .addToggle((toggle) =>
       toggle.setValue(plugin.settings.stylus.showHoverCursor).onChange(async (v) => {
         plugin.settings.stylus.showHoverCursor = v;
-        await plugin.saveSettings();
+        await saveAndApply(plugin);
       }),
     );
 
@@ -440,7 +448,7 @@ function renderWritingSection(containerEl: HTMLElement, plugin: LibreNotesPlugin
         .setValue(plugin.settings.stylus.pressureGamma)
         .onChange(async (v) => {
           plugin.settings.stylus.pressureGamma = v;
-          await plugin.saveSettings();
+          await saveAndApply(plugin);
         }),
     );
 
@@ -450,7 +458,7 @@ function renderWritingSection(containerEl: HTMLElement, plugin: LibreNotesPlugin
     .addToggle((toggle) =>
       toggle.setValue(plugin.settings.stylus.holdToSnapShapes).onChange(async (v) => {
         plugin.settings.stylus.holdToSnapShapes = v;
-        await plugin.saveSettings();
+        await saveAndApply(plugin);
       }),
     );
 
@@ -460,7 +468,7 @@ function renderWritingSection(containerEl: HTMLElement, plugin: LibreNotesPlugin
     .addToggle((toggle) =>
       toggle.setValue(plugin.settings.stylus.touchUndoRedoGestures).onChange(async (v) => {
         plugin.settings.stylus.touchUndoRedoGestures = v;
-        await plugin.saveSettings();
+        await saveAndApply(plugin);
       }),
     );
 
@@ -470,7 +478,7 @@ function renderWritingSection(containerEl: HTMLElement, plugin: LibreNotesPlugin
     .addToggle((toggle) =>
       toggle.setValue(plugin.settings.stylus.doubleTapZoom).onChange(async (v) => {
         plugin.settings.stylus.doubleTapZoom = v;
-        await plugin.saveSettings();
+        await saveAndApply(plugin);
       }),
     );
 }
@@ -652,6 +660,19 @@ function renderReadingAndVoiceSection(
           await plugin.saveSettings();
         }),
       );
+
+    new Setting(containerEl)
+      .setName("Spoken language")
+      .setDesc(
+        'Two-letter code of the language in your recordings, such as en or tr. Leave empty (or "auto") to send none and let the server detect it; a whisper.cpp server may need to be started with -l auto for that.',
+      )
+      .addText((text) =>
+        text.setValue(plugin.settings.speechToText.language).onChange(async (v) => {
+          const code = v.trim().toLowerCase();
+          plugin.settings.speechToText.language = code === "auto" ? "" : code;
+          await plugin.saveSettings();
+        }),
+      );
   }
 }
 
@@ -686,7 +707,9 @@ function renderFilesSection(containerEl: HTMLElement, plugin: LibreNotesPlugin):
 
   new Setting(containerEl)
     .setName("Trash retention (days)")
-    .setDesc("Soft-deleted notebooks and pages stay recoverable inside .trash/.")
+    .setDesc(
+      "Nothing is deleted automatically. Recoverable Trash marks items older than this and offers to delete them together.",
+    )
     .addSlider((slider) =>
       slider
         .setLimits(7, 90, 1)
@@ -698,7 +721,7 @@ function renderFilesSection(containerEl: HTMLElement, plugin: LibreNotesPlugin):
     );
 }
 
-function renderTroubleshootingSection(containerEl: HTMLElement, plugin: LibreNotesPlugin): void {
+function renderTroubleshootingSection(containerEl: HTMLElement, plugin: LibreNotesPlugin, rerender: () => void): void {
   new Setting(containerEl)
     .setName("Stylus input debugger")
     .setDesc(
@@ -707,7 +730,7 @@ function renderTroubleshootingSection(containerEl: HTMLElement, plugin: LibreNot
     .addToggle((toggle) =>
       toggle.setValue(Boolean(plugin.settings.stylus.showStylusDebugger)).onChange(async (v) => {
         plugin.settings.stylus.showStylusDebugger = v;
-        await plugin.saveSettings();
+        await saveAndApply(plugin);
       }),
     );
 
@@ -739,7 +762,9 @@ function renderTroubleshootingSection(containerEl: HTMLElement, plugin: LibreNot
 
   new Setting(containerEl)
     .setName("Reset settings to defaults")
-    .setDesc("Restores default pen presets, palm rejection, and paper settings without touching notebooks, your stamps or folder styles.")
+    .setDesc(
+      "Restores default pen presets, palm rejection, paper and other settings without touching notebooks, your stamps, folder styles or collaboration.",
+    )
     .addButton((btn) =>
       styleDestructive(btn)
         .setButtonText("Reset Defaults")
@@ -750,8 +775,10 @@ function renderTroubleshootingSection(containerEl: HTMLElement, plugin: LibreNot
             async () => {
               plugin.settings = resetSettingsToDefaults(plugin.settings);
               plugin.store.versionHistory.setMaxSnapshots(plugin.settings.maxVersionSnapshotsPerPage);
-              await plugin.saveSettings();
+              await saveAndApply(plugin);
               new Notice("LibreNotes settings reset to defaults.");
+              // The controls on screen still show what was there before
+              rerender();
             },
           ),
         ),

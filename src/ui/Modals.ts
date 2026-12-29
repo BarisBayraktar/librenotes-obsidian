@@ -11,7 +11,7 @@ import type { LoadedNotebook } from "../notebook/NotebookStore";
 import type { PageData } from "../types/notebook";
 import type { Stroke } from "../types/ink";
 import { PdfExporter } from "../pdf/PdfExporter";
-import { SvgExporter } from "../export/SvgExporter";
+import { loadSvgAssets, SvgExporter } from "../export/SvgExporter";
 import { MarkdownExporter } from "../export/MarkdownExporter";
 import { ArchiveImporter } from "../import/ArchiveImporter";
 import { StrokeEngine } from "../ink/StrokeEngine";
@@ -19,6 +19,8 @@ import { joinVaultPath, sanitizeFilename } from "../utils/sanitize";
 import { COVER_CATALOG } from "./CoverArt";
 import { appendFolderIcon, appendIcon, FOLDER_ICON_OPTIONS } from "./Icons";
 import { CreateItemModal, twoStepClick } from "./CreateItemModal";
+import { PadPointer } from "./StampDrawModal";
+import type { FileSystemAdapter } from "../notebook/FileSystemAdapter";
 import type { FolderIconId, FolderPattern, FolderStyle } from "../types/settings";
 
 export const COVER_OPTIONS = COVER_CATALOG;
@@ -38,7 +40,76 @@ export class CreateNotebookModal extends CreateItemModal {
   }
 }
 
+/** Which notebook wrote each file in the Exports folder, so two with one title never share a file. */
+const EXPORT_OWNERS = ".librenotes-exports.json";
+
+/**
+ * The name to export under: the one this notebook used before, else the first that would not write
+ * over another notebook's export. `outputs` lists what one export with that name writes.
+ */
+export async function claimExportStem(
+  fs: FileSystemAdapter,
+  outFolder: string,
+  notebook: { id: string; title: string; titleIsShared: boolean },
+  outputs: (stem: string) => string[],
+): Promise<{ stem: string; record: () => Promise<void> }> {
+  const ownersPath = joinVaultPath(outFolder, EXPORT_OWNERS);
+  const readOwners = async (): Promise<Record<string, string>> => {
+    try {
+      if (await fs.exists(ownersPath)) return (JSON.parse(await fs.readText(ownersPath)) as Record<string, string> | null) ?? {};
+    } catch {
+      // Unreadable: treated like exports made before the list existed
+    }
+    return {};
+  };
+  const owners = await readOwners();
+  const base = sanitizeFilename(notebook.title);
+  const keys = (stem: string) => outputs(stem).map((name) => name.toLowerCase());
+  const stemAt = (n: number) => (n === 1 ? base : `${base} ${n}`);
+
+  let stem = "";
+  for (let n = 1; n <= Object.keys(owners).length + 1 && !stem; n++) {
+    if (keys(stemAt(n)).some((key) => owners[key] === notebook.id)) stem = stemAt(n);
+  }
+  for (let n = 1; !stem; n++) {
+    let taken = false;
+    for (const name of outputs(stemAt(n))) {
+      const owner = owners[name.toLowerCase()];
+      // A file nobody is listed for is replaced only when no other notebook could have made it
+      const unknown = !owner && (notebook.titleIsShared || n > 1) && (await fs.exists(joinVaultPath(outFolder, name)));
+      if ((owner && owner !== notebook.id) || unknown) taken = true;
+    }
+    if (!taken) stem = stemAt(n);
+  }
+
+  return {
+    stem,
+    record: async () => {
+      const latest = await readOwners();
+      for (const key of keys(stem)) latest[key] = notebook.id;
+      await fs.writeText(ownersPath, JSON.stringify(latest, null, 2));
+    },
+  };
+}
+
+/** Brings Library search up to date for notebooks that were renamed, moved, trashed or restored. */
+export async function reindexNotebooks(plugin: LibreNotesPlugin, ids: readonly string[]): Promise<void> {
+  if (ids.length === 0) return;
+  const wanted = new Set(ids);
+  const found = (await plugin.store.listNotebooks()).filter((nb) => wanted.has(nb.metadata.id));
+  for (const id of wanted) plugin.searchEngine.removeNotebook(id);
+  for (const nb of found) {
+    try {
+      const loaded = await plugin.store.loadNotebook(nb.dirPath);
+      plugin.searchEngine.indexNotebook(loaded.handle.dirPath, loaded.handle.metadata, loaded.pages, loaded.index);
+    } catch {
+      // Unreadable right now: "Re-index" in Settings picks it up later
+    }
+  }
+}
+
 export class ExportNotebookModal extends Modal {
+  private exporting = false;
   private readonly pdfExporter = new PdfExporter();
   private readonly svgExporter = new SvgExporter();
   private readonly mdExporter = new MarkdownExporter();
@@ -60,76 +131,99 @@ export class ExportNotebookModal extends Modal {
     contentEl.createEl("h2", { text: `Export "${this.notebook.handle.metadata.title}"` });
 
     const outFolder = joinVaultPath(this.plugin.settings.notebooksRoot, "Exports");
-    const safeTitle = sanitizeFilename(this.notebook.handle.metadata.title);
+    const fs = this.plugin.fsAdapter;
+    const meta = this.notebook.handle.metadata;
+
+    /** Runs one export under this notebook's own file name and says how it went. */
+    const run = (what: string, outputs: (stem: string) => string[], write: (stem: string) => Promise<string>) => async () => {
+      if (this.exporting) return;
+      this.exporting = true;
+      try {
+        const title = sanitizeFilename(meta.title).toLowerCase();
+        const namesakes = (await this.plugin.store.listNotebooks()).filter(
+          (nb) => sanitizeFilename(nb.metadata.title).toLowerCase() === title,
+        );
+        const claim = await claimExportStem(fs, outFolder, { id: meta.id, title: meta.title, titleIsShared: namesakes.length > 1 }, outputs);
+        const outPath = await write(claim.stem);
+        await claim.record();
+        new Notice(`Exported ${what} to ${outPath}`);
+        this.close();
+      } catch (err) {
+        new Notice(`Export failed: ${err instanceof Error ? err.message : String(err)}`, 8000);
+      } finally {
+        this.exporting = false;
+      }
+    };
 
     new Setting(contentEl)
       .setName("Vector PDF (Multi-page + Searchable Text Layer)")
       .setDesc("Exports all pages as a crisp vector PDF into your vault's Exports folder.")
       .addButton((btn) =>
-        btn.setCta().setButtonText("Export PDF").onClick(async () => {
-          const bytes = await this.pdfExporter.exportNotebookToPdf(
-            this.plugin.fsAdapter,
-            this.notebook.handle.dirPath,
-            this.notebook.handle.metadata,
-            this.notebook.pages,
-            this.notebook.index,
-            { includeTemplates: true, includeSearchableTextLayer: true },
-          );
-          const outPath = joinVaultPath(outFolder, `${safeTitle}.pdf`);
-          await this.plugin.fsAdapter.writeBinary(outPath, bytes);
-          new Notice(`Exported vector PDF to ${outPath}`);
-          this.close();
-        }),
+        btn.setCta().setButtonText("Export PDF").onClick(
+          run("vector PDF", (stem) => [`${stem}.pdf`], async (stem) => {
+            const bytes = await this.pdfExporter.exportNotebookToPdf(
+              fs,
+              this.notebook.handle.dirPath,
+              meta,
+              this.notebook.pages,
+              this.notebook.index,
+              { includeTemplates: true, includeSearchableTextLayer: true },
+            );
+            const outPath = joinVaultPath(outFolder, `${stem}.pdf`);
+            await fs.writeBinary(outPath, bytes);
+            return outPath;
+          }),
+        ),
       );
 
+    const pageNo = this.currentPage.pageNumber;
     new Setting(contentEl)
-      .setName(`Current Page Vector SVG (Page ${this.currentPage.pageNumber})`)
+      .setName(`Current Page Vector SVG (Page ${pageNo})`)
       .setDesc("Standalone lossless SVG vector drawing of the active page.")
       .addButton((btn) =>
-        btn.setButtonText("Export SVG").onClick(async () => {
-          const svg = this.svgExporter.exportPageToSvg(this.currentPage, {
-            includeTemplate: true,
-            cover: this.notebook.handle.metadata.cover,
-          });
-          const outPath = joinVaultPath(outFolder, `${safeTitle}-page-${this.currentPage.pageNumber}.svg`);
-          await this.plugin.fsAdapter.writeText(outPath, svg);
-          new Notice(`Exported SVG to ${outPath}`);
-          this.close();
-        }),
+        btn.setButtonText("Export SVG").onClick(
+          run("SVG", (stem) => [`${stem}-page-${pageNo}.svg`], async (stem) => {
+            const svg = this.svgExporter.exportPageToSvg(this.currentPage, {
+              includeTemplate: true,
+              cover: meta.cover,
+              // Pictures and the PDF page underneath live in other files
+              ...(await loadSvgAssets(fs, this.notebook.handle.dirPath, this.currentPage)),
+            });
+            const outPath = joinVaultPath(outFolder, `${stem}-page-${pageNo}.svg`);
+            await fs.writeText(outPath, svg);
+            return outPath;
+          }),
+        ),
       );
 
     new Setting(contentEl)
       .setName("Obsidian Markdown + Embedded Page SVGs")
       .setDesc("Exports recognized text, LaTeX equations, links, and SVG page renders.")
       .addButton((btn) =>
-        btn.setButtonText("Export Markdown").onClick(async () => {
-          const res = await this.mdExporter.exportNotebook(
-            this.plugin.fsAdapter,
-            outFolder,
-            this.notebook.handle.metadata,
-            this.notebook.pages,
-            this.notebook.index,
-            { includeSvgPages: true },
-          );
-          new Notice(`Exported Markdown to ${res.markdownPath}`);
-          this.close();
-        }),
+        btn.setButtonText("Export Markdown").onClick(
+          run("Markdown", (stem) => [`${stem}.md`, `${stem.replace(/[#^[\]]/g, "_")}-pages`], async (stem) => {
+            const res = await this.mdExporter.exportNotebook(fs, outFolder, meta, this.notebook.pages, this.notebook.index, {
+              includeSvgPages: true,
+              notebookDir: this.notebook.handle.dirPath,
+              fileStem: stem,
+            });
+            return res.markdownPath;
+          }),
+        ),
       );
 
     new Setting(contentEl)
       .setName("Portable Open Archive (.librenote)")
       .setDesc("Lossless ZIP archive containing all .ink vector pages, attachments, audio, and metadata.")
       .addButton((btn) =>
-        btn.setButtonText("Export .librenote").onClick(async () => {
-          const zipBytes = await this.archiveExporter.exportLibreNoteArchive(
-            this.plugin.fsAdapter,
-            this.notebook.handle.dirPath,
-          );
-          const outPath = joinVaultPath(outFolder, `${safeTitle}.librenote`);
-          await this.plugin.fsAdapter.writeBinary(outPath, zipBytes);
-          new Notice(`Exported archive to ${outPath}`);
-          this.close();
-        }),
+        btn.setButtonText("Export .librenote").onClick(
+          run("archive", (stem) => [`${stem}.librenote`], async (stem) => {
+            const zipBytes = await this.archiveExporter.exportLibreNoteArchive(fs, this.notebook.handle.dirPath);
+            const outPath = joinVaultPath(outFolder, `${stem}.librenote`);
+            await fs.writeBinary(outPath, zipBytes);
+            return outPath;
+          }),
+        ),
       );
   }
 }
@@ -203,6 +297,7 @@ export class ImportFileModal extends Modal {
       let lastLoaded: LoadedNotebook | null = null;
       let importedCount = 0;
       const preservationSummaries: string[] = [];
+      const failures: string[] = [];
 
       for (let i = 0; i < list.length; i++) {
         const file = list[i];
@@ -226,20 +321,21 @@ export class ImportFileModal extends Modal {
           importedCount++;
           preservationSummaries.push(`${file.name}: ${report.preservation}; ${report.importedEditableStrokeCount} editable stroke(s), ${report.flattenedItemCount} flattened item(s)`);
         } catch (err) {
-          statusEl.setText(
-            `Import failed for "${file.name}": ${err instanceof Error ? err.message : String(err)}`,
-          );
+          failures.push(`Import failed for "${file.name}": ${err instanceof Error ? err.message : String(err)}`);
         }
       }
 
       this.isImporting = false;
+      // The next file's progress would hide a failure, and the dialog closes after any success
+      if (failures.length > 0) statusEl.setText(failures.join("\n"));
+      if (failures.length > 0 && !lastLoaded) new Notice(failures.join("\n"), 15000);
       if (lastLoaded) {
         new Notice(
           (importedCount === 1
             ? `Imported "${lastLoaded.handle.metadata.title}".`
             : `Imported ${importedCount} notebook(s).`) +
-            (preservationSummaries.length ? `\n${preservationSummaries.join("\n")}` : ""),
-          9000,
+            [...failures, ...preservationSummaries].map((line) => `\n${line}`).join(""),
+          failures.length > 0 ? 30000 : 9000,
         );
         this.close();
         this.onImported(lastLoaded);
@@ -248,7 +344,9 @@ export class ImportFileModal extends Modal {
 
     fileInput.addEventListener("change", () => {
       if (fileInput.files && fileInput.files.length > 0) {
-        void runImportFiles(fileInput.files);
+        void runImportFiles(Array.from(fileInput.files));
+        // Otherwise choosing the same file again changes nothing
+        fileInput.value = "";
       }
     });
 
@@ -449,15 +547,53 @@ export class TrashRecoveryModal extends Modal {
       return;
     }
 
+    const days = this.plugin.settings.trashRetentionDays;
+    const isOld = (item: (typeof items)[number]) => Date.now() - item.deletedAt > days * 86_400_000;
+    const old = items.filter(isOld);
+    if (old.length > 0) {
+      const label = `Delete ${old.length} ${old.length === 1 ? "item" : "items"} older than ${days} days`;
+      new Setting(contentEl)
+        .setName("Old items")
+        .setDesc("Nothing is deleted unless you choose to.")
+        .addButton((btn) =>
+          styleDestructive(btn).setButtonText(label).onClick(
+            twoStepClick(
+              (text) => btn.setButtonText(text),
+              { idle: label, confirm: "Click again to delete forever" },
+              async () => {
+                let failed = 0;
+                for (const item of old) {
+                  try {
+                    await this.plugin.store.emptyTrashItem(item.id);
+                  } catch {
+                    failed++;
+                  }
+                }
+                if (failed > 0) new Notice(`Could not delete ${failed} of ${old.length} items.`);
+                this.onChanged();
+                void this.onOpen();
+              },
+            ),
+          ),
+        );
+    }
+
     for (const item of items) {
       new Setting(contentEl)
         .setName(`${item.title} (${item.kind})`)
-        .setDesc(`Deleted ${new Date(item.deletedAt).toLocaleString()}`)
+        .setDesc(`Deleted ${new Date(item.deletedAt).toLocaleString()}${isOld(item) ? ` · older than ${days} days` : ""}`)
         .addButton((btn) =>
           btn.setCta().setButtonText("Restore").onClick(async () => {
             try {
               await this.plugin.store.restoreFromTrash(item.id);
               new Notice(`Restored "${item.title}".`);
+              // A notebook may come back beside its old place; a page belongs to its notebook
+              const back = (await this.plugin.store.listNotebooks()).filter((nb) =>
+                item.kind === "page"
+                  ? nb.metadata.id === item.parentNotebookId
+                  : nb.dirPath === item.originalPath || nb.dirPath.startsWith(`${item.originalPath} (Restored`),
+              );
+              await reindexNotebooks(this.plugin, back.map((nb) => nb.metadata.id));
             } catch (err) {
               new Notice(`Restore failed: ${err instanceof Error ? err.message : String(err)}`);
             }
@@ -546,12 +682,26 @@ export class HandwritingTrainerModal extends Modal {
       text: "Draw any character, digit, or STEM symbol in your own handwriting below. Samples stay 100% local in your vault.",
     });
 
+    // "\alpha" goes with the "α" the dialog starts on; another character must not inherit it
+    let prefilled = true;
+    let clearLatex = () => {};
     new Setting(contentEl).setName("Character / Symbol").addText((t) =>
-      t.setValue(this.label).onChange((v) => (this.label = v.trim())),
+      t.setValue(this.label).onChange((v) => {
+        this.label = v.trim();
+        if (prefilled && this.label !== "α") clearLatex();
+      }),
     );
-    new Setting(contentEl).setName("Optional LaTeX output").addText((t) =>
-      t.setValue(this.latex).setPlaceholder("\\alpha").onChange((v) => (this.latex = v.trim())),
-    );
+    new Setting(contentEl).setName("Optional LaTeX output").addText((t) => {
+      t.setValue(this.latex).setPlaceholder("\\alpha").onChange((v) => {
+        this.latex = v.trim();
+        prefilled = false;
+      });
+      clearLatex = () => {
+        prefilled = false;
+        this.latex = "";
+        t.setValue("");
+      };
+    });
 
     const canvas = contentEl.createEl("canvas", { cls: "ln-trainer-canvas" });
     canvas.width = 280;
@@ -560,7 +710,7 @@ export class HandwritingTrainerModal extends Modal {
     ctx.fillStyle = "#fdfbf3";
     ctx.fillRect(0, 0, canvas.width, canvas.height);
 
-    let drawing = false;
+    const pointer = new PadPointer();
     const redraw = () => {
       ctx.fillStyle = "#fdfbf3";
       ctx.fillRect(0, 0, canvas.width, canvas.height);
@@ -580,7 +730,11 @@ export class HandwritingTrainerModal extends Modal {
     };
 
     canvas.addEventListener("pointerdown", (e) => {
-      drawing = true;
+      const action = pointer.down(e);
+      if (!action) return;
+      if (action === "replace") this.engine.cancelStroke();
+      // Without it, lifting outside the pad is never heard of and hovering goes on drawing
+      canvas.setPointerCapture(e.pointerId);
       const r = canvas.getBoundingClientRect();
       this.engine.beginStroke(
         e.clientX - r.left,
@@ -594,17 +748,24 @@ export class HandwritingTrainerModal extends Modal {
       redraw();
     });
     canvas.addEventListener("pointermove", (e) => {
-      if (!drawing) return;
+      if (!pointer.owns(e)) return;
       const r = canvas.getBoundingClientRect();
       this.engine.appendPoint(e.clientX - r.left, e.clientY - r.top, e.pressure || 0.5, e.tiltX || 0, e.tiltY || 0);
       redraw();
     });
-    canvas.addEventListener("pointerup", () => {
-      if (!drawing) return;
-      drawing = false;
+    const finish = () => {
       const finished = this.engine.endStroke();
       if (finished) this.strokes.push(finished);
       redraw();
+    };
+    canvas.addEventListener("pointerup", (e) => {
+      if (pointer.up(e)) finish();
+    });
+    canvas.addEventListener("pointercancel", (e) => {
+      if (!pointer.up(e)) return;
+      // A cancelled touch is the system saying it was a palm
+      if (e.pointerType === "touch") this.engine.cancelStroke();
+      finish();
     });
 
     const footer = contentEl.createDiv({ cls: "ln-modal-footer" });
@@ -814,6 +975,8 @@ export class CustomizeFolderModal extends Modal {
 
 export class MoveToFolderModal extends Modal {
   private selectedFolder = "";
+  /** A new path typed instead; erasing it goes back to the chosen folder */
+  private typedFolder = "";
 
   constructor(
     app: App,
@@ -846,16 +1009,14 @@ export class MoveToFolderModal extends Modal {
     new Setting(contentEl)
       .setName("Or type a new folder path")
       .addText((t) => {
-        t.setPlaceholder("e.g. University/Physics").onChange((v) => {
-          if (v.trim()) this.selectedFolder = v.trim();
-        });
+        t.setPlaceholder("e.g. University/Physics").onChange((v) => (this.typedFolder = v.trim()));
       });
 
     const footer = contentEl.createDiv({ cls: "ln-modal-footer" });
     footer.createEl("button", { text: "Cancel" }).addEventListener("click", () => this.close());
     footer.createEl("button", { cls: "mod-cta", text: "Move Notebook" }).addEventListener("click", () => {
       this.close();
-      this.onMove(this.selectedFolder);
+      this.onMove(this.typedFolder || this.selectedFolder);
     });
   }
 }

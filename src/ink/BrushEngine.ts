@@ -5,9 +5,9 @@
  */
 
 import type { InkEffect, Stroke } from "../types/ink";
-import { StrokeEngine } from "./StrokeEngine";
+import { DRAW_MAX_GAP_PT, StrokeEngine } from "./StrokeEngine";
 import { computeChecksum } from "../utils/checksum";
-import { clamp, dist, mulberry32 } from "../utils/math";
+import { clamp, densifyStrokePoints, dist, mulberry32 } from "../utils/math";
 
 export interface InkEffectDef {
   id: Exclude<InkEffect, "solid">;
@@ -126,6 +126,13 @@ export class BrushEngine {
     const effectiveAlpha = clamp(stroke.style.opacity * opacityMult, 0.03, 1);
 
     ctx.save();
+
+    // Every brush draws the stored points as densely as a live stroke. A straight highlighter only
+    // uses its two ends.
+    if (stroke.style.brush !== "highlighter-straight") {
+      const points = densifyStrokePoints(stroke.points, DRAW_MAX_GAP_PT);
+      if (points !== stroke.points) stroke = { ...stroke, points };
+    }
 
     if (options?.highlightColor) {
       this.renderHalo(ctx, stroke, options.highlightColor);
@@ -280,26 +287,33 @@ export class BrushEngine {
     }
 
     const curve = this.strokeEngine.getPressureCurve();
+    // Pieces of nearly the same width share one path: a translucent stroke then has no darker joints
+    let width = 0;
     for (let i = 1; i < pts.length; i++) {
       const p0 = pts[i - 1];
       const p1 = pts[i];
       const r = curve.computePointRadius(p1, p0, stroke.style, i / (pts.length - 1), pts.length);
-      ctx.lineWidth = r * 2;
-      ctx.beginPath();
+      if (i === 1 || Math.abs(r * 2 - width) > 0.1) {
+        if (i > 1) ctx.stroke();
+        width = r * 2;
+        ctx.lineWidth = width;
+        ctx.beginPath();
+        // Where the previous piece ended
+        if (i > 1) ctx.moveTo((pts[i - 2].x + p0.x) * 0.5, (pts[i - 2].y + p0.y) * 0.5);
+      }
       if (i === 1) {
         ctx.moveTo(p0.x, p0.y);
         ctx.lineTo((p0.x + p1.x) * 0.5, (p0.y + p1.y) * 0.5);
       } else {
         const prev = pts[i - 2];
-        const m0x = (prev.x + p0.x) * 0.5;
-        const m0y = (prev.y + p0.y) * 0.5;
         const m1x = (p0.x + p1.x) * 0.5;
         const m1y = (p0.y + p1.y) * 0.5;
-        ctx.moveTo(m0x, m0y);
         ctx.quadraticCurveTo(p0.x, p0.y, m1x, m1y);
       }
-      ctx.stroke();
     }
+    // The smoothing ends halfway along the last segment
+    ctx.lineTo(pts[pts.length - 1].x, pts[pts.length - 1].y);
+    ctx.stroke();
     this.renderEffectSparkles(ctx, stroke, alpha);
   }
 

@@ -19,6 +19,8 @@ import { measureRichTextHeight, paragraphScale, paragraphsToPlainText } from "..
 import { computeBBox, simplifyStrokePoints } from "../../utils/math";
 import { generateId } from "../../utils/id";
 import { joinVaultPath } from "../../utils/sanitize";
+import { imageMime } from "../../utils/image";
+import { imageSize, pictureFile, unshownPicturesNote } from "../DocumentFlow";
 import {
   INK_UNITS_PER_HALF_INCH,
   readOneNoteSection,
@@ -54,7 +56,8 @@ function imageExtension(data: Uint8Array): string {
   if (data[0] === 0xff && data[1] === 0xd8) return "jpg";
   if (data[0] === 0x47 && data[1] === 0x49) return "gif";
   if (data[0] === 0x42 && data[1] === 0x4d) return "bmp";
-  return "bin";
+  const mime = imageMime(data);
+  return mime === "image/svg+xml" ? "svg" : mime === "image/webp" ? "webp" : "bin";
 }
 
 function mapStyle(style: string | undefined): RichParagraphStyle | undefined {
@@ -150,7 +153,7 @@ class PageBuilder {
   images = 0;
   files = 0;
   private z = 0;
-  constructor(private readonly attach: (kind: "image" | "file", data: Uint8Array, name: string) => Promise<string>) {}
+  constructor(private readonly attach: (kind: "image" | "file", data: Uint8Array, name: string) => Promise<string | null>) {}
 
   private extend(x: number, y: number, w: number, h: number): void {
     this.right = Math.max(this.right, x + w);
@@ -198,9 +201,13 @@ class PageBuilder {
   }
 
   async image(img: OneImage, x: number, y: number): Promise<number> {
-    const w = Math.max(8, (img.width ?? 6) * PT);
-    const h = Math.max(8, (img.height ?? 4) * PT);
     const src = await this.attach("image", img.data, img.filename ?? "image");
+    if (src === null) return 0;
+    // A missing side follows the picture's own shape
+    const size = imageSize(img.data);
+    const ratio = size ? size.height / size.width : 2 / 3;
+    const w = Math.max(8, (img.width ?? (img.height !== null ? img.height / ratio : 6)) * PT);
+    const h = Math.max(8, img.height !== null ? img.height * PT : w * ratio);
     const now = Date.now();
     const el: ImageElement = {
       id: generateId("img"),
@@ -225,7 +232,7 @@ class PageBuilder {
   }
 
   async file(file: OneEmbeddedFile, x: number, y: number, notebookDir: string): Promise<number> {
-    const rel = await this.attach("file", file.data, file.name);
+    const rel = (await this.attach("file", file.data, file.name))!;
     const now = Date.now();
     const label = `📎 ${file.name}`;
     const el: WikilinkElement = {
@@ -316,6 +323,13 @@ class PageBuilder {
   }
 }
 
+/** Each warning once, with how often it came up, so a repeated one cannot push the others out. */
+function summarize(warnings: string[]): string[] {
+  const counts = new Map<string, number>();
+  for (const w of warnings) counts.set(w, (counts.get(w) ?? 0) + 1);
+  return [...counts].map(([w, n]) => (n > 1 ? `${w} (×${n})` : w));
+}
+
 /** Imports a OneNote section (`.one`, OneNote for the web / OneDrive packaging) as a new notebook. */
 export async function importOneNoteSection(
   store: NotebookStore,
@@ -342,18 +356,25 @@ export async function importOneNoteSection(
   });
 
   const usedNames = new Set<string>();
-  const savedByData = new Map<Uint8Array, string>();
-  const attach = async (kind: "image" | "file", data: Uint8Array, name: string): Promise<string> => {
+  const savedByData = new Map<Uint8Array, string | null>();
+  let unshown = 0;
+  const attach = async (kind: "image" | "file", data: Uint8Array, name: string): Promise<string | null> => {
     const cached = savedByData.get(data);
-    if (cached) return cached;
-    const ext = kind === "image" ? imageExtension(data) : (name.match(/\.([A-Za-z0-9]{1,8})$/)?.[1] ?? "bin");
+    if (cached !== undefined) return cached;
+    const drawable = kind === "file" || pictureFile(data, name).drawable;
+    const own = name.match(/\.([A-Za-z0-9]{1,8})$/)?.[1];
+    // A picture that can't be shown keeps its own extension, so another program can open it
+    const sniffed = kind === "image" && drawable ? imageExtension(data) : "bin";
+    const ext = sniffed === "bin" ? (own ?? "bin") : sniffed;
     const stem = name.replace(/\.[A-Za-z0-9]{1,8}$/, "").replace(/[\\/:*?"<>|]+/g, " ").trim().slice(0, 80) || kind;
     let candidate = `${stem}.${ext}`;
     for (let n = 2; usedNames.has(candidate.toLowerCase()); n++) candidate = `${stem} ${n}.${ext}`;
     usedNames.add(candidate.toLowerCase());
     const rel = await store.saveAttachment(loaded.handle.dirPath, candidate, data);
-    savedByData.set(data, rel);
-    return rel;
+    const result = drawable ? rel : null;
+    if (!drawable) unshown++;
+    savedByData.set(data, result);
+    return result;
   };
 
   let strokes = 0;
@@ -415,7 +436,8 @@ export async function importOneNoteSection(
   const notes = [
     `Imported ${loaded.pages.length} OneNote page(s): ${strokes} ink stroke(s) as editable ink, ${paragraphs} paragraph(s) as editable text, ${images} image(s) and ${files} embedded file(s).`,
     "Text layout is approximated; tables are imported as tab-separated text lines.",
-    ...section.warnings.slice(0, 5),
+    ...(unshown > 0 ? [unshownPicturesNote(unshown)] : []),
+    ...summarize(section.warnings),
   ];
   return { notebook: loaded, pages: loaded.pages.length, strokes, paragraphs, images, files, notes };
 }

@@ -8,7 +8,7 @@ import type { BoundingBox, Point2D, Stroke } from "../types/ink";
 import type { RecognizedRegion } from "../types/notebook";
 import { BUILTIN_PROTOTYPES, type StrokePrototype } from "./InkPrototypes";
 import { generateId } from "../utils/id";
-import { computeBBox, dist, mergeBBoxes, resamplePolyline } from "../utils/math";
+import { computeBBox, mergeBBoxes, resamplePolyline } from "../utils/math";
 
 interface NormalizedCloud {
   points: Point2D[];
@@ -32,6 +32,12 @@ export interface HandwritingProfileData {
 }
 
 const SAMPLE_POINTS = 32;
+/** Remembered glyphs, about 100 bytes each; more than a very full page holds. */
+const GLYPH_CACHE_LIMIT = 20_000;
+/** Longest stretch of recognition between two chances for the UI to react. */
+const SLICE_MS = 8;
+
+type GlyphMatch = Pick<RecognizedSymbol, "label" | "latex" | "category" | "confidence">;
 
 /**
  * 100% Offline Multi-Stroke Handwriting Recognizer ($P Point-Cloud + Geometric Features)
@@ -45,6 +51,8 @@ const SAMPLE_POINTS = 32;
 export class HandwritingRecognizer {
   private clouds: NormalizedCloud[] = [];
   private userPrototypes: StrokePrototype[] = [];
+  /** Recognition results by glyph shape, least recently used first. */
+  private readonly glyphCache = new Map<string, GlyphMatch>();
 
   constructor(initialProfile?: HandwritingProfileData) {
     if (initialProfile?.customPrototypes) {
@@ -97,11 +105,54 @@ export class HandwritingRecognizer {
     strokes: readonly Stroke[],
     options?: { mathBias?: boolean },
   ): RecognizedSymbol {
-    const rawStrokes = strokes.map((s) => s.points.map((pt) => ({ x: pt.x, y: pt.y })));
     const bbox = mergeBBoxes(strokes.map((s) => s.bbox));
     const width = Math.max(1, bbox.maxX - bbox.minX);
     const height = Math.max(1, bbox.maxY - bbox.minY);
-    const aspect = width / height;
+    const key = this.glyphKey(strokes, width, height, Boolean(options?.mathBias));
+    let match = this.glyphCache.get(key);
+    if (match) {
+      this.glyphCache.delete(key); // re-inserted below as the most recently used
+    } else {
+      match = this.matchGlyph(strokes, width / height, options);
+      if (this.glyphCache.size >= GLYPH_CACHE_LIMIT) {
+        this.glyphCache.delete(this.glyphCache.keys().next().value!);
+      }
+    }
+    this.glyphCache.set(key, match);
+    return { ...match, bbox, strokeIds: strokes.map((s) => s.id) };
+  }
+
+  /** Everything the match depends on: the points stroke by stroke, the box they fill and the bias. */
+  private glyphKey(strokes: readonly Stroke[], width: number, height: number, mathBias: boolean): string {
+    const bytes = new Float64Array(1);
+    const words = new Uint32Array(bytes.buffer);
+    let a = 0x811c9dc5;
+    let b = 0x01000193;
+    const add = (value: number) => {
+      bytes[0] = value;
+      a = Math.imul(a ^ words[0], 0x01000193);
+      a = Math.imul(a ^ words[1], 0x01000193);
+      b = Math.imul(b ^ words[1], 0x5bd1e995) ^ (b >>> 15);
+      b = Math.imul(b ^ words[0], 0x5bd1e995) ^ (b >>> 13);
+    };
+    add(width);
+    add(height);
+    for (const s of strokes) {
+      add(s.points.length);
+      for (const pt of s.points) {
+        add(pt.x);
+        add(pt.y);
+      }
+    }
+    return `${mathBias ? "m" : "t"}${strokes.length}:${a >>> 0}:${b >>> 0}`;
+  }
+
+  private matchGlyph(
+    strokes: readonly Stroke[],
+    aspect: number,
+    options?: { mathBias?: boolean },
+  ): GlyphMatch {
+    const rawStrokes = strokes.map((s) => s.points.map((pt) => ({ x: pt.x, y: pt.y })));
 
     // Fast geometric disambiguators for unmistakable horizontal/vertical single strokes
     if (strokes.length === 1) {
@@ -111,8 +162,6 @@ export class HandwritingRecognizer {
           latex: "-",
           category: "math",
           confidence: 0.96,
-          bbox,
-          strokeIds: strokes.map((s) => s.id),
         };
       }
       if (aspect < 0.24) {
@@ -121,8 +170,6 @@ export class HandwritingRecognizer {
           latex: options?.mathBias ? "1" : undefined,
           category: options?.mathBias ? "digit" : "letter",
           confidence: 0.9,
-          bbox,
-          strokeIds: strokes.map((s) => s.id),
         };
       }
     }
@@ -136,21 +183,22 @@ export class HandwritingRecognizer {
       const strokeCountDiff = Math.abs(cloud.strokeCount - strokes.length);
       if (strokeCountDiff > 2) continue;
 
-      const d1 = this.greedyCloudDistance(queryPts, cloud.points);
-      const d2 = this.greedyCloudDistance(cloud.points, queryPts);
-      let score = Math.min(d1, d2);
-
-      // Gentle aspect-ratio consistency bonus/penalty
+      // Gentle aspect-ratio consistency penalty and stroke count penalty
       const aspectRatioDiff = Math.abs(Math.log(Math.max(0.15, aspect) / Math.max(0.15, cloud.aspectRatio)));
-      score += aspectRatioDiff * 0.14;
-      score += strokeCountDiff * 0.16;
-
+      const aspectPenalty = aspectRatioDiff * 0.14;
+      const countPenalty = strokeCountDiff * 0.16;
       // Prioritize user-trained handwriting prototypes slightly
-      if (cloud.proto.userTrained) score *= 0.88;
+      const trained = cloud.proto.userTrained ? 0.88 : 1;
       // Math bias boosts digits & math symbols when invoked from MathRecognizer
-      if (options?.mathBias && (cloud.proto.category === "math" || cloud.proto.category === "digit")) {
-        score *= 0.92;
-      }
+      const math =
+        options?.mathBias && (cloud.proto.category === "math" || cloud.proto.category === "digit") ? 0.92 : 1;
+
+      // A distance above this cannot beat the best match, so it need not be computed to the end
+      const limit = bestScore / (trained * math) - aspectPenalty - countPenalty + 1e-9;
+      const d1 = this.greedyCloudDistance(queryPts, cloud.points, limit);
+      const d2 = this.greedyCloudDistance(cloud.points, queryPts, Math.min(limit, d1));
+      // The order of these operations decides ties between prototypes of the same shape (x and ×)
+      const score = (Math.min(d1, d2) + aspectPenalty + countPenalty) * trained * math;
 
       if (score < bestScore) {
         bestScore = score;
@@ -164,8 +212,6 @@ export class HandwritingRecognizer {
       latex: bestProto.latex,
       category: bestProto.category,
       confidence,
-      bbox,
-      strokeIds: strokes.map((s) => s.id),
     };
   }
 
@@ -174,6 +220,36 @@ export class HandwritingRecognizer {
    * producing searchable `RecognizedRegion` entries for the offline search index.
    */
   recognizePageStrokes(pageId: string, strokes: readonly Stroke[]): RecognizedRegion[] {
+    const steps = this.recognizeLines(pageId, strokes);
+    let step = steps.next();
+    while (!step.done) step = steps.next();
+    return step.value;
+  }
+
+  /**
+   * The same result without blocking the UI for long. Resolves to null as soon as `isStale` says the
+   * page has changed or is no longer wanted; glyphs recognized until then stay cached.
+   */
+  async recognizePageStrokesAsync(
+    pageId: string,
+    strokes: readonly Stroke[],
+    isStale: () => boolean = () => false,
+  ): Promise<RecognizedRegion[] | null> {
+    const steps = this.recognizeLines(pageId, strokes);
+    let sliceStart = Date.now();
+    for (;;) {
+      if (isStale()) return null;
+      const step = steps.next();
+      if (step.done) return step.value;
+      if (Date.now() - sliceStart >= SLICE_MS) {
+        await new Promise<void>((resolve) => globalThis.setTimeout(resolve, 0));
+        sliceStart = Date.now();
+      }
+    }
+  }
+
+  /** Recognizes line by line, pausing after every glyph. */
+  private *recognizeLines(pageId: string, strokes: readonly Stroke[]): Generator<void, RecognizedRegion[]> {
     const inkStrokes = strokes.filter((s) => s.layer !== "under-ink" && s.points.length > 0);
     if (inkStrokes.length === 0) return [];
 
@@ -205,6 +281,7 @@ export class HandwritingRecognizer {
         const sym = this.recognizeGlyph(g.strokes);
         lineText += sym.label;
         confSum += sym.confidence;
+        yield;
       }
 
       const lineBBox = mergeBBoxes(line.map((s) => s.bbox));
@@ -308,6 +385,7 @@ export class HandwritingRecognizer {
   }
 
   private rebuildClouds(): void {
+    this.glyphCache.clear(); // new samples change what a shape matches
     const all = [...BUILTIN_PROTOTYPES, ...this.userPrototypes];
     this.clouds = all.map((proto) => {
       const flat = proto.strokes.flat();
@@ -349,37 +427,44 @@ export class HandwritingRecognizer {
 
   /**
    * Symmetric $P point-cloud distance (order-independent across multi-stroke characters).
+   * Returns Infinity once the distance is certain to exceed `limit`.
    */
-  private greedyCloudDistance(a: readonly Point2D[], b: readonly Point2D[]): number {
+  private greedyCloudDistance(a: readonly Point2D[], b: readonly Point2D[], limit: number): number {
     const n = a.length;
     const m = b.length;
     if (n === 0 || m === 0) return 10;
 
     const matched = new Uint8Array(m);
+    const maxSum = limit * n;
     let sum = 0;
     for (let i = 0; i < n; i++) {
-      let minDist = Infinity;
+      // Squared distances find the same nearest point much faster than Math.hypot
+      const { x, y } = a[i];
+      let minSq = Infinity;
       let minIdx = -1;
       for (let j = 0; j < m; j++) {
         if (matched[j]) continue;
-        const d = dist(a[i], b[j]);
-        if (d < minDist) {
-          minDist = d;
+        const dx = b[j].x - x;
+        const dy = b[j].y - y;
+        const sq = dx * dx + dy * dy;
+        if (sq < minSq) {
+          minSq = sq;
           minIdx = j;
         }
       }
       if (minIdx !== -1) {
         matched[minIdx] = 1;
-        sum += minDist;
       } else {
         // Fallback nearest point if sizes differ
-        let nearest = Infinity;
         for (let j = 0; j < m; j++) {
-          const d = dist(a[i], b[j]);
-          if (d < nearest) nearest = d;
+          const dx = b[j].x - x;
+          const dy = b[j].y - y;
+          minSq = Math.min(minSq, dx * dx + dy * dy);
         }
-        sum += nearest;
       }
+      // Math.hypot once per point: it differs from sqrt in the last bit, which matters in a tie
+      sum += minIdx !== -1 ? Math.hypot(b[minIdx].x - x, b[minIdx].y - y) : Math.sqrt(minSq);
+      if (sum > maxSum) return Infinity;
     }
     return sum / n;
   }

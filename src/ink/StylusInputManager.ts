@@ -835,6 +835,9 @@ export class StylusInputManager {
       if (this.activePenPointerId === input.pointerId) {
         this.activePenPointerId = null;
       }
+      // A contact reported as touch gets no pen leave event, which would leave fingers blocked.
+      // A pen that is still in range says so with its next hover sample.
+      if (input.spenViaTouch) this.penHovering = false;
     }
   }
 

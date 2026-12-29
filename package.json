@@ -35,7 +35,7 @@
     "test:coverage": "vitest run --coverage",
     "audit:privacy": "node scripts/privacy-audit.mjs",
     "audit:licenses": "node scripts/license-audit.mjs",
-    "verify": "npm run typecheck && npm run test && npm run audit:privacy && npm run audit:licenses && npm run build"
+    "verify": "npm run typecheck && npm run test && npm run build && npm run audit:privacy && npm run audit:licenses"
   },
   "dependencies": {
     "fflate": "^0.8.2",

@@ -10,7 +10,7 @@ import type { AudioRecordingMeta, PageData } from "../types/notebook";
 import { applyAudioOutputSink } from "./AudioDeviceManager";
 import { generateId } from "../utils/id";
 import { pointToSegmentDistance } from "../utils/math";
-import { encodeWav } from "./WavEncoder";
+import { floatToPcm, wavFromPcm } from "./WavEncoder";
 
 export interface CompletedRecording {
   meta: Omit<AudioRecordingMeta, "filePath">;
@@ -37,6 +37,15 @@ export class AudioSyncEngine {
   private recorder: MediaRecorder | null = null;
   private stream: MediaStream | null = null;
   private chunks: Blob[] = [];
+  /** The same chunks as bytes, because a Blob cannot be read while the app is quitting */
+  private chunkBytes: Uint8Array[] = [];
+  /** Finished recordings the caller has not confirmed as saved */
+  private unsaved: CompletedRecording[] = [];
+  /**
+   * Called once when capture ends without Stop (microphone unplugged, permission revoked, recorder
+   * failure). Nothing more is captured; stopRecording() still returns what there is.
+   */
+  onInputEnded: (() => void) | null = null;
   private recordingId: string | null = null;
   private recordingStartMs = 0;
   private recordingTitle = "";
@@ -49,12 +58,12 @@ export class AudioSyncEngine {
   private stopping = false;
   /** Bumped by destroy(), so a microphone granted afterwards is released again */
   private generation = 0;
-  /** Lossless capture: raw microphone samples, written as WAV on stop */
+  /** Lossless capture: 24-bit microphone samples, written as WAV on stop */
   private pcm: {
     ctx: AudioContext;
     source: MediaStreamAudioSourceNode;
     proc: ScriptProcessorNode;
-    chunks: Float32Array[];
+    chunks: Uint8Array[];
   } | null = null;
 
   // Playback state
@@ -158,7 +167,7 @@ export class AudioSyncEngine {
     this.recordingEndedMs = null;
     for (const track of stream.getTracks()) {
       track.addEventListener("ended", () => {
-        if (this.stream === stream) this.recordingEndedMs ??= Date.now();
+        if (this.stream === stream) this.inputEnded();
       });
     }
 
@@ -166,9 +175,9 @@ export class AudioSyncEngine {
       const ctx = new AudioContext();
       const source = ctx.createMediaStreamSource(stream);
       const proc = ctx.createScriptProcessor(4096, 1, 1);
-      const chunks: Float32Array[] = [];
+      const chunks: Uint8Array[] = [];
       proc.onaudioprocess = (ev) => {
-        chunks.push(new Float32Array(ev.inputBuffer.getChannelData(0)));
+        chunks.push(floatToPcm(ev.inputBuffer.getChannelData(0), 24));
       };
       source.connect(proc);
       proc.connect(ctx.destination); // output stays silent; the connection keeps the node running
@@ -188,12 +197,21 @@ export class AudioSyncEngine {
 
     const recorder = mimeType ? new MediaRecorder(stream, { mimeType }) : new MediaRecorder(stream);
     const chunks: Blob[] = [];
+    const chunkBytes: Uint8Array[] = [];
     recorder.ondataavailable = (ev) => {
-      if (ev.data && ev.data.size > 0) chunks.push(ev.data);
+      if (!ev.data || ev.data.size === 0) return;
+      const at = chunks.push(ev.data) - 1;
+      void ev.data.arrayBuffer().then(
+        (buf) => (chunkBytes[at] = new Uint8Array(buf)),
+        () => undefined, // only the rescue copy misses it; Stop reads the Blob itself
+      );
     };
     this.recorderDone = new Promise<void>((resolve) => {
       recorder.onstop = () => {
-        if (this.recorder === recorder) this.recordingEndedMs ??= Date.now();
+        if (this.recorder === recorder) {
+          if (this.stream === stream) this.inputEnded();
+          else this.recordingEndedMs ??= Date.now();
+        }
         resolve();
       };
     });
@@ -201,6 +219,7 @@ export class AudioSyncEngine {
 
     this.recorder = recorder;
     this.chunks = chunks;
+    this.chunkBytes = chunkBytes;
     this.recordingId = generateId("aud");
     this.recordingTitle = title.trim() || `Lecture ${new Date().toLocaleTimeString()}`;
     this.recordingStartPageId = startPageId;
@@ -208,16 +227,28 @@ export class AudioSyncEngine {
     return this.recordingId;
   }
 
+  private inputEnded(): void {
+    if (this.recordingEndedMs !== null) return;
+    this.recordingEndedMs = Date.now();
+    if (this.stopping) return;
+    // An ended microphone delivers silence: do not keep adding it to the recording
+    if (this.pcm) this.pcm.proc.onaudioprocess = null;
+    this.onInputEnded?.();
+  }
+
   /**
    * Stops active recording and returns raw encoded bytes ready to save into `<notebook>/audio/`.
    * Also returns what was captured when the microphone ended by itself. A second call while the
    * first is still finishing returns null, so one recording is never saved twice.
+   * The result stays in getUnsavedRecordings() until markSaved() is called for it.
    */
   async stopRecording(): Promise<CompletedRecording | null> {
     if (this.stopping) return null;
     this.stopping = true;
     try {
-      return this.pcm && this.recordingId ? await this.stopLosslessRecording() : await this.stopCompressedRecording();
+      const done = this.pcm && this.recordingId ? await this.stopLosslessRecording() : await this.stopCompressedRecording();
+      if (done) this.unsaved.push(done);
+      return done;
     } finally {
       this.stopping = false;
     }
@@ -240,13 +271,17 @@ export class AudioSyncEngine {
 
     const blob = new Blob(chunks, { type: mimeType });
     const bytes = new Uint8Array(await blob.arrayBuffer());
-    const extension = mimeType.includes("ogg")
-      ? "ogg"
-      : mimeType.includes("mp4")
-        ? "m4a"
-        : "webm";
+    const result = this.compressedResult(id, mimeType, durationMs, bytes);
 
-    const result: CompletedRecording = {
+    this.recorder = null;
+    this.recordingId = null;
+    this.chunks = [];
+    this.chunkBytes = [];
+    return result;
+  }
+
+  private compressedResult(id: string, mimeType: string, durationMs: number, bytes: Uint8Array): CompletedRecording {
+    return {
       meta: {
         id,
         title: this.recordingTitle,
@@ -256,13 +291,8 @@ export class AudioSyncEngine {
         startPageId: this.recordingStartPageId,
       },
       bytes,
-      extension,
+      extension: mimeType.includes("ogg") ? "ogg" : mimeType.includes("mp4") ? "m4a" : "webm",
     };
-
-    this.recorder = null;
-    this.recordingId = null;
-    this.chunks = [];
-    return result;
   }
 
   private async stopLosslessRecording(): Promise<CompletedRecording | null> {
@@ -277,10 +307,16 @@ export class AudioSyncEngine {
       // Already closed
     }
     this.cleanupStream();
-    const sampleRate = pcm.ctx.sampleRate;
-    const frames = pcm.chunks.reduce((n, c) => n + c.length, 0);
-    const bytes = encodeWav(pcm.chunks, sampleRate, 24);
-    const result: CompletedRecording = {
+    const result = this.losslessResult(id, pcm.chunks, pcm.ctx.sampleRate, true);
+    this.pcm = null;
+    this.recordingId = null;
+    return result;
+  }
+
+  private losslessResult(id: string, chunks: Uint8Array[], sampleRate: number, release: boolean): CompletedRecording {
+    // 24-bit mono: three bytes a frame. Counted first, as building the file may release the chunks
+    const frames = chunks.reduce((n, c) => n + c.length, 0) / 3;
+    return {
       meta: {
         id,
         title: this.recordingTitle,
@@ -290,12 +326,45 @@ export class AudioSyncEngine {
         startPageId: this.recordingStartPageId,
         lossless: true,
       },
-      bytes,
+      bytes: wavFromPcm(chunks, sampleRate, 24, release),
       extension: "wav",
     };
-    this.pcm = null;
-    this.recordingId = null;
-    return result;
+  }
+
+  /**
+   * What has been captured so far, without stopping: synchronous, for a rescue copy while the app
+   * is quitting. Compressed audio can miss the last second. The id is the finished recording's.
+   */
+  snapshotRecording(): CompletedRecording | null {
+    const id = this.recordingId;
+    if (!id) return null;
+    if (this.pcm) {
+      if (this.pcm.chunks.length === 0) return null;
+      return this.losslessResult(id, this.pcm.chunks, this.pcm.ctx.sampleRate, false);
+    }
+    if (!this.recorder) return null;
+    // Only the unbroken start: audio with a gap in it would not decode
+    let count = 0;
+    while (this.chunkBytes[count]) count++;
+    if (count === 0) return null;
+    const parts = this.chunkBytes.slice(0, count);
+    const bytes = new Uint8Array(parts.reduce((n, c) => n + c.length, 0));
+    let offset = 0;
+    for (const part of parts) {
+      bytes.set(part, offset);
+      offset += part.length;
+    }
+    return this.compressedResult(id, this.recorder.mimeType || "audio/webm", this.getRecordingElapsedMs(), bytes);
+  }
+
+  /** Recordings stopRecording() returned that are not yet confirmed as saved: save these again. */
+  getUnsavedRecordings(): readonly CompletedRecording[] {
+    return [...this.unsaved];
+  }
+
+  /** Call once a recording is safely in the vault; the engine then lets go of its bytes. */
+  markSaved(done: CompletedRecording): void {
+    this.unsaved = this.unsaved.filter((r) => r !== done);
   }
 
   /**
@@ -314,7 +383,8 @@ export class AudioSyncEngine {
   loadForPlayback(audioId: string, bytes: Uint8Array, mimeType: string): void {
     this.stopPlayback();
     if (typeof Audio === "undefined" || typeof URL === "undefined") return;
-    const blob = new Blob([bytes.slice().buffer], { type: mimeType || "audio/webm" });
+    // The Blob takes its own copy, so no second one is made here
+    const blob = new Blob([bytes as Uint8Array<ArrayBuffer>], { type: mimeType || "audio/webm" });
     this.activeObjectUrl = URL.createObjectURL(blob);
     this.audioEl = new Audio(this.activeObjectUrl);
     void applyAudioOutputSink(this.audioEl, this.preferredOutputDeviceId);

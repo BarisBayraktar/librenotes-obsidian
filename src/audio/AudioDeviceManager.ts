@@ -196,6 +196,8 @@ export class LiveMicMonitor {
   private outputDeviceId = "default";
   /** Bumped by every start and stop, so a microphone granted too late is released again */
   private generation = 0;
+  /** Called when the microphone goes away while the meter is running */
+  onInputEnded: (() => void) | null = null;
 
   async start(inputDeviceId: string, outputDeviceId: string, monitorToHeadphones: boolean): Promise<boolean> {
     this.stop();
@@ -234,6 +236,13 @@ export class LiveMicMonitor {
       return false;
     }
     this.stream = stream;
+    for (const track of stream.getTracks()) {
+      track.addEventListener("ended", () => {
+        if (this.stream !== stream) return;
+        this.stop();
+        this.onInputEnded?.();
+      });
+    }
 
     const AudioCtx =
       window.AudioContext || (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;

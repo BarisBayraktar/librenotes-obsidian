@@ -57,8 +57,9 @@ export class ObsidianFileSystemAdapter implements FileSystemAdapter {
 
   async writeBinary(path: string, data: Uint8Array): Promise<void> {
     await this.ensureParentDirs(path);
-    const copy = data.slice().buffer;
-    await this.vault.adapter.writeBinary(path, copy);
+    // Recordings can be hundreds of megabytes: copy only when `data` is a part of a larger buffer
+    const whole = data.byteOffset === 0 && data.byteLength === data.buffer.byteLength;
+    await this.vault.adapter.writeBinary(path, (whole ? data.buffer : data.slice().buffer) as ArrayBuffer);
   }
 
   async mkdir(path: string): Promise<void> {

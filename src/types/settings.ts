@@ -18,6 +18,7 @@ export interface SpeechToTextSettings {
   enabled: boolean;
   /** Local whisper.cpp / faster-whisper HTTP endpoint */
   localEndpointUrl: string;
+  /** ISO code of the spoken language; empty leaves it to the server */
   language: string;
 }
 

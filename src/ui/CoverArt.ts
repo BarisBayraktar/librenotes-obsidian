@@ -7,7 +7,7 @@
 import type { CoverStyle, NotebookCover } from "../types/notebook";
 import { escapeXml } from "../utils/sanitize";
 import { generateStemCoverArt } from "./StemCoverArt";
-import { sciFiCoverArt, sciFiCoverLabel } from "./SciFiCoverArt";
+import { clipTitle, sciFiCoverArt, sciFiCoverLabel } from "./SciFiCoverArt";
 
 export type CoverCategory =
   | "Astro & Cosmos"
@@ -207,6 +207,8 @@ export function getCoverCatalogItem(style: CoverStyle): CoverCatalogItem {
   );
 }
 
+let coverSeq = 0;
+
 /**
  * Generates crisp, 100% offline procedural vector SVG artwork for any notebook cover
  * (including Astro & Cosmos, Composition, Band, Horizon, Grids, Gradients, and Custom covers).
@@ -223,7 +225,8 @@ export function generateCoverSvg(cover: NotebookCover, title?: string): string {
         ? shadeHex(bg, -0.28)
         : item.spine;
   const accent = cover.accentColor || item.accent;
-  const uid = `cv_${cover.style.replace(/[^a-z0-9]/gi, "")}`;
+  // Unique per call: inline SVGs share one document, and url(#id) paints nothing if the first element with that id is hidden
+  const uid = `cv_${cover.style.replace(/[^a-z0-9]/gi, "")}_${++coverSeq}`;
 
   let art: string;
 
@@ -530,6 +533,9 @@ export function generateCoverSvg(cover: NotebookCover, title?: string): string {
       break;
     }
 
+    case "leather-navy":
+    case "leather-burgundy":
+    case "leather-forest":
     case "leather-espresso":
     case "leather-obsidian":
     case "leather-cognac":
@@ -629,8 +635,7 @@ export function generateCoverSvg(cover: NotebookCover, title?: string): string {
     case "pattern-ripple":
     case "pattern-function":
     case "pattern-leaf":
-      // Colour is part of the id: inline SVGs share one document, so ids must be unique per colour
-      art = patternCoverArt(cover.style, `${uid}_${bg.replace(/[^0-9a-z]/gi, "")}`, bg);
+      art = patternCoverArt(cover.style, uid, bg);
       break;
 
     default: {
@@ -657,17 +662,20 @@ export function generateCoverSvg(cover: NotebookCover, title?: string): string {
     labelBlock = sciFiLabel;
   } else if (title) {
     if (isPattern) {
-      labelBlock = `<text x="26" y="222" font-family="sans-serif" font-weight="700" font-size="13" fill="#ffffff" fill-opacity="0.96" stroke="#000000" stroke-opacity="0.18" stroke-width="0.6" paint-order="stroke">${escapeXml(title.slice(0, 20))}</text>`;
+      labelBlock = `<text x="26" y="222" font-family="sans-serif" font-weight="700" font-size="13" fill="#ffffff" fill-opacity="0.96" stroke="#000000" stroke-opacity="0.18" stroke-width="0.6" paint-order="stroke">${escapeXml(clipTitle(title, 20))}</text>`;
     } else if (isMarbleWrap) {
-      labelBlock = `<text x="118" y="102" text-anchor="middle" font-family="sans-serif" font-weight="700" font-size="11.5" fill="#1e293b">${escapeXml(title.slice(0, 18))}</text>`;
+      labelBlock = `<text x="118" y="102" text-anchor="middle" font-family="sans-serif" font-weight="700" font-size="11.5" fill="#1e293b">${escapeXml(clipTitle(title, 18))}</text>`;
+    } else if (cover.style.startsWith("composition-")) {
+      // Inside the white label: the cover colour around it is too dark for dark text
+      labelBlock = `<text x="97" y="70" text-anchor="middle" font-family="sans-serif" font-weight="700" font-size="10" fill="#1e293b">${escapeXml(clipTitle(title, 16))}</text>`;
     } else if (cover.style === "astro-hubble-udf") {
-      labelBlock = `<text x="102" y="67" text-anchor="middle" font-family="sans-serif" font-weight="700" font-size="11" fill="#090d16">${escapeXml(title.slice(0, 18))}</text>`;
+      labelBlock = `<text x="102" y="67" text-anchor="middle" font-family="sans-serif" font-weight="700" font-size="11" fill="#090d16">${escapeXml(clipTitle(title, 18))}</text>`;
     } else if (cover.style === "astro-mystic-nebula") {
-      labelBlock = `<text x="102" y="177" text-anchor="middle" font-family="sans-serif" font-weight="700" font-size="11" fill="#090d16">${escapeXml(title.slice(0, 18))}</text>`;
+      labelBlock = `<text x="102" y="177" text-anchor="middle" font-family="sans-serif" font-weight="700" font-size="11" fill="#090d16">${escapeXml(clipTitle(title, 18))}</text>`;
     } else if (cover.style === "astro-chalkboard") {
-      labelBlock = `<text x="102" y="34" text-anchor="middle" font-family="sans-serif" font-weight="700" font-size="11" fill="#f1f5f9">${escapeXml(title.slice(0, 18))}</text>`;
+      labelBlock = `<text x="102" y="34" text-anchor="middle" font-family="sans-serif" font-weight="700" font-size="11" fill="#f1f5f9">${escapeXml(clipTitle(title, 18))}</text>`;
     } else {
-      labelBlock = `<text x="98" y="34" text-anchor="middle" font-family="sans-serif" font-weight="700" font-size="11" fill="${item.lightText ? "#f8fafc" : "#1e293b"}">${escapeXml(title.slice(0, 18))}</text>`;
+      labelBlock = `<text x="98" y="34" text-anchor="middle" font-family="sans-serif" font-weight="700" font-size="11" fill="${item.lightText ? "#f8fafc" : "#1e293b"}">${escapeXml(clipTitle(title, 18))}</text>`;
     }
   }
 

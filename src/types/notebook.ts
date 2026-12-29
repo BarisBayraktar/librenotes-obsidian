@@ -273,6 +273,8 @@ export interface PdfOutlineNode {
   title: string;
   /** 1-based target page number in the source PDF */
   pdfPageNumber?: number;
+  /** The PDF it belongs to, relative to the notebook; missing in notebooks saved before 0.2.5 */
+  pdfPath?: string;
   /** Optional action (GoTo, Named, URI, etc.) */
   action?: PdfLinkAction;
   children: PdfOutlineNode[];
@@ -348,6 +350,11 @@ export interface NotebookCover {
   subtitle?: string;
 }
 
+export interface PageRemoval {
+  t: number;
+  gone: boolean;
+}
+
 export interface NotebookMetadata {
   formatVersion: number;
   id: string;
@@ -368,6 +375,11 @@ export interface NotebookMetadata {
   pageOrder: string[];
   /** Map from pageId -> relative filename inside pages/ */
   pageFiles: Record<string, string>;
+  /**
+   * Pages moved to Trash (`gone`) or restored, and when. The newest entry per page wins, so a device
+   * that still has a trashed page open does not bring it back when the vault syncs.
+   */
+  pageRemovals?: Record<string, PageRemoval>;
   audioRecordings: AudioRecordingMeta[];
   /** Extracted hierarchical PDF Table of Contents / Outlines (if imported from PDF with bookmarks) */
   pdfOutline?: PdfOutlineNode[];

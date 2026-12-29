@@ -42,6 +42,13 @@ export class CanvasVideoRecorder {
   private monitorAudioEl: HTMLAudioElement | null = null;
   private pumpHandle: number | null = null;
   private chunks: Blob[] = [];
+  /** Finished videos the caller has not confirmed as saved */
+  private unsaved: CompletedVideoRecording[] = [];
+  /**
+   * Called when capture is lost without Stop. `stillRecording` is true when only the microphone
+   * went and the picture goes on silently.
+   */
+  onInputEnded: ((stillRecording: boolean) => void) | null = null;
   private startMs = 0;
   private hasAudio = false;
   private recWidth = 1280;
@@ -264,7 +271,11 @@ export class CanvasVideoRecorder {
     };
     this.recorderDone = new Promise<void>((resolve) => {
       recorder.onstop = () => {
-        if (this.recorder === recorder) this.endedMs ??= Date.now();
+        if (this.recorder === recorder) {
+          const unexpected = !this.stopping && this.endedMs === null;
+          this.endedMs ??= Date.now();
+          if (unexpected) this.onInputEnded?.(false);
+        }
         resolve();
       };
     });
@@ -274,6 +285,14 @@ export class CanvasVideoRecorder {
     this.chunks = chunks;
     this.startMs = Date.now();
     this.endedMs = null;
+    const mic = this.micStream;
+    for (const track of mic?.getAudioTracks() ?? []) {
+      track.addEventListener("ended", () => {
+        if (this.micStream === mic && this.recorder === recorder && !this.stopping) {
+          this.onInputEnded?.(recorder.state !== "inactive");
+        }
+      });
+    }
 
     // Pump frames on an interval so audio-only speech moments still keep smooth video timing
     const intervalMs = Math.max(16, Math.round(1000 / fps));
@@ -287,13 +306,16 @@ export class CanvasVideoRecorder {
 
   /**
    * Stops the active recording and returns encoded bytes ready to write into the vault.
+   * The result stays in getUnsavedRecordings() until markSaved() is called for it.
    */
   async stop(): Promise<CompletedVideoRecording | null> {
     const rec = this.recorder;
     if (!rec || this.stopping) return null;
     this.stopping = true;
     try {
-      return await this.finish(rec);
+      const done = await this.finish(rec);
+      this.unsaved.push(done);
+      return done;
     } finally {
       this.stopping = false;
     }
@@ -325,6 +347,16 @@ export class CanvasVideoRecorder {
       width,
       height,
     };
+  }
+
+  /** Videos stop() returned that are not yet confirmed as saved: save these again. */
+  getUnsavedRecordings(): readonly CompletedVideoRecording[] {
+    return [...this.unsaved];
+  }
+
+  /** Call once a video is safely in the vault; the recorder then lets go of its bytes. */
+  markSaved(done: CompletedVideoRecording): void {
+    this.unsaved = this.unsaved.filter((r) => r !== done);
   }
 
   /** Discards a running recording. Call stop() first to keep it. */

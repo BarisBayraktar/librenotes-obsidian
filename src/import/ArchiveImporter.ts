@@ -17,7 +17,16 @@ import type { HandwritingIndex, NotebookMetadata, PageData, PageOrientation, Pag
 import { parsePlist, type PlistValue } from "./PlistParser";
 import { importOneNoteSection } from "./onenote/OneNoteImporter";
 import { convertNoteshelfAnnotations, type NoteshelfPageConversion } from "./NoteshelfAnnotations";
-import { createDocumentNotebook, layoutFlow, type AttachFn, type FlowBlock, type PageSpec } from "./DocumentFlow";
+import {
+  createDocumentNotebook,
+  imageSize,
+  layoutFlow,
+  pictureFile,
+  unshownPicturesNote,
+  type AttachFn,
+  type FlowBlock,
+  type PageSpec,
+} from "./DocumentFlow";
 import { markdownToBlocks } from "./MarkdownImport";
 import { latexToBlocks } from "./LatexImport";
 import { isOpenDocument, readOpenDocument } from "./OdfImport";
@@ -97,6 +106,36 @@ function xmlAttr(attrs: string, name: string): string | undefined {
   const m = new RegExp(`\\b${name}\\s*=\\s*(?:"([^"]*)"|'([^']*)')`, "i").exec(attrs);
   return m ? m[1] ?? m[2] : undefined;
 }
+
+/** The attributes and content of every closed <name> element, found in one forward pass. */
+function* xmlElements(xml: string, name: string): Generator<[attrs: string, body: string]> {
+  const open = new RegExp(`<${name}\\b`, "gi");
+  const close = new RegExp(`</${name}>`, "gi");
+  while (open.exec(xml)) {
+    const gt = xml.indexOf(">", open.lastIndex);
+    if (gt < 0) return;
+    close.lastIndex = gt + 1;
+    const end = close.exec(xml);
+    if (!end) return; // nothing later can be closed either
+    yield [xml.slice(open.lastIndex, gt), xml.slice(gt + 1, end.index)];
+    open.lastIndex = close.lastIndex;
+  }
+}
+
+/** The largest size with the picture's own shape that fits the box (the whole box when unknown). */
+function fitInside(data: Uint8Array, width: number, height: number): { width: number; height: number } {
+  const size = imageSize(data);
+  if (!size) return { width, height };
+  const k = Math.min(width / size.width, height / size.height);
+  return { width: size.width * k, height: size.height * k };
+}
+
+function audioFiles(keys: readonly string[]): string[] {
+  return keys.filter((k) => /\.(m4a|mp3|wav|ogg|webm|opus)$/i.test(k)).sort();
+}
+
+/** Previews an app stores beside the real content, told by their path. */
+const PREVIEW_PATH = /thumb|preview|cover-shelf-image/i;
 
 function clampNumber(value: number, min: number, max: number, fallback: number): number {
   return Number.isFinite(value) ? Math.min(max, Math.max(min, value)) : fallback;
@@ -377,34 +416,36 @@ export class ArchiveImporter {
         template: { kind: "blank", paperTint: "white" },
         initialPageCount: 1,
       });
-      const rel = await store.saveAttachment(loaded.handle.dirPath, filename, bytes);
+      const picture = pictureFile(bytes, filename);
+      const rel = await store.saveAttachment(loaded.handle.dirPath, picture.name, bytes);
       const p1 = loaded.pages[0];
-      p1.elements.push({
-        id: generateId("img"),
-        type: "image",
-        src: rel,
-        alt: filename,
-        x: 36,
-        y: 36,
-        width: p1.width - 72,
-        height: p1.height - 72,
-        rotation: 0,
-        zIndex: 0,
-        opacity: 1,
-        aspectLocked: true,
-        createdAt: Date.now(),
-        updatedAt: Date.now(),
-      });
-      await store.savePage(loaded.handle, p1, loaded.pages, loaded.index);
+      if (picture.drawable) {
+        p1.elements.push({
+          id: generateId("img"),
+          type: "image",
+          src: rel,
+          alt: filename,
+          x: 36,
+          y: 36,
+          ...fitInside(bytes, p1.width - 72, p1.height - 72),
+          rotation: 0,
+          zIndex: 0,
+          opacity: 1,
+          aspectLocked: true,
+          createdAt: Date.now(),
+          updatedAt: Date.now(),
+        });
+        await store.savePage(loaded.handle, p1, loaded.pages, loaded.index);
+      }
       return {
         notebook: loaded,
         detectedFormat: "image",
         importedPages: 1,
         importedAudioCount: 0,
-        preservation: "flattened",
+        preservation: picture.drawable ? "flattened" : "partial",
         importedEditableStrokeCount: 0,
-        flattenedItemCount: 1,
-        notes: [`Imported image "${filename}" as Page 1.`],
+        flattenedItemCount: picture.drawable ? 1 : 0,
+        notes: [picture.drawable ? `Imported image "${filename}" as Page 1.` : unshownPicturesNote(1)],
       };
     }
 
@@ -420,7 +461,13 @@ export class ArchiveImporter {
     }
     const isLatex = /\.(tex|latex|ltx)$/i.test(lower) || (!/\.(md|markdown|txt)$/i.test(lower) && /\\(documentclass|begin\{document\})/.test(text));
     const parsed = isLatex ? latexToBlocks(text) : markdownToBlocks(text);
-    return this.importDocumentBlocks(store, parsed.title || baseName, folder, parsed.blocks, isLatex ? "latex" : "markdown", filename);
+    // The text formats only name their pictures; say so rather than let "0 pictures" pass for complete
+    const named = parsed.blocks
+      .flatMap((b) => (b.kind === "text" ? b.paras : []))
+      .flatMap((p) => p.runs)
+      .reduce((n, r) => n + (r.text.match(isLatex ? /\[figure: /g : /\[image: /g)?.length ?? 0), 0);
+    const notes = named > 0 ? [`${named} picture(s) are separate files and were not imported; their names are kept in the text.`] : [];
+    return this.importDocumentBlocks(store, parsed.title || baseName, folder, parsed.blocks, isLatex ? "latex" : "markdown", filename, notes);
   }
 
   private async importOpenDocument(store: NotebookStore, baseName: string, files: Record<string, Uint8Array>, folder: string, filename: string): Promise<ImportReport> {
@@ -446,10 +493,12 @@ export class ArchiveImporter {
     filename: string,
     extraNotes: string[] = [],
   ): Promise<ImportReport> {
+    const unshown: string[] = [];
     const notebook = await createDocumentNotebook(
       store,
       { title, folder, tags: [format === "opendocument" ? "libreoffice" : format === "docx" ? "word" : format, "imported"] },
       (attach) => (typeof blocks === "function" ? blocks(attach) : layoutFlow(blocks, attach)),
+      unshown,
     );
     let paragraphs = 0;
     let equations = 0;
@@ -478,6 +527,7 @@ export class ArchiveImporter {
           ? ["Slides keep their size and positions; fonts that aren't installed fall back to similar ones."]
           : ["Page layout is reflowed onto A4; fonts and exact spacing are approximated."]),
         ...extraNotes,
+        ...(unshown.length > 0 ? [unshownPicturesNote(unshown.length)] : []),
       ],
     };
   }
@@ -536,6 +586,7 @@ export class ArchiveImporter {
       }
       return this.importDocumentBlocks(store, book.title || baseName, folder, book.blocks, "epub", filename, [
         `${book.chapters} chapter(s)${book.author ? ` by ${book.author}` : ""}; each chapter starts on a new page.`,
+        ...book.notes,
       ]);
     }
     if (isDocx(files)) {
@@ -575,7 +626,12 @@ export class ArchiveImporter {
 
       // Restore .ink pages
       const inkKeys = orderedPageKeys(keys, files, meta);
+      let damagedPages = 0;
       if (inkKeys.length > 0) {
+        // The placeholder createNotebook wrote would be picked up as an extra page on the next load
+        for (const name of Object.values(loaded.handle.metadata.pageFiles)) {
+          await fs.remove(joinVaultPath(loaded.handle.dirPath, "pages", name));
+        }
         loaded.pages = [];
         loaded.handle.metadata.pageOrder = [];
         loaded.handle.metadata.pageFiles = {};
@@ -584,6 +640,7 @@ export class ArchiveImporter {
         for (const ik of inkKeys) {
           const parsed = parsePageData(strFromU8(files[ik]), { pageNumber: pageNum });
           parsed.data.pageNumber = pageNum;
+          if (parsed.recovered) damagedPages++;
           // Pages are stored flat; nested entries sharing a basename (pages/a/x.ink, pages/b/x.ink)
           // must not overwrite each other, so de-duplicate the sanitized filename.
           const stem = sanitizeFilename((ik.split("/").pop() ?? "").replace(/\.ink$/i, ""), `page-${pageNum}`);
@@ -622,10 +679,13 @@ export class ArchiveImporter {
         detectedFormat: "librenote-archive",
         importedPages: loaded.pages.length,
         importedAudioCount: loaded.handle.metadata.audioRecordings.length,
-        preservation: "lossless",
+        preservation: damagedPages > 0 ? "partial" : "lossless",
         importedEditableStrokeCount: loaded.pages.reduce((n, p) => n + p.strokes.length, 0),
         flattenedItemCount: 0,
-        notes: [`Restored native LibreNotes archive with ${loaded.pages.length} page(s).`],
+        notes: [
+          `Restored native LibreNotes archive with ${loaded.pages.length} page(s).`,
+          ...(damagedPages > 0 ? [`${damagedPages} page file(s) were damaged; only what could be read from them was restored.`] : []),
+        ],
       };
     }
 
@@ -654,8 +714,12 @@ export class ArchiveImporter {
     const notes: string[] = [];
     // Detect PDFs by content as well as extension (apps store them as .ns_pdf, extension-less, …)
     const pdfKeys = keys.filter((k) => k.toLowerCase().endsWith(".pdf") || this.hasPdfHeader(files[k])).sort();
-    const imgKeys = keys.filter((k) => /\.(png|jpe?g|webp)$/i.test(k) && !k.toLowerCase().includes("thumb")).sort();
-    const audioKeys = keys.filter((k) => /\.(m4a|mp3|wav|ogg|webm|opus)$/i.test(k)).sort();
+    const audioKeys = audioFiles(keys);
+    const pictureKeys = keys.filter((k) => /\.(png|jpe?g|webp|gif|bmp|svg|heic|tiff?)$/i.test(k) && !/(^|\/)(__MACOSX\/|\._)/.test(k)).sort();
+    // Beside a PDF, previews of its pages are common; without one, only thumbnails are left out
+    const isPreview = (k: string): boolean => (pdfKeys.length > 0 ? PREVIEW_PATH.test(k) : k.toLowerCase().includes("thumb"));
+    const imgKeys = pictureKeys.filter((k) => !isPreview(k));
+    const previews = pictureKeys.length - imgKeys.length;
 
     let loaded: LoadedNotebook;
 
@@ -685,55 +749,51 @@ export class ArchiveImporter {
       });
     }
 
-    // Attach any extracted page images (if no PDF pages were present, place them on dedicated pages)
-    if (imgKeys.length > 0 && pdfKeys.length === 0) {
-      for (let i = 0; i < imgKeys.length; i++) {
-        const k = imgKeys[i];
-        const page = i === 0 ? loaded.pages[0] : await store.addPage(loaded.handle, loaded.pages);
-        const rel = await store.saveAttachment(
-          loaded.handle.dirPath,
-          k.split("/").pop() || `page-${i + 1}.png`,
-          files[k],
-        );
-        page.elements.push({
-          id: generateId("img"),
-          type: "image",
-          src: rel,
-          alt: k,
-          x: 24,
-          y: 24,
-          width: page.width - 48,
-          height: page.height - 48,
-          rotation: 0,
-          zIndex: 0,
-          opacity: 1,
-          createdAt: Date.now(),
-          updatedAt: Date.now(),
-        });
-        await store.savePage(loaded.handle, page, loaded.pages, loaded.index, { syncMarkdown: false });
-      }
-      notes.push(`Extracted ${imgKeys.length} embedded image(s).`);
+    // Pictures get a page each, after the PDF's pages when there is one
+    let placed = 0;
+    for (let i = 0; i < imgKeys.length; i++) {
+      const k = imgKeys[i];
+      const picture = pictureFile(files[k], k.split("/").pop() || `page-${i + 1}.png`);
+      const rel = await store.saveAttachment(loaded.handle.dirPath, picture.name, files[k]);
+      if (!picture.drawable) continue;
+      const size = imageSize(files[k]);
+      const page =
+        placed === 0 && pdfKeys.length === 0
+          ? loaded.pages[0]
+          : await store.addPage(
+              loaded.handle,
+              loaded.pages,
+              pdfKeys.length === 0
+                ? undefined
+                : {
+                    sizePreset: "a4",
+                    orientation: size && size.width > size.height ? "landscape" : "portrait",
+                    template: { kind: "blank", paperTint: "white" },
+                  },
+            );
+      page.elements.push({
+        id: generateId("img"),
+        type: "image",
+        src: rel,
+        alt: k,
+        x: 24,
+        y: 24,
+        ...fitInside(files[k], page.width - 48, page.height - 48),
+        rotation: 0,
+        zIndex: 0,
+        opacity: 1,
+        createdAt: Date.now(),
+        updatedAt: Date.now(),
+      });
+      await store.savePage(loaded.handle, page, loaded.pages, loaded.index, { syncMarkdown: false });
+      placed++;
     }
+    if (placed > 0) notes.push(`Extracted ${placed} embedded image(s)${pdfKeys.length > 0 ? " onto pages after the PDF" : ""}.`);
+    if (imgKeys.length > placed) notes.push(unshownPicturesNote(imgKeys.length - placed));
+    if (previews > 0) notes.push(`${previews} preview or thumbnail picture(s) (by their file or folder name) were left out.`);
 
     // Extract any embedded audio recordings (e.g. Notability lecture recordings!)
-    let audioCount = 0;
-    for (const ak of audioKeys) {
-      const ext = ak.split(".").pop()?.toLowerCase() || "m4a";
-      await store.saveAudioRecording(
-        loaded.handle,
-        {
-          id: generateId("aud"),
-          title: ak.split("/").pop()?.replace(/\.[^.]+$/, "") || `Audio ${audioCount + 1}`,
-          mimeType: ext === "m4a" ? "audio/mp4" : `audio/${ext}`,
-          createdAt: Date.now(),
-          durationMs: 0,
-          startPageId: loaded.pages[0].id,
-        },
-        files[ak],
-        ext,
-      );
-      audioCount++;
-    }
+    const audioCount = await this.importAudio(store, loaded, files, audioKeys);
     if (audioCount > 0) {
       notes.push(`Extracted ${audioCount} embedded audio recording(s).`);
     }
@@ -749,14 +809,36 @@ export class ArchiveImporter {
       detectedFormat,
       importedPages: loaded.pages.length,
       importedAudioCount: audioCount,
-      preservation: pdfKeys.length > 0 || imgKeys.length > 0 ? "flattened" : "partial",
+      preservation: imgKeys.length === placed && (pdfKeys.length > 0 || placed > 0) ? "flattened" : "partial",
       importedEditableStrokeCount: 0,
-      flattenedItemCount: pdfKeys.length + imgKeys.length,
+      flattenedItemCount: pdfKeys.length + placed,
       notes: [
         ...notes,
         "Proprietary ink is preserved as editable strokes only when LibreNotes has a documented decoder for that format; PDF/image content is flattened by design.",
       ],
     };
+  }
+
+  private async importAudio(store: NotebookStore, loaded: LoadedNotebook, files: Record<string, Uint8Array>, audioKeys: string[]): Promise<number> {
+    let count = 0;
+    for (const ak of audioKeys) {
+      const ext = ak.split(".").pop()?.toLowerCase() || "m4a";
+      await store.saveAudioRecording(
+        loaded.handle,
+        {
+          id: generateId("aud"),
+          title: ak.split("/").pop()?.replace(/\.[^.]+$/, "") || `Audio ${count + 1}`,
+          mimeType: ext === "m4a" ? "audio/mp4" : `audio/${ext}`,
+          createdAt: Date.now(),
+          durationMs: 0,
+          startPageId: loaded.pages[0].id,
+        },
+        files[ak],
+        ext,
+      );
+      count++;
+    }
+    return count;
   }
 
   /**
@@ -849,6 +931,7 @@ export class ArchiveImporter {
     let annotatedPages = 0;
     let stickers = 0;
     let unreadable = 0;
+    let unconverted = 0;
     const annotations = new Map<number, NoteshelfPageConversion>();
     for (let i = 0; i < usable.length; i++) {
       const e = usable[i];
@@ -864,6 +947,7 @@ export class ArchiveImporter {
         annotations.set(i, conv);
         strokeTotal += conv.strokes.length;
         stickers += conv.stickers;
+        unconverted += conv.skipped;
         if (conv.strokes.length + conv.elements.length > 0) annotatedPages++;
       } catch {
         unreadable++;
@@ -930,6 +1014,7 @@ export class ArchiveImporter {
       };
       await store.saveMetadata(loaded.handle.dirPath, loaded.handle.metadata);
     }
+    const audioCount = await this.importAudio(store, loaded, files, audioFiles(keys));
     await store.syncMarkdownBridge(loaded.handle, loaded.pages, loaded.index);
 
     const annotationFiles = keys.filter((k) => k.startsWith(`${root}Annotations/`) && !k.endsWith("/")).length;
@@ -937,19 +1022,21 @@ export class ArchiveImporter {
     const notes = [
       `Imported ${loaded.pages.length} Noteshelf page(s) in their original order from ${pdfInfo.size} embedded PDF(s), with ${linkCount} tab/link hotspot(s).`,
     ];
-    const skipped = entries.length - usable.length;
+    const skipped = rawPages.length - usable.length;
     if (skipped > 0) notes.push(`${skipped} page(s) referenced missing or unreadable PDF data and were skipped.`);
     if (annotationFiles > 0) {
       notes.push(`Converted handwriting on ${annotatedPages} page(s): ${strokeTotal} stroke(s) and shape(s) as editable ink.`);
     }
     if (stickers > 0) notes.push(`${stickers} Noteshelf sticker(s) could not be converted.`);
     if (unreadable > 0) notes.push(`${unreadable} annotation file(s) could not be read.`);
+    if (unconverted > 0) notes.push(`${unconverted} handwriting, shape or picture annotation(s) in an unknown format were not converted.`);
+    if (audioCount > 0) notes.push(`Extracted ${audioCount} embedded audio recording(s).`);
     return {
       notebook: loaded,
       detectedFormat: "noteshelf-archive",
       importedPages: loaded.pages.length,
-      importedAudioCount: 0,
-      preservation: skipped > 0 || stickers > 0 || unreadable > 0 ? "partial" : strokeTotal > 0 ? "editable-ink" : "flattened",
+      importedAudioCount: audioCount,
+      preservation: skipped > 0 || stickers > 0 || unreadable > 0 || unconverted > 0 ? "partial" : strokeTotal > 0 ? "editable-ink" : "flattened",
       importedEditableStrokeCount: strokeTotal,
       flattenedItemCount: loaded.pages.length,
       notes,
@@ -967,7 +1054,9 @@ export class ArchiveImporter {
       throw new Error("File is not a valid Xournal++ notebook.");
     }
 
-    const pageMatches = [...xml.matchAll(/<page\b([^>]*)>([\s\S]*?)<\/page>/gi)];
+    const pageMatches = [...xmlElements(xml, "page")];
+    if (pageMatches.length === 0) throw new Error("File is not a valid Xournal++ notebook.");
+    const cutPages = (xml.match(/<page\b/gi)?.length ?? 0) - pageMatches.length;
     const loaded = await store.createNotebook({
       title: baseName,
       folder,
@@ -979,13 +1068,15 @@ export class ArchiveImporter {
     let skippedText = 0;
     let skippedImages = 0;
     let pdfBackgroundPages = 0;
+    let cutStrokes = 0;
 
     for (let i = 0; i < pageMatches.length; i++) {
-      const pageAttrs = pageMatches[i][1];
-      const body = pageMatches[i][2];
+      const [pageAttrs, body] = pageMatches[i];
       const width = clampNumber(parseFloat(xmlAttr(pageAttrs, "width") ?? ""), 50, 20000, 595.28);
       const height = clampNumber(parseFloat(xmlAttr(pageAttrs, "height") ?? ""), 50, 20000, 841.89);
-      const bgTag = /<background\b([^>]*)\/?>/i.exec(body)?.[1] ?? "";
+      const bgAt = body.search(/<background\b/i);
+      const bgEnd = bgAt < 0 ? -1 : body.indexOf(">", bgAt);
+      const bgTag = bgEnd < 0 ? "" : body.slice(bgAt + "<background".length, bgEnd);
       if ((xmlAttr(bgTag, "type") ?? "").toLowerCase() === "pdf") pdfBackgroundPages++;
       const template = xournalBackgroundTemplate(bgTag);
       const orientation = width > height ? "landscape" : "portrait";
@@ -1011,13 +1102,14 @@ export class ArchiveImporter {
       skippedImages += (body.match(/<image\b/gi) ?? []).length;
 
       const now = Date.now();
-      for (const match of body.matchAll(/<stroke\b([^>]*)>([\s\S]*?)<\/stroke>/gi)) {
-        const attrs = match[1];
+      cutStrokes += body.match(/<stroke\b/gi)?.length ?? 0;
+      for (const [attrs, data] of xmlElements(body, "stroke")) {
+        cutStrokes--;
         const tool = (xmlAttr(attrs, "tool") ?? "pen").toLowerCase();
         const { hex, alpha } = parseXournalColor(xmlAttr(attrs, "color") ?? "black");
         // `width` holds the base width, optionally followed by per-point pressure widths
         const baseWidth = clampNumber(parseFloat((xmlAttr(attrs, "width") ?? "").trim().split(/\s+/)[0]), 0.2, 200, 1.41);
-        const nums = match[2].trim().split(/\s+/).map(Number);
+        const nums = data.trim().split(/\s+/).map(Number);
         const pts: StrokePoint[] = [];
         for (let j = 0; j + 1 < nums.length; j += 2) {
           if (!Number.isFinite(nums[j]) || !Number.isFinite(nums[j + 1])) continue;
@@ -1057,7 +1149,10 @@ export class ArchiveImporter {
     if (pdfBackgroundPages > 0) {
       notes.push(`${pdfBackgroundPages} page(s) used a PDF background, which is not embedded in .xopp files; import the PDF separately.`);
     }
-    const lossy = skippedText > 0 || skippedImages > 0 || pdfBackgroundPages > 0;
+    if (cutPages > 0 || cutStrokes > 0) {
+      notes.push(`The file is damaged or cut off: ${cutPages} page(s) and ${cutStrokes} stroke(s) could not be read.`);
+    }
+    const lossy = skippedText > 0 || skippedImages > 0 || pdfBackgroundPages > 0 || cutPages > 0 || cutStrokes > 0;
     return {
       notebook: loaded,
       detectedFormat: "xournalpp",

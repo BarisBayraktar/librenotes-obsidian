@@ -20,6 +20,9 @@ export interface RulerState {
 
 const SNAP_ANGLES_DEG = [0, 15, 30, 45, 60, 75, 90, 105, 120, 135, 150, 165, 180];
 
+/** Page points are 1/72 inch. */
+const PT_PER_CM = 72 / 2.54;
+
 /**
  * Interactive Straight-Edge Ruler tool (like Noteshelf / Notability / OneNote).
  * - Move and rotate freely with angle snapping (0°, 15°, 30°, 45°, 60°, 90°).
@@ -190,17 +193,20 @@ export class RulerTool {
     ctx.stroke();
     ctx.restore();
 
-    // Millimeter / centimeter graduation ticks along both edges
+    // Millimeter / centimeter graduation ticks along both edges, zero 10 pt from the left end
+    const zero = -halfL + 10;
+    const mm = PT_PER_CM / 10;
+    const lastTick = Math.floor((length - 20) / mm);
     ctx.strokeStyle = "#334155";
     ctx.fillStyle = "#475569";
     ctx.font = "500 8px sans-serif";
     ctx.textAlign = "center";
     ctx.textBaseline = "top";
-    ctx.lineWidth = 0.75;
+    ctx.lineWidth = 0.5;
     ctx.beginPath();
-    for (let x = -halfL + 10; x <= halfL - 10; x += 5) {
-      const idx = Math.round((x + halfL - 10) / 5);
-      const tickH = idx % 10 === 0 ? 11 : idx % 5 === 0 ? 7.5 : 4.2;
+    for (let i = 0; i <= lastTick; i++) {
+      const x = zero + i * mm;
+      const tickH = i % 10 === 0 ? 11 : i % 5 === 0 ? 7.5 : 4.2;
       ctx.moveTo(x, -halfT);
       ctx.lineTo(x, -halfT + tickH);
       ctx.moveTo(x, halfT);
@@ -209,11 +215,9 @@ export class RulerTool {
     ctx.stroke();
 
     // Centimeter labels
-    for (let x = -halfL + 10; x <= halfL - 10; x += 50) {
-      const cm = Math.round((x + halfL - 10) / 50);
-      if (cm > 0 && Math.abs(x) > 26 && Math.abs(x) < halfL - 36) {
-        ctx.fillText(String(cm), x, -halfT + 12);
-      }
+    for (let cm = 1; cm * 10 <= lastTick; cm++) {
+      const x = zero + cm * PT_PER_CM;
+      if (Math.abs(x) > 26 && Math.abs(x) < halfL - 36) ctx.fillText(String(cm), x, -halfT + 12);
     }
 
     // Center degree pill

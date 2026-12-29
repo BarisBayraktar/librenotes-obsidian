@@ -7,6 +7,7 @@
 import type { BoundingBox, Point2D } from "../types/ink";
 import type { PageData } from "../types/notebook";
 import type { PageRenderer, RenderOverlayState } from "../canvas/PageRenderer";
+import { Viewport } from "../canvas/Viewport";
 import { resolvePaperPalette } from "../templates/TemplateRenderer";
 
 /** Longest side of a snip, so a huge area of an infinite board stays within canvas limits. */
@@ -48,7 +49,7 @@ export function boxFromCorners(a: Point2D, b: Point2D): BoundingBox {
   };
 }
 
-/** Renders one region of a page (paper, PDF, pictures and ink) to PNG bytes. */
+/** Renders one region of a page (paper, PDF, pictures and ink) to PNG bytes, turned as the page is shown. */
 export async function renderSnip(
   renderer: PageRenderer,
   page: PageData,
@@ -57,13 +58,18 @@ export async function renderSnip(
 ): Promise<Uint8Array | null> {
   const scale = snipScale(region);
   const canvas = createEl("canvas");
-  canvas.width = Math.max(1, Math.round((region.maxX - region.minX) * scale));
-  canvas.height = Math.max(1, Math.round((region.maxY - region.minY) * scale));
+  const view = new Viewport();
+  view.setPage(page);
+  const a = view.worldToShown(region.minX, region.minY);
+  const b = view.worldToShown(region.maxX, region.maxY);
+  canvas.width = Math.max(1, Math.round(Math.abs(b.x - a.x) * scale));
+  canvas.height = Math.max(1, Math.round(Math.abs(b.y - a.y) * scale));
   const ctx = canvas.getContext("2d");
   if (!ctx) return null;
   ctx.fillStyle = resolvePaperPalette(page.template).background;
   ctx.fillRect(0, 0, canvas.width, canvas.height);
-  ctx.setTransform(scale, 0, 0, scale, -region.minX * scale, -region.minY * scale);
+  ctx.setTransform(scale, 0, 0, scale, -Math.min(a.x, b.x) * scale, -Math.min(a.y, b.y) * scale);
+  ctx.transform(...view.canvasTransform(1));
   renderer.renderPage(ctx, page, region, assets);
   const blob = await new Promise<Blob | null>((resolve) => canvas.toBlob(resolve, "image/png"));
   return blob ? new Uint8Array(await blob.arrayBuffer()) : null;

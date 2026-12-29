@@ -39,8 +39,25 @@ function joinPath(base: string, rel: string): string {
   return parts.join("/");
 }
 
+/** What a document held that could not be brought over. */
+export interface HtmlLosses {
+  pictures: number;
+  drawings: number;
+}
+
+/** The bytes of a base64 `data:image/…` link. */
+function dataPicture(src: string): Uint8Array | undefined {
+  const comma = src.indexOf(",");
+  if (comma < 0 || !/^data:image\/[\w.+-]+;base64$/i.test(src.slice(0, comma))) return undefined;
+  try {
+    return Uint8Array.from(atob(src.slice(comma + 1).replace(/\s+/g, "")), (c) => c.charCodeAt(0));
+  } catch {
+    return undefined;
+  }
+}
+
 /** Converts one HTML/XHTML document (already parsed) to blocks. `path` resolves image links. */
-export function htmlToBlocks(root: XmlNode, path: string, files: Files): FlowBlock[] {
+export function htmlToBlocks(root: XmlNode, path: string, files: Files, lost: HtmlLosses = { pictures: 0, drawings: 0 }): FlowBlock[] {
   const blocks: FlowBlock[] = [];
   let paras: RichTextParagraph[] = [];
   let cur: RichTextParagraph | null = null;
@@ -52,9 +69,9 @@ export function htmlToBlocks(root: XmlNode, path: string, files: Files): FlowBlo
   };
   const endPara = () => {
     if (cur && cur.runs.some((r) => r.text.trim())) {
-      cur.runs[0].text = cur.runs[0].text.replace(/^\s+/, "");
+      cur.runs[0].text = cur.runs[0].text.trimStart();
       const last = cur.runs[cur.runs.length - 1];
-      last.text = last.text.replace(/\s+$/, "");
+      last.text = last.text.trimEnd();
       paras.push(cur);
     }
     cur = null;
@@ -75,11 +92,15 @@ export function htmlToBlocks(root: XmlNode, path: string, files: Files): FlowBlo
   };
   const image = (src: string | undefined, alt: string | undefined) => {
     if (!src) return;
-    const data = files[joinPath(path, src)];
-    if (!data) return;
+    const inline = /^data:/i.test(src);
+    const data = inline ? dataPicture(src) : files[joinPath(path, src)];
+    if (!data) {
+      lost.pictures++;
+      return;
+    }
     endPara();
     flushParas();
-    blocks.push({ kind: "image", data, name: src.split("/").pop() || "image", ...(alt ? {} : {}) });
+    blocks.push({ kind: "image", data, name: (!inline && src.split("/").pop()) || alt || "image" });
   };
   const align = (n: XmlNode): RichTextParagraph["align"] | undefined => {
     const a = (n.attrs.align ?? /text-align:\s*(\w+)/i.exec(n.attrs.style ?? "")?.[1] ?? "").toLowerCase();
@@ -101,7 +122,12 @@ export function htmlToBlocks(root: XmlNode, path: string, files: Files): FlowBlo
       } else if (name === "ul" || name === "ol") {
         endPara();
         for (const li of childElements(c)) {
-          if (localName(li.name) !== "li") continue;
+          if (localName(li.name) !== "li") {
+            // Plain HTML often nests a list directly in a list; whatever else is here is kept too
+            const nested = ["ul", "ol"].includes(localName(li.name));
+            walk({ name: "", attrs: {}, children: [li] }, style, template, nested ? listDepth + 1 : listDepth);
+            continue;
+          }
           startPara({ list: name === "ol" ? "number" : "bullet", ...(listDepth > 0 ? { indent: listDepth } : {}) });
           walk(li, style, { indent: listDepth + 1 }, listDepth + 1);
           endPara();
@@ -120,6 +146,8 @@ export function htmlToBlocks(root: XmlNode, path: string, files: Files): FlowBlo
           const text = cells.map((x) => textContent(x).replace(/\s+/g, " ").trim()).join("\t");
           if (text.trim()) paras.push({ runs: [{ text, ...(cells.some((x) => localName(x.name) === "th") ? { bold: true } : {}) }] });
         }
+        // The rows are text lines, so the pictures of the cells follow the table
+        for (const img of findAllLocal(c, "img")) image(img.attrs.src, img.attrs.alt);
       } else if (name === "br") {
         const keep = cur ? { ...template, style: cur.style, align: cur.align } : template;
         endPara();
@@ -144,6 +172,7 @@ export function htmlToBlocks(root: XmlNode, path: string, files: Files): FlowBlo
         walk(c, style, template, listDepth);
         endPara();
       } else {
+        if (name === "svg" && findAllLocal(c, "image").length === 0) lost.drawings++;
         let s = style;
         if (name === "b" || name === "strong") s = { ...s, bold: true };
         else if (name === "i" || name === "em" || name === "cite" || name === "var" || name === "dfn") s = { ...s, italic: true };
@@ -185,11 +214,34 @@ function findFirstLocal(n: XmlNode, name: string): XmlNode | undefined {
   return undefined;
 }
 
+/**
+ * Self-closes the void elements of plain HTML. One forward pass: a regular expression rescans the
+ * rest of the file for every tag that never closes.
+ */
+function closeVoidTags(text: string): string {
+  const tag = /<(?:br|hr|img|meta|link|input|col|area|base|wbr|source)\b/gi;
+  let out = "";
+  let copied = 0;
+  while (tag.exec(text)) {
+    let i = tag.lastIndex;
+    for (; i < text.length && text[i] !== ">" && text[i] !== "<"; i++) {
+      if (text[i] !== '"' && text[i] !== "'") continue;
+      const end = text.indexOf(text[i], i + 1);
+      if (end >= 0) i = end; // a ">" inside a quoted value does not end the tag
+    }
+    if (text[i] === ">" && text[i - 1] !== "/") {
+      out += `${text.slice(copied, i)}/`;
+      copied = i;
+    }
+    tag.lastIndex = i;
+  }
+  return out + text.slice(copied);
+}
+
 /** Parses HTML leniently: XHTML parses directly; void tags in plain HTML are self-closed first. */
 export function parseHtml(text: string): XmlNode {
-  const fixed = text
-    .replace(/<(br|hr|img|meta|link|input|col|area|base|wbr|source)\b([^>]*?)\/?>/gi, "<$1$2/>")
-    .replace(/&nbsp;/g, " ")
+  const fixed = closeVoidTags(text)
+    .replace(/&nbsp;/g, " ")
     .replace(/&(mdash|ndash|hellip|lsquo|rsquo|ldquo|rdquo|copy|reg|trade|laquo|raquo|middot|bull);/g, (_m, e: string) =>
       ({ mdash: "—", ndash: "–", hellip: "…", lsquo: "‘", rsquo: "’", ldquo: "“", rdquo: "”", copy: "©", reg: "®", trade: "™", laquo: "«", raquo: "»", middot: "·", bull: "•" })[e] ?? "",
     );
@@ -202,7 +254,7 @@ export function isEpub(files: Files): boolean {
 }
 
 /** EPUB → title and blocks (each chapter starts on a new page). */
-export function readEpub(files: Files): { title: string | null; author: string | null; blocks: FlowBlock[]; chapters: number } {
+export function readEpub(files: Files): { title: string | null; author: string | null; blocks: FlowBlock[]; chapters: number; notes: string[] } {
   const container = files["META-INF/container.xml"];
   if (!container) throw new Error("This EPUB has no META-INF/container.xml.");
   const rootfile = findFirst(parseXml(decoder.decode(container)), "rootfile");
@@ -222,19 +274,25 @@ export function readEpub(files: Files): { title: string | null; author: string |
   const spine = findFirstLocal(opf, "spine");
   const blocks: FlowBlock[] = [];
   let chapters = 0;
+  let unreadable = 0;
+  const lost: HtmlLosses = { pictures: 0, drawings: 0 };
   for (const ref of spine ? childElements(spine) : []) {
     const item = manifest.get(ref.attrs.idref ?? "");
     if (!item || ref.attrs.linear === "no" || item.props.includes("nav")) continue;
     if (!/x?html/.test(item.type) && !/\.x?html?$/i.test(item.href)) continue;
     const data = files[item.href];
-    if (!data) continue;
+    if (!data) {
+      unreadable++;
+      continue;
+    }
     let doc: XmlNode;
     try {
       doc = parseHtml(decoder.decode(data));
     } catch {
+      unreadable++;
       continue;
     }
-    const chapter = htmlToBlocks(doc, item.href, files);
+    const chapter = htmlToBlocks(doc, item.href, files, lost);
     if (chapter.length === 0) continue;
     if (blocks.length > 0) blocks.push({ kind: "pagebreak" });
     blocks.push(...chapter);
@@ -246,5 +304,10 @@ export function readEpub(files: Files): { title: string | null; author: string |
     author: authorNode ? textContent(authorNode).trim() || null : null,
     blocks,
     chapters,
+    notes: [
+      ...(unreadable > 0 ? [`${unreadable} chapter(s) were missing or unreadable.`] : []),
+      ...(lost.pictures > 0 ? [`${lost.pictures} picture(s) linked from outside the book, or missing from it, were not imported.`] : []),
+      ...(lost.drawings > 0 ? [`${lost.drawings} inline drawing(s) (SVG) were not imported.`] : []),
+    ],
   };
 }

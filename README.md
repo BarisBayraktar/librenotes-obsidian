@@ -138,6 +138,7 @@ Turn on **Settings → LibreNotes → Collaboration** (or **Page options → Col
 - **Show who wrote what** marks each item with the name and color of the device that added it. Only items added while collaboration is on are marked.
 - Changes appear after your sync tool has copied them, so this is not live drawing. LibreNotes itself does not connect to anything.
 - Your sync tool must copy all file types. In Obsidian Sync, turn on syncing of **all other types**.
+- **Turn collaboration on on every device, and leave it on.** If you switch it on and off before a page has its first change log, your sync tool alone decides which copy of that page wins, and that can lose ink.
 - The device name and the page that device last had open are stored in the notebook folder, so everyone who shares the vault can see them.
 
 ## Importing

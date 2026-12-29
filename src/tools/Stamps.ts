@@ -10,7 +10,7 @@
  * a lasso selection or drawn on a blank canvas, keeping their own colours) or a picture from a file.
  */
 
-import type { BrushType, Stroke, StrokePoint } from "../types/ink";
+import type { BrushType, InkEffect, Stroke, StrokePoint, StrokeStyle } from "../types/ink";
 
 type StrokeLayer = Stroke["layer"];
 import { computeBBox } from "../utils/math";
@@ -24,6 +24,15 @@ export interface StampStroke {
   opacity: number;
   brush: BrushType;
   layer: StrokeLayer;
+  /** The rest is missing in stamps saved by older versions, which drew an even line. */
+  effect?: InkEffect;
+  pressureSensitivity?: number;
+  tiltSensitivity?: number;
+  nibAngle?: number;
+  taperEnds?: boolean;
+  /** One value per point */
+  pressures?: number[];
+  tilts?: [number, number][];
 }
 
 export interface MyStamp {
@@ -93,11 +102,27 @@ export const BUILTIN_STAMPS: BuiltinStamp[] = [
 /** Default on-page size (points) of a built-in stamp's 100-unit box. */
 export const BUILTIN_STAMP_SIZE = 56;
 
-function toStrokePoints(pts: [number, number][], now: number): StrokePoint[] {
-  return pts.map(([x, y], i) => ({ x, y, pressure: 0.5, tiltX: 0, tiltY: 0, timestamp: now + i }));
+/** Stamps come from a synced settings file, so anything that is not a number is replaced. */
+function finite(v: unknown, fallback: number): number {
+  return typeof v === "number" && Number.isFinite(v) ? v : fallback;
+}
+
+function toStrokePoints(pts: [number, number][], now: number, s?: StampStroke): StrokePoint[] {
+  return pts.map(([x, y], i) => ({
+    x,
+    y,
+    pressure: finite(s?.pressures?.[i], 0.5),
+    tiltX: finite(s?.tilts?.[i]?.[0], 0),
+    tiltY: finite(s?.tilts?.[i]?.[1], 0),
+    timestamp: now + i,
+  }));
 }
 
 function makeStroke(points: StrokePoint[], s: Omit<StampStroke, "points">, now: number): Stroke {
+  const extra: Partial<StrokeStyle> = {};
+  if (typeof s.effect === "string") extra.effect = s.effect;
+  if (typeof s.nibAngle === "number") extra.nibAngle = finite(s.nibAngle, 0);
+  if (s.taperEnds === true) extra.taperEnds = true;
   return {
     id: generateId("str"),
     points,
@@ -107,8 +132,9 @@ function makeStroke(points: StrokePoint[], s: Omit<StampStroke, "points">, now: 
       color: s.color,
       opacity: s.opacity,
       smoothing: 0,
-      pressureSensitivity: 0,
-      tiltSensitivity: 0,
+      pressureSensitivity: finite(s.pressureSensitivity, 0),
+      tiltSensitivity: finite(s.tiltSensitivity, 0),
+      ...extra,
     },
     bbox: computeBBox(points, s.width * 1.5),
     createdAt: now,
@@ -137,7 +163,7 @@ export function myStampStrokes(stamp: MyStamp, cx: number, cy: number, maxWidth 
   const now = Date.now();
   return (stamp.strokes ?? []).map((s) =>
     makeStroke(
-      toStrokePoints(s.points.map(([x, y]) => [ox + x * k, oy + y * k]), now),
+      toStrokePoints(s.points.map(([x, y]) => [ox + x * k, oy + y * k]), now, s),
       { ...s, width: Math.max(0.3, s.width * k) },
       now,
     ),
@@ -175,6 +201,13 @@ export function stampFromStrokes(strokes: readonly Stroke[], name: string): MySt
       opacity: s.style.opacity,
       brush: s.style.brush,
       layer: s.layer ?? "ink",
+      effect: s.style.effect,
+      pressureSensitivity: s.style.pressureSensitivity,
+      tiltSensitivity: s.style.tiltSensitivity,
+      nibAngle: s.style.nibAngle,
+      taperEnds: s.style.taperEnds,
+      pressures: s.points.map((p) => r(p.pressure)),
+      tilts: s.points.some((p) => p.tiltX || p.tiltY) ? s.points.map((p) => [r(p.tiltX), r(p.tiltY)] as [number, number]) : undefined,
     })),
     createdAt: Date.now(),
   };

@@ -16,6 +16,35 @@ const SIZE = 320;
 /** Drawing pad pixels per stamp point: a full pad becomes a 120 pt stamp. */
 const PX_PER_PT = SIZE / 120;
 
+/** One pointer draws on a pad at a time, and once a pen has been used, touches are a resting palm. */
+export class PadPointer {
+  private id: number | null = null;
+  private touch = false;
+  private penSeen = false;
+
+  /** "replace": the stroke in progress was the palm landing before the pen; drop it. null: ignore. */
+  down(ev: { pointerId: number; pointerType: string }): "start" | "replace" | null {
+    if (ev.pointerType === "pen") this.penSeen = true;
+    else if (this.penSeen && ev.pointerType === "touch") return null;
+    const replace = this.id !== null && this.touch && ev.pointerType === "pen";
+    if (this.id !== null && !replace) return null;
+    this.id = ev.pointerId;
+    this.touch = ev.pointerType === "touch";
+    return replace ? "replace" : "start";
+  }
+
+  owns(ev: { pointerId: number }): boolean {
+    return ev.pointerId === this.id;
+  }
+
+  /** True when the pointer that was drawing lifted. */
+  up(ev: { pointerId: number }): boolean {
+    if (!this.owns(ev)) return false;
+    this.id = null;
+    return true;
+  }
+}
+
 export class StampDrawModal extends Modal {
   private strokes: Stroke[] = [];
   private name = "";
@@ -71,7 +100,11 @@ export class StampDrawModal extends Modal {
         timestamp: Date.now(),
       };
     };
+    const pointer = new PadPointer();
     pad.addEventListener("pointerdown", (ev) => {
+      const action = pointer.down(ev);
+      if (!action) return;
+      if (action === "replace") this.strokes = this.strokes.filter((s) => s !== current);
       pad.setPointerCapture(ev.pointerId);
       const p = pointAt(ev);
       current = {
@@ -85,7 +118,7 @@ export class StampDrawModal extends Modal {
       this.strokes.push(current);
     });
     pad.addEventListener("pointermove", (ev) => {
-      if (!current) return;
+      if (!current || !pointer.owns(ev)) return;
       current.points.push(pointAt(ev));
       redraw();
     });
@@ -97,8 +130,18 @@ export class StampDrawModal extends Modal {
       current = null;
       redraw();
     };
-    pad.addEventListener("pointerup", finish);
-    pad.addEventListener("pointercancel", finish);
+    pad.addEventListener("pointerup", (ev) => {
+      if (pointer.up(ev)) finish();
+    });
+    pad.addEventListener("pointercancel", (ev) => {
+      if (!pointer.up(ev)) return;
+      // A cancelled touch is the system saying it was a palm
+      if (ev.pointerType === "touch") {
+        this.strokes = this.strokes.filter((s) => s !== current);
+        current = null;
+        redraw();
+      } else finish();
+    });
 
     const tools = contentEl.createDiv({ cls: "ln-stamp-draw-tools" });
     const colorInput = tools.createEl("input", { attr: { type: "color", value: this.color, title: "Ink colour" } });

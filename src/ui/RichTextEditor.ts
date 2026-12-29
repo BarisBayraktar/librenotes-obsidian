@@ -46,7 +46,11 @@ interface ModelSelection {
   end: ModelPos;
 }
 
+/** The settings of the whole box that the ribbon changes, so undo can put them back. */
+type BoxLook = Pick<TextElement, "fontFamily" | "fontSize" | "lineSpacing" | "backgroundColor">;
+
 interface HistoryEntry {
+  box: BoxLook;
   paragraphs: string;
   selection: ModelSelection | null;
 }
@@ -212,6 +216,8 @@ export class RichTextEditor {
   private readonly onSelectionChange = () => this.captureSelection();
   private readonly ribbon: HTMLDivElement;
   private styleSelect: HTMLSelectElement | null = null;
+  /** Show the box settings again after undo / redo */
+  private boxSelects: (() => void)[] = [];
   private readonly stateButtons: { prop: BoolRunProp; btn: HTMLButtonElement }[] = [];
   private undoStack: HistoryEntry[] = [];
   private redoStack: HistoryEntry[] = [];
@@ -233,7 +239,7 @@ export class RichTextEditor {
     this.buildRibbon();
     this.renderModel(getParagraphs(this.el));
     this.applyElementLook();
-    this.lastCommitted = { paragraphs: JSON.stringify(getParagraphs(this.el)), selection: null };
+    this.lastCommitted = { box: this.boxLook(), paragraphs: JSON.stringify(getParagraphs(this.el)), selection: null };
 
     this.editable.addEventListener("beforeinput", (ev) => this.onBeforeInput(ev));
     this.editable.addEventListener("input", () => this.onInput());
@@ -289,12 +295,11 @@ export class RichTextEditor {
     if (!TEXT_FONTS.some((f) => f.css === this.el.fontFamily)) {
       fontSel.createEl("option", { value: this.el.fontFamily, text: "Custom" });
     }
-    fontSel.value = this.el.fontFamily || "sans-serif";
+    this.showBoxValue(fontSel, () => this.el.fontFamily || "sans-serif");
     fontSel.addEventListener("change", () => {
       this.pushHistory();
       this.el.fontFamily = fontSel.value;
-      this.applyElementLook();
-      this.commit();
+      this.commitBoxChange();
     });
 
     const sizeSel = fontG.createEl("select", { cls: "ln-rich-select is-narrow", attr: { title: "Font size" } });
@@ -302,12 +307,11 @@ export class RichTextEditor {
     if (!sizes.includes(this.el.fontSize)) sizes.push(this.el.fontSize);
     sizes.sort((a, b) => a - b);
     for (const sz of sizes) sizeSel.createEl("option", { value: String(sz), text: String(sz) });
-    sizeSel.value = String(this.el.fontSize);
+    this.showBoxValue(sizeSel, () => String(this.el.fontSize));
     sizeSel.addEventListener("change", () => {
       this.pushHistory();
       this.el.fontSize = parseInt(sizeSel.value, 10) || 15;
-      this.applyElementLook();
-      this.commit();
+      this.commitBoxChange();
     });
 
     // Inline formatting
@@ -403,25 +407,43 @@ export class RichTextEditor {
     const boxG = this.group(row2);
     const spacing = boxG.createEl("select", { cls: "ln-rich-select is-narrow", attr: { title: "Line spacing" } });
     for (const v of [1, 1.15, 1.38, 1.6, 2]) spacing.createEl("option", { value: String(v), text: `↕ ${v}` });
-    spacing.value = String(this.el.lineSpacing ?? 1.38);
+    this.showBoxValue(spacing, () => String(this.el.lineSpacing ?? 1.38));
     spacing.addEventListener("change", () => {
       this.pushHistory();
       this.el.lineSpacing = parseFloat(spacing.value);
-      this.applyElementLook();
-      this.commit();
+      this.commitBoxChange();
     });
     const fillSel = boxG.createEl("select", { cls: "ln-rich-select is-narrow", attr: { title: "Box fill" } });
     for (const f of BOX_FILLS) fillSel.createEl("option", { value: f.color, text: `▣ ${f.label}` });
-    fillSel.value = BOX_FILLS.some((f) => f.color === this.el.backgroundColor)
-      ? this.el.backgroundColor
-      : "transparent";
+    this.showBoxValue(fillSel, () =>
+      BOX_FILLS.some((f) => f.color === this.el.backgroundColor) ? this.el.backgroundColor : "transparent",
+    );
     fillSel.addEventListener("change", () => {
       this.pushHistory();
       this.el.backgroundColor = fillSel.value;
-      this.applyElementLook();
-      this.commit();
+      this.commitBoxChange();
     });
     this.btn(boxG, "⨯A", "Clear formatting", () => this.clearFormatting());
+  }
+
+  private showBoxValue(select: HTMLSelectElement, value: () => string): void {
+    const show = () => (select.value = value());
+    show();
+    this.boxSelects.push(show);
+  }
+
+  private commitBoxChange(): void {
+    this.applyElementLook();
+    this.commit();
+    // Back into the text, so that Ctrl+Z reaches the editor and not the dropdown
+    const sel = this.savedSelection;
+    this.editable.focus();
+    if (sel) this.setDomSelection(sel);
+  }
+
+  private boxLook(): BoxLook {
+    const { fontFamily, fontSize, lineSpacing, backgroundColor } = this.el;
+    return { fontFamily, fontSize, lineSpacing, backgroundColor };
   }
 
   // ─── Model ↔ DOM selection mapping ─────────────────────────────────────────
@@ -721,6 +743,8 @@ export class RichTextEditor {
 
     const lines = text.replace(/\r\n?/g, "\n").split("\n");
     const built: RichTextParagraph[] = [];
+    // Enter at the start of a ticked item: the tick stays with its text, not with the new blank line
+    const ticked = head.length === 0 && tail.length > 0 && start.para === end.para ? lines.length - 1 : 0;
     lines.forEach((line, i) => {
       const runs: RichTextRun[] = [];
       if (i === 0) runs.push(...head);
@@ -728,7 +752,7 @@ export class RichTextEditor {
       if (i === lines.length - 1) runs.push(...tail);
       // New paragraphs keep the block formatting (list, indent, align) of the first one
       const para: RichTextParagraph = { ...first, runs: mergeRuns(runs) };
-      if (i > 0) delete para.checked;
+      if (i !== ticked) delete para.checked;
       built.push(para);
     });
     paragraphs.splice(start.para, end.para - start.para + 1, ...built);
@@ -745,10 +769,18 @@ export class RichTextEditor {
   // ─── History (own stack; native undo cannot follow model re-renders) ───────
 
   private snapshot(): HistoryEntry {
-    return { paragraphs: JSON.stringify(this.serialize()), selection: this.currentSelection() };
+    return { box: this.boxLook(), paragraphs: JSON.stringify(this.serialize()), selection: this.currentSelection() };
+  }
+
+  /** The next typed character starts a new undo step. */
+  private endTypingBurst(): void {
+    if (this.typingBurstTimer === null) return;
+    window.clearTimeout(this.typingBurstTimer);
+    this.typingBurstTimer = null;
   }
 
   private pushHistory(): void {
+    this.endTypingBurst();
     this.undoStack.push(this.lastCommitted);
     if (this.undoStack.length > HISTORY_LIMIT) this.undoStack.shift();
     this.redoStack = [];
@@ -756,12 +788,17 @@ export class RichTextEditor {
 
   private restoreEntry(entry: HistoryEntry): void {
     const paragraphs = JSON.parse(entry.paragraphs) as RichTextParagraph[];
+    Object.assign(this.el, entry.box);
+    if (entry.box.lineSpacing === undefined) delete this.el.lineSpacing;
+    for (const show of this.boxSelects) show();
     this.renderModel(paragraphs);
+    this.applyElementLook();
     this.commit();
     if (entry.selection) this.setDomSelection(entry.selection);
   }
 
   private undo(): void {
+    this.endTypingBurst();
     const entry = this.undoStack.pop();
     if (!entry) return;
     this.redoStack.push(this.snapshot());
@@ -769,6 +806,7 @@ export class RichTextEditor {
   }
 
   private redo(): void {
+    this.endTypingBurst();
     const entry = this.redoStack.pop();
     if (!entry) return;
     this.undoStack.push(this.snapshot());
@@ -975,15 +1013,32 @@ export class RichTextEditor {
     if (!first || !last) return;
     const head = first.runs.slice(0, splitRunsAt(first, start.offset));
     const tail = last.runs.slice(splitRunsAt(last, end.offset));
-    const built: RichTextParagraph[] = [];
-    if (head.some((r) => r.text.trim())) built.push({ ...first, runs: mergeRuns(head) });
-    built.push(...inserted);
-    const caret = { para: start.para + built.length - 1, offset: paragraphLength(inserted[inserted.length - 1]) };
-    if (tail.some((r) => r.text)) {
-      const rest: RichTextParagraph = { ...last, runs: mergeRuns(tail) };
-      delete rest.checked;
-      built.push(rest);
+    const hasHead = head.some((r) => r.text.trim());
+    const hasTail = tail.some((r) => r.text);
+    // Plain pasted text joins the line it is pasted into; headings, lists and the like stand alone
+    const isPlain = (p: RichTextParagraph) =>
+      !p.style && !p.list && !p.indent && p.runs.map((r) => r.text).join("") !== "────────────";
+
+    const built = inserted.map((p) => ({ ...p }));
+    if (isPlain(built[0])) built[0] = { ...first, runs: mergeRuns([...head, ...built[0].runs]) };
+    else if (hasHead) built.unshift({ ...first, runs: mergeRuns(head) });
+
+    let at = built.length - 1;
+    const caretOffset = paragraphLength(built[at]);
+    if (hasTail) {
+      const joins = isPlain(inserted[inserted.length - 1]);
+      // One line that joined both ends is still the target line, with its own formatting
+      const rest: RichTextParagraph = joins && at === 0 ? built[0] : { ...last, runs: [] };
+      rest.runs = mergeRuns(joins ? [...built[at].runs, ...tail] : tail);
+      if (rest !== built[0]) {
+        // The tick stays where the item's own text begins
+        if (hasHead || start.para !== end.para) delete rest.checked;
+        else if (isPlain(inserted[0])) delete built[0].checked;
+      }
+      if (joins) built[at] = rest;
+      else built.push(rest);
     }
+    const caret = { para: start.para + at, offset: caretOffset };
     paragraphs.splice(start.para, end.para - start.para + 1, ...built);
     this.renderModel(paragraphs);
     this.commit();
@@ -1213,7 +1268,7 @@ export class RichTextEditor {
     this.el.content = paragraphsToPlainText(paragraphs);
     this.el.updatedAt = Date.now();
     this.el.height = Math.max(32, Math.ceil(measureRichTextHeight(this.el)));
-    this.lastCommitted = { paragraphs: JSON.stringify(paragraphs), selection: this.currentSelection() };
+    this.lastCommitted = { box: this.boxLook(), paragraphs: JSON.stringify(paragraphs), selection: this.currentSelection() };
     this.opts.onChange();
   }
 }

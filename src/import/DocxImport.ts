@@ -138,10 +138,36 @@ export function readDocx(files: Files): { title: string | null; blocks: FlowBloc
     }
   }
 
-  // Relationships (pictures, hyperlinks)
-  const rels = new Map<string, string>();
-  const relXml = read(files, "word/_rels/document.xml.rels");
-  if (relXml) for (const r of findAll(relXml, "Relationship")) if (r.attrs.Id && r.attrs.Target) rels.set(r.attrs.Id, r.attrs.Target);
+  // Relationships (pictures, hyperlinks); footnotes and endnotes have their own
+  const relationships = (part: string): Map<string, string> => {
+    const out = new Map<string, string>();
+    const xml = read(files, `word/_rels/${part}.xml.rels`);
+    if (xml) for (const r of findAll(xml, "Relationship")) if (r.attrs.Id && r.attrs.Target) out.set(r.attrs.Id, r.attrs.Target);
+    return out;
+  };
+  let rels = relationships("document");
+
+  // Footnotes and endnotes, listed after the body in the order they are referred to
+  type NoteKind = "footnote" | "endnote";
+  const noteNodes = (kind: NoteKind): Map<string, XmlNode> => {
+    const xml = read(files, `word/${kind}s.xml`);
+    const nodes = xml ? findAll(xml, `w:${kind}`).filter((n) => !n.attrs["w:type"] || n.attrs["w:type"] === "normal") : [];
+    return new Map(nodes.map((n) => [n.attrs["w:id"], n]));
+  };
+  const noteParts = { footnote: noteNodes("footnote"), endnote: noteNodes("endnote") };
+  const referred: Record<NoteKind, XmlNode[]> = { footnote: [], endnote: [] };
+  /** The mark shown where the note is referred to: [1] for footnotes, [e1] for endnotes */
+  const noteMark = (ref: XmlNode): string => {
+    const kind: NoteKind = ref.name === "w:endnoteReference" ? "endnote" : "footnote";
+    const node = noteParts[kind].get(ref.attrs["w:id"]);
+    if (!node) return "";
+    let at = referred[kind].indexOf(node);
+    if (at < 0) at = referred[kind].push(node) - 1;
+    return `[${kind === "endnote" ? "e" : ""}${at + 1}]`;
+  };
+  /** Mark still to be written in front of the note being read */
+  let pendingMark = "";
+  let drawings = 0;
 
   const blocks: FlowBlock[] = [];
   let paras: RichTextParagraph[] = [];
@@ -161,16 +187,52 @@ export function readDocx(files: Files): { title: string | null; blocks: FlowBloc
     if (r.flattened) flattenedMath++;
     return r.latex;
   };
-  const picture = (k: XmlNode): FlowBlock | null => {
-    const blip = findFirst(k, "a:blip") ?? findFirst(k, "v:imagedata");
-    const id = blip?.attrs["r:embed"] ?? blip?.attrs["r:id"];
+  const picture = (blip: XmlNode, extent: XmlNode | undefined): FlowBlock | null => {
+    const id = blip.attrs["r:embed"] ?? blip.attrs["r:id"];
     const target = id ? rels.get(id) : undefined;
     const data = target ? files[target.startsWith("/") ? target.slice(1) : `word/${target}`] : undefined;
     if (!data) return null;
-    const ext = findFirst(k, "wp:extent");
-    const cx = parseInt(ext?.attrs.cx ?? "", 10);
-    const cy = parseInt(ext?.attrs.cy ?? "", 10);
+    const cx = parseInt(extent?.attrs.cx ?? "", 10);
+    const cy = parseInt(extent?.attrs.cy ?? "", 10);
     return { kind: "image", data, name: target!.split("/").pop() ?? "image", ...(cx > 0 && cy > 0 ? { width: cx / 12700, height: cy / 12700 } : {}) };
+  };
+
+  /** The pictures and text boxes of a drawing; of alternative renditions only one is read. */
+  const drawing = (k: XmlNode): { images: FlowBlock[]; boxes: XmlNode[] } => {
+    const blips: XmlNode[] = [];
+    const boxes: XmlNode[] = [];
+    let missing = 0;
+    let other = 0;
+    const visit = (n: XmlNode) => {
+      if (n.name === "w:txbxContent") boxes.push(n);
+      else if (n.name === "a:blip" || n.name === "v:imagedata") blips.push(n);
+      else if (n.name === "c:chart" || n.name === "dgm:relIds") other++;
+      else if (n.name === "mc:AlternateContent") {
+        // The fallback is read only when the preferred rendition holds nothing that can be taken
+        const taken = blips.length + boxes.length;
+        const before = other;
+        const choice = firstChild(n, "mc:Choice");
+        if (choice) visit(choice);
+        const fallback = firstChild(n, "mc:Fallback");
+        if (fallback && blips.length + boxes.length === taken) {
+          const counted = other;
+          other = before;
+          visit(fallback);
+          if (blips.length + boxes.length === taken) other = counted;
+        }
+      } else for (const c of childElements(n)) visit(c);
+    };
+    visit(k);
+    // The frame's size belongs to a single picture; a group's pictures keep their own
+    const extent = blips.length === 1 ? findFirst(k, "wp:extent") : undefined;
+    const images: FlowBlock[] = [];
+    for (const blip of blips) {
+      const image = picture(blip, extent);
+      if (image) images.push(image);
+      else missing++;
+    }
+    drawings += missing + other;
+    return { images, boxes };
   };
 
   const paragraph = (p: XmlNode) => {
@@ -193,8 +255,15 @@ export function readDocx(files: Files): { title: string | null; blocks: FlowBloc
     const out: RichTextParagraph[] = [para];
     let cur = para;
     const after: FlowBlock[] = [];
+    const boxes: XmlNode[] = [];
     const push = (text: string, style: RunStyle, size?: number) => {
       if (!text) return;
+      if (pendingMark) {
+        cur.runs.push({ text: `${pendingMark} ` });
+        pendingMark = "";
+        text = text.trimStart();
+        if (!text) return;
+      }
       const sz = size ?? st.size ?? defaultSize;
       sizeVotes.set(sz, (sizeVotes.get(sz) ?? 0) + text.length);
       const last = cur.runs[cur.runs.length - 1];
@@ -210,6 +279,8 @@ export function readDocx(files: Files): { title: string | null; blocks: FlowBloc
             if (k.name === "w:t" || k.name === "w:delText") {
               if (k.name === "w:t") push(textContent(k), style, rp.size);
             } else if (k.name === "w:tab") push("\t", style, rp.size);
+            else if (k.name === "w:noBreakHyphen") push("-", style, rp.size);
+            else if (k.name === "w:footnoteReference" || k.name === "w:endnoteReference") push(noteMark(k), style, rp.size);
             else if (k.name === "w:br" || k.name === "w:cr") {
               if (k.attrs["w:type"] === "page") {
                 after.push({ kind: "pagebreak" });
@@ -217,9 +288,15 @@ export function readDocx(files: Files): { title: string | null; blocks: FlowBloc
                 cur = { runs: [], style: para.style, align: para.align };
                 out.push(cur);
               }
-            } else if (k.name === "w:drawing" || k.name === "w:pict" || k.name === "mc:AlternateContent") {
-              const image = picture(k);
-              if (image) after.push(image);
+            } else if (k.name === "w:drawing" || k.name === "w:pict" || k.name === "w:object" || k.name === "mc:AlternateContent") {
+              const found = drawing(k);
+              after.push(...found.images);
+              boxes.push(...found.boxes);
+              // Also how newer emoji are written: the plain character is in the fallback
+              if (k.name === "mc:AlternateContent" && found.images.length + found.boxes.length === 0) {
+                const fallback = firstChild(k, "mc:Fallback");
+                if (fallback) for (const t of childElements(fallback, "w:t")) push(textContent(t), style, rp.size);
+              }
             } else if (k.name === "w:sym") push(String.fromCharCode(parseInt(k.attrs["w:char"] ?? "20", 16)), style, rp.size);
           }
         } else if (c.name === "w:hyperlink") runs(c, { ...extra, underline: true, color: "#2563eb" });
@@ -242,6 +319,8 @@ export function readDocx(files: Files): { title: string | null; blocks: FlowBloc
       flush();
       blocks.push(...after);
     }
+    // Text boxes follow the paragraph they are anchored to
+    for (const box of boxes) walk(box);
   };
 
   /** Visible text of a table cell: no deleted text, field codes or fallback copies. */
@@ -250,12 +329,14 @@ export function readDocx(files: Files): { title: string | null; blocks: FlowBloc
     for (const c of childElements(n)) {
       if (c.name === "w:t") s += textContent(c);
       else if (c.name === "w:tab" || c.name === "w:br" || c.name === "w:cr") s += " ";
+      else if (c.name === "w:noBreakHyphen") s += "-";
+      else if (c.name === "w:footnoteReference" || c.name === "w:endnoteReference") s += noteMark(c);
       else if (c.name === "w:sym") s += String.fromCharCode(parseInt(c.attrs["w:char"] ?? "20", 16));
       else if (c.name === "m:oMath") s += formatLatexForCanvas(latexOf(c));
-      else if (c.name === "w:drawing" || c.name === "w:pict" || c.name === "mc:AlternateContent") {
-        const image = picture(c);
-        if (image) images.push(image);
-        s += cellText(firstChild(c, "mc:Choice") ?? c, []);
+      else if (c.name === "w:drawing" || c.name === "w:pict" || c.name === "w:object" || c.name === "mc:AlternateContent") {
+        const branch = firstChild(c, "mc:Choice") ?? c;
+        images.push(...drawing(c).images);
+        s += cellText(branch, []);
       } else if (c.name === "w:p") {
         const text = cellText(c, images).replace(/\s+/g, " ").trim();
         if (text) s += `${s.trim() ? " / " : ""}${text}`;
@@ -267,8 +348,11 @@ export function readDocx(files: Files): { title: string | null; blocks: FlowBloc
 
   const table = (t: XmlNode) => {
     const images: FlowBlock[] = [];
-    childElements(t, "w:tr").forEach((tr, ri) => {
-      const cells = childElements(tr, "w:tc").map((tc) => cellText(tc, images).replace(/\s+/g, " ").trim());
+    // Rows and cells can be wrapped in content controls (repeating sections)
+    const members = (n: XmlNode, name: string): XmlNode[] =>
+      childElements(n).flatMap((c) => (c.name === name ? [c] : c.name === "w:sdt" || c.name === "w:sdtContent" || c.name === "w:customXml" ? members(c, name) : []));
+    members(t, "w:tr").forEach((tr, ri) => {
+      const cells = members(tr, "w:tc").map((tc) => cellText(tc, images).replace(/\s+/g, " ").trim());
       if (cells.some(Boolean)) paras.push({ runs: [{ text: cells.join("\t"), ...(ri === 0 ? { bold: true } : {}) }] });
     });
     if (images.length) {
@@ -288,6 +372,17 @@ export function readDocx(files: Files): { title: string | null; blocks: FlowBloc
     }
   };
   walk(body);
+  for (const kind of ["footnote", "endnote"] as const) {
+    if (referred[kind].length === 0) continue;
+    paras.push({ runs: [{ text: kind === "footnote" ? "Footnotes" : "Endnotes", bold: true }] });
+    rels = relationships(`${kind}s`);
+    // A note can refer to another, which then joins the end of the list
+    for (let i = 0; i < referred[kind].length; i++) {
+      pendingMark = `[${kind === "endnote" ? "e" : ""}${i + 1}]`;
+      walk(referred[kind][i]);
+      pendingMark = "";
+    }
+  }
   flush();
   let bodySize = defaultSize;
   let best = -1;
@@ -297,5 +392,11 @@ export function readDocx(files: Files): { title: string | null; blocks: FlowBloc
   const core = read(files, "docProps/core.xml");
   const titleNode = core ? findFirst(core, "dc:title") : undefined;
   const notes = flattenedMath > 0 ? [`${flattenedMath} equation(s) used layouts LibreNotes can't convert; check them against the original.`] : [];
+  if (drawings > 0) notes.push(`${drawings} chart(s), diagram(s) or linked picture(s) were not imported.`);
+  const comments = read(files, "word/comments.xml");
+  const commentCount = comments ? findAll(comments, "w:comment").length : 0;
+  if (commentCount > 0) notes.push(`${commentCount} comment(s) were not imported.`);
+  const hasHeaderText = Object.keys(files).some((name) => /^word\/(header|footer)\d*\.xml$/.test(name) && findAll(read(files, name)!, "w:t").some((t) => textContent(t).trim()));
+  if (hasHeaderText) notes.push("Page headers and footers were not imported.");
   return { title: titleNode ? textContent(titleNode).trim() || null : null, blocks, notes };
 }

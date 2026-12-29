@@ -6,6 +6,7 @@
 
 import { ItemView, Notice, WorkspaceLeaf } from "obsidian";
 import type LibreNotesPlugin from "../main";
+import type { NotebookMetadata } from "../types/notebook";
 import type { NotebookHandle } from "../notebook/NotebookStore";
 import type { SearchHit } from "../search/SearchEngine";
 import {
@@ -15,6 +16,7 @@ import {
   DeleteFolderModal,
   ImportFileModal,
   MoveToFolderModal,
+  reindexNotebooks,
   RenameModal,
   TrashRecoveryModal,
 } from "./Modals";
@@ -28,6 +30,17 @@ export const VIEW_TYPE_LIBRENOTES_LIBRARY = "librenotes-library";
 
 type FilterMode = "all" | "favorites" | "recents" | "folder" | "tag";
 type SortMode = "recent" | "title";
+
+/**
+ * True for a PDF notebook still wearing the cover every new notebook starts with, the only one the
+ * first page may replace: any other was chosen by someone, and a lecture's carries its course.
+ */
+export function needsPdfCover(meta: NotebookMetadata): boolean {
+  const c = meta.cover;
+  if (meta.defaultTemplate.kind !== "pdf" && !meta.tags.includes("pdf")) return false;
+  if (meta.lecture || c.style !== "leather-navy" || c.accentColor !== "#38bdf8") return false;
+  return !c.customColor && !c.customImageDataUrl && !c.customImagePath && !c.subtitle;
+}
 
 /**
  * Noteshelf-inspired Notebook Library View:
@@ -804,11 +817,8 @@ export class LibraryView extends ItemView {
 
     // For PDF notebooks that don't yet have their rendered Page 1 cover thumbnail saved,
     // lazily generate and persist Page 1 right onto the shelf!
-    const isPdfNotebook =
-      nb.metadata.defaultTemplate.kind === "pdf" || nb.metadata.tags.includes("pdf");
     if (
-      !hasCustomImg &&
-      isPdfNotebook &&
+      needsPdfCover(nb.metadata) &&
       !this.completedCoverBackfills.has(nb.dirPath) &&
       !this.inFlightCoverBackfills.has(nb.dirPath)
     ) {
@@ -844,6 +854,7 @@ export class LibraryView extends ItemView {
         async (newTitle) => {
           try {
             const updated = await this.plugin.movingNotebooks(nb.dirPath, () => this.plugin.store.renameNotebook(nb, newTitle));
+            await reindexNotebooks(this.plugin, [nb.metadata.id]);
             new Notice(`Renamed to "${updated.metadata.title}".`);
             await this.refresh();
           } catch (err) {
@@ -868,6 +879,7 @@ export class LibraryView extends ItemView {
         (targetFolder) => void (async () => {
           try {
             await this.plugin.movingNotebooks(nb.dirPath, () => this.plugin.store.moveNotebookToFolder(nb, targetFolder));
+            await reindexNotebooks(this.plugin, [nb.metadata.id]);
             new Notice(
               targetFolder
                 ? `Moved "${nb.metadata.title}" to "${targetFolder}".`
@@ -964,10 +976,12 @@ export class LibraryView extends ItemView {
       leaf,
       async (newName) => {
         try {
+          const moved = await this.notebookIdsIn(folderPath);
           const newPath = await this.plugin.movingNotebooks(
             joinVaultPath(this.plugin.store.getNotebooksRoot(), folderPath),
             () => this.plugin.store.renameFolder(folderPath, newName),
           );
+          await reindexNotebooks(this.plugin, moved);
           // Migrate custom folder colors & styles for this folder and nested subfolders
           const oldPrefix = `${folderPath}/`;
           const colors = this.plugin.settings.folderColors;
@@ -1008,6 +1022,12 @@ export class LibraryView extends ItemView {
     ).open();
   }
 
+  private async notebookIdsIn(folderPath: string): Promise<string[]> {
+    return (await this.plugin.store.listNotebooks())
+      .filter((n) => n.metadata.folder === folderPath || n.metadata.folder.startsWith(`${folderPath}/`))
+      .map((n) => n.metadata.id);
+  }
+
   private promptDeleteFolder(folderPath: string): void {
     const prefix = `${folderPath}/`;
     const count = this.notebooks.filter(
@@ -1016,10 +1036,13 @@ export class LibraryView extends ItemView {
 
     new DeleteFolderModal(this.app, folderPath, count, async (mode) => {
       try {
-        const res = await this.plugin.movingNotebooks(
-          joinVaultPath(this.plugin.store.getNotebooksRoot(), folderPath),
-          () => this.plugin.store.deleteFolder(folderPath, mode),
-        );
+        const inside = await this.notebookIdsIn(folderPath);
+        // Also when it fails half way: some notebooks have moved or gone by then
+        const res = await this.plugin
+          .movingNotebooks(joinVaultPath(this.plugin.store.getNotebooksRoot(), folderPath), () =>
+            this.plugin.store.deleteFolder(folderPath, mode),
+          )
+          .finally(() => reindexNotebooks(this.plugin, inside));
         if (res.folderKept) {
           new Notice(`"${folderPath}" still holds other files, so the folder was kept.`, 8000);
           await this.refresh();

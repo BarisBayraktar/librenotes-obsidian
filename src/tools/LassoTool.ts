@@ -112,6 +112,7 @@ export class LassoTool {
       }
 
       for (const el of page.elements) {
+        if (el.locked) continue; // printed planner and slide text stays with the paper
         const elBox: BoundingBox = {
           minX: el.x,
           minY: el.y,
@@ -132,7 +133,7 @@ export class LassoTool {
           if (s.groupId && hitGroupIds.has(s.groupId)) this.selectedStrokeIds.add(s.id);
         }
         for (const e of page.elements) {
-          if (e.groupId && hitGroupIds.has(e.groupId)) this.selectedElementIds.add(e.id);
+          if (!e.locked && e.groupId && hitGroupIds.has(e.groupId)) this.selectedElementIds.add(e.id);
         }
       }
     }
@@ -283,6 +284,7 @@ export class LassoTool {
     for (const s of page.strokes) {
       if (this.selectedStrokeIds.has(s.id)) {
         s.style.color = safe;
+        delete s.style.effect; // the picked color replaces a gradient ink
       }
     }
     for (const el of page.elements) {
@@ -349,6 +351,7 @@ export class LassoTool {
         createdAt: Date.now(),
       };
       delete copy.groupId;
+      delete copy.by; // a copy is new work of this device
       page.strokes.push(copy);
       newStrokeIds.push(copy.id);
     }
@@ -364,6 +367,7 @@ export class LassoTool {
         updatedAt: Date.now(),
       };
       delete copy.groupId;
+      delete copy.by;
       shiftMarkRects(copy, offsetX, offsetY);
       page.elements.push(copy);
       newElementIds.push(copy.id);
@@ -414,6 +418,7 @@ export class LassoTool {
     for (const s of payload.strokes) {
       const cloned = JSON.parse(JSON.stringify(s)) as Stroke;
       cloned.id = generateId("str");
+      delete cloned.by;
       regroup(cloned);
       for (const pt of cloned.points) {
         pt.x += dx;
@@ -427,6 +432,7 @@ export class LassoTool {
     for (const e of payload.elements) {
       const cloned = JSON.parse(JSON.stringify(e)) as PageElement;
       cloned.id = generateId("el");
+      delete cloned.by;
       regroup(cloned);
       cloned.x += dx;
       cloned.y += dy;

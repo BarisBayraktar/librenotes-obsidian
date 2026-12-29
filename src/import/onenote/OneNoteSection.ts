@@ -349,6 +349,8 @@ export class Walker {
               break;
             case JCID.TableNode:
               for (const row of this.tableRows(content)) pushParagraph({ runs: [{ text: row }], level });
+              // Rows are text lines, so what else the cells hold follows the table
+              this.tableMedia(content, blocks, 0);
               break;
             case JCID.ImageNode: {
               const image = this.image(content);
@@ -388,6 +390,23 @@ export class Walker {
       rows.push(cells.join("\t"));
     }
     return rows;
+  }
+
+  /** Pictures, files and ink anywhere inside a table. */
+  tableMedia(o: OneObject, out: OneOutlineBlock[], depth: number): void {
+    if (depth > MAX_DEPTH) return;
+    for (const id of [P.ElementChildNodes, P.ContentChildNodes]) {
+      for (const c of this.children(o, id)) {
+        if (c.jcid === JCID.ImageNode) {
+          const image = this.image(c);
+          if (image) out.push({ kind: "image", image });
+        } else if (c.jcid === JCID.EmbeddedFileNode) {
+          const file = this.embeddedFile(c);
+          if (file) out.push({ kind: "file", file });
+        } else if (c.jcid === JCID.InkContainer) out.push({ kind: "ink", ink: this.ink(c) });
+        else this.tableMedia(c, out, depth + 1);
+      }
+    }
   }
 
   plainText(o: OneObject, depth: number): string {
@@ -600,6 +619,9 @@ function parsePage(space: ObjectSpace, warnings: string[]): OnePage | null {
 export function readOneNoteSection(bytes: Uint8Array): OneSection {
   const store: OneStore = parseOneStore(bytes);
   const warnings: string[] = [];
+  if (store.fragmentCount > 0) {
+    warnings.push(`${store.fragmentCount} part(s) of the file are stored in fragments, which can't be read yet; some content may be missing.`);
+  }
   const root = store.dataRoot;
   const section = root.contentRoot ? root.objects.get(root.contentRoot) : undefined;
   if (!section || section.jcid !== JCID.SectionNode) throw new Error("This OneNote file does not contain a section.");

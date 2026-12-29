@@ -40,8 +40,9 @@ export class RecoveryJournal {
     notebookDir: string,
     targetPath: string,
     page: PageData,
+    /** The page's text, when the caller already took it */
+    serialized = serializePageData(page),
   ): Promise<void> {
-    const serialized = serializePageData(page);
     const jPath = this.journalPath(notebookDir, page.id);
 
     // Step 1: Persist recovery entry first

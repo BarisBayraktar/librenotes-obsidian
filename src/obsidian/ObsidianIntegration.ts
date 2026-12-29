@@ -8,8 +8,9 @@ import { TFile, type App, type MarkdownPostProcessorContext } from "obsidian";
 import type { NotebookHandle, NotebookStore } from "../notebook/NotebookStore";
 import type { PageData } from "../types/notebook";
 import { pageBlockId } from "../notebook/MarkdownBridge";
-import { SvgExporter } from "../export/SvgExporter";
+import { loadSvgAssets, SvgExporter } from "../export/SvgExporter";
 import { joinVaultPath } from "../utils/sanitize";
+import { ObsidianFileSystemAdapter } from "../notebook/FileSystemAdapter";
 
 /**
  * Deep Obsidian integration:
@@ -171,7 +172,8 @@ export class ObsidianIntegration {
 
       const svgContainer = wrapper.createDiv({ cls: "ln-embed-svg" });
       svgContainer.style.maxHeight = `${maxHeight}px`;
-      const svgMarkup = this.svgExporter.exportPageToSvg(page);
+      const assets = await loadSvgAssets(new ObsidianFileSystemAdapter(this.app.vault), loaded.handle.dirPath, page);
+      const svgMarkup = this.svgExporter.exportPageToSvg(page, { cover: loaded.handle.metadata.cover, ...assets });
       const parser = new DOMParser();
       const doc = parser.parseFromString(svgMarkup, "image/svg+xml");
       const svgNode = doc.documentElement;
