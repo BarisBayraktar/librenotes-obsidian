@@ -24,8 +24,11 @@ import { joinVaultPath } from "./utils/sanitize";
 import { generateId } from "./utils/id";
 import { CreateItemModal } from "./ui/CreateItemModal";
 import { CourseMarkersModal } from "./ui/LectureModals";
+import { ReleaseNotesModal } from "./ui/ReleaseNotesModal";
+import { RELEASE_NOTES, releaseNotesSince, type ReleaseNotes } from "./tips/ReleaseNotes";
 
 const DEVICE_KEY = "librenotes-device";
+const LAST_VERSION_KEY = "librenotes-last-version";
 
 /** What a just-created lecture should do once it opens (enter instructor mode, record, play). */
 export interface PendingLectureStart {
@@ -102,6 +105,12 @@ export default class LibreNotesPlugin extends Plugin {
       id: "open-tips",
       name: "Open tips & shortcuts",
       callback: () => void this.openTipsView(),
+    });
+
+    this.addCommand({
+      id: "release-notes",
+      name: "Show what's new",
+      callback: () => this.showReleaseNotes(),
     });
 
     this.addCommand({
@@ -202,6 +211,7 @@ export default class LibreNotesPlugin extends Plugin {
     this.app.workspace.onLayoutReady(() => {
       void this.activateSidebarView(false);
       void this.rebuildVaultSearchIndex();
+      void this.announceUpdate();
     });
   }
 
@@ -296,6 +306,26 @@ export default class LibreNotesPlugin extends Plugin {
     }
   }
 
+  /** The "What's new" dialog, with all versions unless told otherwise. */
+  showReleaseNotes(releases: readonly ReleaseNotes[] = RELEASE_NOTES): void {
+    const modal = new ReleaseNotesModal(this.app, this, releases);
+    this.register(() => modal.close());
+    modal.open();
+  }
+
+  /** Shows what changed, once, on the first start after an update. A new installation shows nothing. */
+  async announceUpdate(): Promise<void> {
+    const current = this.manifest.version;
+    const stored = this.readLocal(LAST_VERSION_KEY);
+    const last = typeof stored === "string" ? stored : null;
+    if (last === current) return;
+    const isUpdate = last !== null || this.usedBefore || (await this.fsAdapter.exists(this.settings.notebooksRoot));
+    this.storeLocal(LAST_VERSION_KEY, current);
+    if (!isUpdate || !this.settings.showReleaseNotes) return;
+    const releases = releaseNotesSince(last, current);
+    if (releases.length > 0) this.showReleaseNotes(releases);
+  }
+
   /** The Tips & shortcuts page (reuses an open one). */
   async openTipsView(): Promise<void> {
     const existing = this.app.workspace.getLeavesOfType(VIEW_TYPE_LIBRENOTES_TIPS)[0];
@@ -365,25 +395,31 @@ export default class LibreNotesPlugin extends Plugin {
     return Platform.isTablet ? "Tablet" : Platform.isPhone ? "Phone" : "Computer";
   }
 
+  /** LibreNotes has settings or a device name here, so this is not its first start */
+  private usedBefore = false;
+
   /** Obsidian made its per-vault local storage public in 1.8.7; older versions get the browser's. */
-  private readDevice(): Partial<CollabDevice> | null {
+  private readLocal(key: string): unknown {
     try {
-      if (typeof this.app.loadLocalStorage === "function") {
-        return this.app.loadLocalStorage(DEVICE_KEY) as Partial<CollabDevice> | null;
-      }
-      return JSON.parse(window.localStorage.getItem(DEVICE_KEY) ?? "null") as Partial<CollabDevice> | null;
+      if (typeof this.app.loadLocalStorage === "function") return this.app.loadLocalStorage(key);
+      return JSON.parse(window.localStorage.getItem(key) ?? "null");
     } catch {
       return null;
     }
   }
 
+  private storeLocal(key: string, value: unknown): void {
+    if (typeof this.app.saveLocalStorage === "function") this.app.saveLocalStorage(key, value);
+    else window.localStorage.setItem(key, JSON.stringify(value));
+  }
+
   private storeDevice(): void {
-    if (typeof this.app.saveLocalStorage === "function") this.app.saveLocalStorage(DEVICE_KEY, this.device);
-    else window.localStorage.setItem(DEVICE_KEY, JSON.stringify(this.device));
+    this.storeLocal(DEVICE_KEY, this.device);
   }
 
   private loadDevice(): void {
-    const saved = this.readDevice();
+    const saved = this.readLocal(DEVICE_KEY) as Partial<CollabDevice> | null;
+    if (saved?.id) this.usedBefore = true;
     const id = typeof saved?.id === "string" && saved.id ? saved.id : generateId("dev");
     const colors = ["#8b5cf6", "#0ea5e9", "#10b981", "#f59e0b", "#ec4899", "#ef4444"];
     const sum = [...id].reduce((n, ch) => n + ch.charCodeAt(0), 0);
@@ -440,6 +476,7 @@ export default class LibreNotesPlugin extends Plugin {
   async loadSettings(): Promise<void> {
     const loaded = (await this.loadData()) as (Partial<LibreNotesSettings> & { localAi?: unknown }) | null;
     const saved = loaded ?? {};
+    if (loaded) this.usedBefore = true;
     // The local AI bridge was removed; drop its stale settings block from older data.json files.
     delete saved.localAi;
     this.settings = {

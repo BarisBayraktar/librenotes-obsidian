@@ -27,6 +27,7 @@ import { styleDestructive } from "../ui/ObsidianCompat";
 export type SettingsSection =
   | "home"
   | "general"
+  | "collaboration"
   | "writing"
   | "pages"
   | "embeds"
@@ -50,6 +51,16 @@ const SECTIONS: SectionMeta[] = [
     renderSubtitle: (el, plugin) => {
       const hand = plugin.settings.leftHandedMode ? "Left-handed" : "Right-handed";
       el.setText(`${hand} · Auto-save ${plugin.settings.autosaveDelayMs} ms`);
+    },
+  },
+  {
+    id: "collaboration",
+    title: "Collaboration",
+    icon: "users",
+    renderSubtitle: (el, plugin) => {
+      const on = plugin.settings.collabEnabled;
+      el.createSpan({ cls: `ln-settings-status-dot ${on ? "is-on" : ""}`, attr: { "aria-hidden": "true" } });
+      el.createSpan({ text: on ? `On · this device is “${plugin.device.name}”` : "Off · share notebooks through your synced vault" });
     },
   },
   {
@@ -133,7 +144,7 @@ const SECTIONS: SectionMeta[] = [
     title: "Troubleshooting",
     icon: "wrench",
     renderSubtitle: (el) => {
-      el.setText("Search index, collaboration & diagnostics");
+      el.setText("Search index & diagnostics");
     },
   },
 ];
@@ -270,6 +281,9 @@ function renderSectionBody(
     case "general":
       renderGeneralSection(body, plugin);
       break;
+    case "collaboration":
+      addCollabSettings(body, plugin);
+      break;
     case "writing":
       renderWritingSection(body, plugin);
       break;
@@ -317,6 +331,17 @@ function renderGeneralSection(containerEl: HTMLElement, plugin: LibreNotesPlugin
     .addToggle((toggle) =>
       toggle.setValue(plugin.settings.showPageThumbnailsSidebar).onChange(async (v) => {
         plugin.settings.showPageThumbnailsSidebar = v;
+        await plugin.saveSettings();
+      }),
+    );
+
+  new Setting(containerEl)
+    .setName("Show what's new after updates")
+    .setDesc("Opens the release notes once when LibreNotes has been updated on this device. They are part of the plugin; nothing is downloaded.")
+    .addButton((btn) => btn.setButtonText("Show now").onClick(() => plugin.showReleaseNotes()))
+    .addToggle((toggle) =>
+      toggle.setValue(plugin.settings.showReleaseNotes).onChange(async (v) => {
+        plugin.settings.showReleaseNotes = v;
         await plugin.saveSettings();
       }),
     );
@@ -733,9 +758,6 @@ function renderTroubleshootingSection(containerEl: HTMLElement, plugin: LibreNot
         await saveAndApply(plugin);
       }),
     );
-
-  new Setting(containerEl).setName("Collaboration").setHeading();
-  addCollabSettings(containerEl, plugin);
 
   new Setting(containerEl)
     .setName("Re-index offline search library")

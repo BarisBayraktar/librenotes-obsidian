@@ -129,6 +129,8 @@ export interface LibreNotesSettings {
   toolbarPosition: "top" | "bottom" | "left";
   showPageThumbnailsSidebar: boolean;
   leftHandedMode: boolean;
+  /** Open the "What's new" dialog once after an update */
+  showReleaseNotes: boolean;
   /** Custom folder colors keyed by relative folder path (legacy / quick access) */
   folderColors?: Record<string, string>;
   /** Full folder customization (color, icon, pattern) keyed by relative folder path */
@@ -299,6 +301,7 @@ export const DEFAULT_PEN_PRESETS: PenPreset[] = [
 
 export const DEFAULT_SETTINGS: LibreNotesSettings = {
   notebooksRoot: "Notebooks",
+  showReleaseNotes: true,
   autoSyncMarkdown: true,
   autosaveDelayMs: 900,
   maxUndoSteps: 150,

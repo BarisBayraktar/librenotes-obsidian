@@ -865,6 +865,59 @@
   margin-top: 16px;
 }
 
+.ln-release-summary {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  padding: 8px 0;
+  cursor: pointer;
+}
+
+.ln-release-summary::before {
+  content: "▸";
+  flex: none;
+  width: 0.8em;
+  color: var(--text-muted);
+}
+
+.ln-release[open] > .ln-release-summary::before {
+  content: "▾";
+}
+
+.ln-release-version {
+  flex: none;
+  padding: 1px 8px;
+  border-radius: 999px;
+  background: var(--interactive-accent);
+  color: var(--text-on-accent);
+  font-size: var(--font-ui-smaller);
+  font-weight: 600;
+}
+
+.ln-release-headline {
+  font-weight: 600;
+}
+
+.ln-release-important {
+  margin: 4px 0 12px;
+  padding: 8px 12px;
+  border-left: 3px solid var(--interactive-accent);
+  background: var(--background-secondary);
+}
+
+.ln-release h4 {
+  margin: 12px 0 4px;
+}
+
+.ln-release ul {
+  margin: 0 0 8px;
+  padding-left: 20px;
+}
+
+.ln-release li {
+  margin: 4px 0;
+}
+
 .ln-modal-textarea {
   width: 100%;
   min-height: 96px;
@@ -1856,6 +1909,18 @@
   display: flex;
   flex-direction: column;
   gap: 14px;
+}
+
+/* In a short window the content scrolls; without this the list would be squeezed and cut off */
+.ln-settings-root > *,
+.ln-import-modal > * {
+  flex-shrink: 0;
+}
+
+.modal > .modal-content.ln-settings-root,
+.modal > .modal-content.ln-modal {
+  min-height: 0;
+  overflow-y: auto;
 }
 
 .ln-settings-hero {

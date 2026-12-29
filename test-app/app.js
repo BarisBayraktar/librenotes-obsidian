@@ -4,13 +4,14 @@ import path from "node:path";
 import { App, Modal, Notice, adapter } from "obsidian";
 import { PDFDocument, StandardFonts } from "pdf-lib";
 import LibreNotesPlugin from "../src/main";
+import manifest from "../manifest.json";
 import { PdfImporter } from "../src/pdf/PdfImporter";
 import { renderLibreNotesSettings } from "../src/obsidian/SettingsTab";
 import { VIEW_TYPE_LIBRENOTES_LIBRARY } from "../src/ui/LibraryView";
 
 const $ = (id) => document.getElementById(id);
 const app = new App();
-const plugin = new LibreNotesPlugin(app, {});
+const plugin = new LibreNotesPlugin(app, manifest);
 window.ln = { app, plugin };
 window.addEventListener("unhandledrejection", (ev) => new Notice(`Error: ${ev.reason?.message ?? ev.reason}`, 9000));
 window.addEventListener("error", (ev) => new Notice(`Error: ${ev.message}`, 9000));

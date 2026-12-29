@@ -369,9 +369,10 @@ export class App {
 
 const DATA = path.join(VAULT, ".librenotes-settings.json");
 export class Plugin extends Component {
-  constructor(app) {
+  constructor(app, manifest) {
     super();
     this.app = app;
+    this.manifest = manifest;
   }
   async loadData() { return fs.existsSync(DATA) ? JSON.parse(await fsp.readFile(DATA, "utf8")) : null; }
   async saveData(data) { await fsp.writeFile(DATA, JSON.stringify(data, null, 2)); }
