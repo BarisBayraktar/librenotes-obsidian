@@ -1,0 +1,12 @@
+{
+  "name": "librenotes-test-app",
+  "private": true,
+  "description": "Runs the LibreNotes plugin in a plain Electron window, for trying changes without Obsidian",
+  "main": "main.cjs",
+  "scripts": {
+    "start": "node build.mjs && electron ."
+  },
+  "dependencies": {
+    "pdfjs-dist": "^4.10.38"
+  }
+}

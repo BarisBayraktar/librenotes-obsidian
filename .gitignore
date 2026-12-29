@@ -5,3 +5,4 @@ coverage/
 *.log
 .obsidian/
 *.map
+test-app/vault/

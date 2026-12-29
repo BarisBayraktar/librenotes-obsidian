@@ -26,6 +26,7 @@
     "open-source"
   ],
   "scripts": {
+    "test-app": "npm --prefix test-app start",
     "dev": "node esbuild.config.mjs",
     "build": "tsc -noEmit -skipLibCheck && node esbuild.config.mjs production",
     "typecheck": "tsc -noEmit -skipLibCheck",

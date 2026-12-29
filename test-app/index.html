@@ -1,0 +1,31 @@
+<!doctype html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>LibreNotes test app</title>
+<link rel="stylesheet" href="shell.css">
+<link rel="stylesheet" href="dist/styles.css">
+</head>
+<body class="theme-light">
+<header id="bar">
+  <div id="tabs" role="tablist"></div>
+  <button id="new-tab" title="New tab" aria-label="New tab">+</button>
+  <span class="grow"></span>
+  <button id="open-commands" title="Command palette (Ctrl+P)">Commands</button>
+  <button id="toggle-note">Test note</button>
+  <button id="open-settings">Settings</button>
+  <button id="toggle-theme">Dark</button>
+</header>
+<main>
+  <aside id="left"></aside>
+  <section id="views"></section>
+  <aside id="note" hidden>
+    <label for="note-text">Paste here to check what was copied (text, page links, snips)</label>
+    <textarea id="note-text" spellcheck="false"></textarea>
+    <div id="note-preview"></div>
+  </aside>
+</main>
+<div id="notices" aria-live="polite"></div>
+<script src="dist/app.js"></script>
+</body>
+</html>

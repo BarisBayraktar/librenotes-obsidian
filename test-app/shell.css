@@ -1,0 +1,99 @@
+/* Look of the test window itself, plus the Obsidian theme variables the plugin uses. */
+body {
+  --font-ui-smaller: 12px;
+  --font-ui-small: 13px;
+  --font-monospace: ui-monospace, monospace;
+  --font-text: system-ui, sans-serif;
+  --radius-m: 8px;
+  --interactive-accent-hsl: 254, 80%, 60%;
+  --interactive-accent: hsl(254, 80%, 60%);
+  --interactive-accent-hover: hsl(254, 80%, 66%);
+  --text-on-accent: #fff;
+  --text-error: #dc2626;
+  --shadow-s: 0 2px 8px rgba(0, 0, 0, 0.16);
+  --shadow-l: 0 12px 40px rgba(0, 0, 0, 0.3);
+  margin: 0;
+  height: 100vh;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  font: 14px var(--font-text);
+  color: var(--text-normal);
+  background: var(--background-primary);
+}
+body.theme-light {
+  color-scheme: light;
+  --background-primary: #fff;
+  --background-secondary: #f6f6f6;
+  --background-secondary-alt: #fcfcfc;
+  --background-modifier-border: #e0e0e0;
+  --background-modifier-border-hover: #c8c8c8;
+  --background-modifier-hover: rgba(0, 0, 0, 0.067);
+  --text-normal: #222;
+  --text-muted: #5c5c5c;
+  --text-faint: #8a8a8a;
+  --text-accent: hsl(254, 70%, 50%);
+}
+body.theme-dark {
+  color-scheme: dark;
+  --background-primary: #1e1e1e;
+  --background-secondary: #262626;
+  --background-secondary-alt: #212121;
+  --background-modifier-border: #363636;
+  --background-modifier-border-hover: #4a4a4a;
+  --background-modifier-hover: rgba(255, 255, 255, 0.067);
+  --text-normal: #dadada;
+  --text-muted: #b3b3b3;
+  --text-faint: #7a7a7a;
+  --text-accent: hsl(254, 80%, 75%);
+}
+*, *::before, *::after { box-sizing: border-box; }
+[hidden] { display: none !important; }
+button, input, select, textarea { font: inherit; color: inherit; }
+button {
+  padding: 4px 12px;
+  border: 1px solid var(--background-modifier-border);
+  border-radius: 6px;
+  background: var(--background-primary);
+  cursor: pointer;
+}
+button:hover { background: var(--background-modifier-hover); }
+button.mod-cta { background: var(--interactive-accent); color: var(--text-on-accent); }
+button.mod-warning { color: var(--text-error); }
+input[type="text"], input[type="number"], input[type="search"], input:not([type]), select, textarea {
+  padding: 4px 8px;
+  border: 1px solid var(--background-modifier-border);
+  border-radius: 6px;
+  background: var(--background-primary);
+}
+#bar { display: flex; align-items: center; gap: 6px; padding: 6px 10px; background: var(--background-secondary); border-bottom: 1px solid var(--background-modifier-border); }
+#bar .grow { flex: 1; }
+#tabs { display: flex; gap: 4px; min-width: 0; overflow-x: auto; }
+.tab { display: flex; align-items: center; border: 1px solid transparent; border-radius: 6px; }
+.tab.is-active { background: var(--background-primary); border-color: var(--background-modifier-border); }
+.tab button { border: 0; background: none; padding: 4px 8px; white-space: nowrap; }
+.tab .tab-title { max-width: 220px; overflow: hidden; text-overflow: ellipsis; }
+main { flex: 1; display: flex; min-height: 0; }
+#left { position: relative; flex: none; width: 250px; overflow: auto; border-right: 1px solid var(--background-modifier-border); background: var(--background-secondary); }
+#views { flex: 1; min-width: 0; position: relative; }
+.leaf { position: absolute; inset: 0; display: flex; }
+.view-content { flex: 1; min-width: 0; height: 100%; overflow: auto; position: relative; }
+#left .view-content { padding: 0; }
+#note { width: 300px; display: flex; flex-direction: column; gap: 8px; padding: 10px; overflow: auto; border-left: 1px solid var(--background-modifier-border); }
+#note label { color: var(--text-muted); font-size: 12px; }
+#note textarea { min-height: 200px; resize: vertical; }
+#note-preview img { max-width: 100%; border: 1px solid var(--background-modifier-border); }
+#notices { position: fixed; top: 52px; right: 14px; z-index: 1000; display: flex; flex-direction: column; gap: 8px; pointer-events: none; }
+.notice { max-width: 340px; padding: 10px 14px; border-radius: 8px; background: #222; color: #fff; box-shadow: var(--shadow-l); white-space: pre-wrap; overflow-wrap: anywhere; }
+.modal-container { position: fixed; inset: 0; z-index: 500; display: flex; align-items: center; justify-content: center; background: rgba(0, 0, 0, 0.45); }
+.modal { position: relative; min-width: 420px; max-width: min(900px, 92vw); max-height: 88vh; overflow: auto; padding: 18px 20px; border-radius: 12px; background: var(--background-primary); box-shadow: var(--shadow-l); }
+.modal-close-button { position: absolute; top: 10px; right: 10px; z-index: 2; border: 0; background: none; font-size: 18px; }
+.modal-title:not(:empty) { font-size: 18px; font-weight: 600; margin: 0 32px 12px 0; }
+.setting-item { display: flex; align-items: center; gap: 16px; padding: 12px 0; border-top: 1px solid var(--background-modifier-border); }
+.setting-item-info { flex: 1; }
+.setting-item-description { color: var(--text-muted); font-size: 12px; margin-top: 2px; }
+.setting-item-control { display: flex; align-items: center; gap: 8px; }
+.palette input { width: 100%; }
+.palette-list { max-height: 50vh; overflow: auto; margin-top: 8px; }
+.palette-list button { display: block; width: 100%; text-align: left; border: 0; padding: 8px 10px; }
+.palette-list button.is-selected { background: var(--background-modifier-hover); }
