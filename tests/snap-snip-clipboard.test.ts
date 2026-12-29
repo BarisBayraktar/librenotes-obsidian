@@ -3,6 +3,7 @@
  * SPDX-License-Identifier: GPL-3.0-or-later
  */
 
+import { Menu } from "./mocks/obsidian";
 import { describe, expect, it, vi } from "vitest";
 import { ShapeRecognizer } from "../src/tools/ShapeRecognizer";
 import { adjustSnappedShape, regularPolygon, shapeWorldVertices } from "../src/tools/ShapeGeometry";
@@ -308,6 +309,51 @@ describe("pointer gestures on the canvas", () => {
       cancel: (p: Point2D) => view.onPointerUp(ev("pointercancel", p, 0)),
     };
   }
+
+  it("offers copy, cut and paste on a right-click with the lasso, but not on a right-drag", async () => {
+    const p = page();
+    const s = stroke([{ x: 10, y: 10 }, { x: 40, y: 40 }]);
+    p.strokes.push(s);
+    const v = openView("A", p, new Map());
+    const { view } = drive(v);
+    const rightClick = (from: Point2D, to = from) => {
+      Menu.shown = null;
+      const ev = (type: string, q: Point2D, button: number, buttons: number) => ({
+        type, pointerId: 1, pointerType: "mouse", clientX: q.x, clientY: q.y, pressure: 0.5, tiltX: 0, tiltY: 0, twist: 0,
+        width: 1, height: 1, button, buttons, timeStamp: Date.now(), isPrimary: true,
+        preventDefault: () => {}, stopPropagation: () => {}, getCoalescedEvents: () => [],
+      });
+      view.onPointerDown(ev("pointerdown", from, 2, 2));
+      if (to !== from) view.onPointerMove(ev("pointermove", to, -1, 2));
+      view.onPointerUp(ev("pointerup", to, 2, 0));
+      return Menu.shown as Menu | null;
+    };
+    const item = (menu: Menu | null, title: string) => menu!.items.find((i) => i.title === title)!;
+    const internals = v as unknown as { activeTool: string; clientToWorld(x: number, y: number): Point2D };
+
+    internals.activeTool = "pen";
+    expect(rightClick({ x: 200, y: 200 })).toBeNull();
+    internals.activeTool = "lasso";
+    expect(item(rightClick({ x: 200, y: 200 }), "Copy").disabled).toBe(true);
+    expect(rightClick({ x: 200, y: 200 }, { x: 260, y: 200 })).toBeNull();
+
+    v.lassoTool.selectByIds([s.id], [], p);
+    item(rightClick({ x: 200, y: 200 }), "Copy").run();
+    expect(v.lassoTool.hasSelection()).toBe(true);
+    const paste = item(rightClick({ x: 300, y: 250 }), "Paste here");
+    expect(paste.disabled).toBe(false);
+    paste.run();
+    await vi.waitFor(() => expect(p.strokes).toHaveLength(2));
+    const at = internals.clientToWorld(300, 250);
+    const [a, b] = p.strokes[1].points;
+    expect((a.x + b.x) / 2).toBeCloseTo(at.x, 3);
+    expect((a.y + b.y) / 2).toBeCloseTo(at.y, 3);
+
+    item(rightClick({ x: 300, y: 250 }), "Cut").run();
+    expect(p.strokes.map((x) => x.id)).toEqual([s.id]);
+    v.undoManager.undo();
+    expect(p.strokes).toHaveLength(2);
+  });
 
   it("snaps on a hold, then resizes the shape while the pen stays down", () => {
     vi.useFakeTimers();

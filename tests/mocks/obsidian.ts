@@ -73,3 +73,43 @@ export async function loadPdfJs(): Promise<unknown> {
 }
 
 export const Platform = { isAndroidApp: false, isMobile: false, isDesktopApp: true };
+
+export class MenuItem {
+  title = "";
+  disabled = false;
+  run: () => void = () => {};
+  setTitle(title: string) {
+    this.title = title;
+    return this;
+  }
+  setIcon(_icon: string) {
+    return this;
+  }
+  setDisabled(disabled: boolean) {
+    this.disabled = disabled;
+    return this;
+  }
+  onClick(run: () => void) {
+    this.run = run;
+    return this;
+  }
+}
+
+export class Menu {
+  /** The menu opened last, for tests to look at */
+  static shown: Menu | null = null;
+  items: MenuItem[] = [];
+  addItem(build: (item: MenuItem) => unknown) {
+    const item = new MenuItem();
+    build(item);
+    this.items.push(item);
+    return this;
+  }
+  addSeparator() {
+    return this;
+  }
+  showAtPosition(_position: unknown, _doc?: unknown) {
+    Menu.shown = this;
+    return this;
+  }
+}

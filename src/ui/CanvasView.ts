@@ -4,7 +4,7 @@
  * SPDX-License-Identifier: GPL-3.0-or-later
  */
 
-import { ItemView, Notice, Platform, WorkspaceLeaf } from "obsidian";
+import { ItemView, Menu, Notice, Platform, WorkspaceLeaf } from "obsidian";
 import type LibreNotesPlugin from "../main";
 import type { LoadedNotebook, NotebookHandle } from "../notebook/NotebookStore";
 import type { BrushType, EraserMode, PenPreset, Point2D, Stroke, StrokeStyle } from "../types/ink";
@@ -4230,7 +4230,8 @@ export class CanvasView extends ItemView {
       this.lastWorldPoint = null;
       this.pointerDownClientPos = null;
       if (wasClick && clickPos) {
-        this.handleInteractiveTap(clickPos.x, clickPos.y);
+        if (page && this.isLassoRightClick(sample)) this.showLassoMenu(page, clickPos);
+        else this.handleInteractiveTap(clickPos.x, clickPos.y);
       }
       return;
     }
@@ -4584,7 +4585,8 @@ export class CanvasView extends ItemView {
     this.deleteSelection(page, "Cut selection");
   }
 
-  private async pasteSelection(page: PageData): Promise<void> {
+  /** Pastes with its center on `at`; without it, next to the original or in the middle of the view. */
+  private async pasteSelection(page: PageData, at?: Point2D): Promise<void> {
     const nb = this.notebook;
     const copied = this.lassoTool.getClipboard();
     if (!nb || !copied) return;
@@ -4593,11 +4595,36 @@ export class CanvasView extends ItemView {
     if (this.getCurrentPage() !== page) return;
     if (payload.strokes.length + payload.elements.length === 0) return;
     const samePage = copied.sourcePageId === page.id;
-    if (!this.lassoTool.pasteClipboard(page, samePage ? undefined : this.getViewportCenterWorld(page), payload)) return;
+    if (!this.lassoTool.pasteClipboard(page, at ?? (samePage ? undefined : this.getViewportCenterWorld(page)), payload)) return;
     this.pushInsertedSelection(page, "Paste");
     this.activeTool = "lasso";
     this.refreshAfterEdit();
     void this.preloadCurrentPageAssets();
+  }
+
+  /** A mouse right-click with the lasso. Android also reports the S Pen side button as a right-click; that one erases. */
+  private isLassoRightClick(sample: NormalizedPointerInput): boolean {
+    return (
+      sample.pointerType === "mouse" &&
+      sample.button === 2 &&
+      this.activeTool === "lasso" &&
+      !this.readOnlyMode &&
+      Date.now() - this.stylusManager.getLastPenActivityMs() > PEN_CONTEXTMENU_WINDOW_MS
+    );
+  }
+
+  private showLassoMenu(page: PageData, client: Point2D): void {
+    const at = this.clientToWorld(client.x, client.y);
+    const hasSelection = this.lassoTool.hasSelection();
+    const menu = new Menu();
+    const add = (title: string, icon: string, enabled: boolean, run: () => void) =>
+      menu.addItem((item) => item.setTitle(title).setIcon(icon).setDisabled(!enabled).onClick(run));
+    add("Copy", "copy", hasSelection, () => this.copySelection(page));
+    add("Cut", "scissors", hasSelection, () => this.cutSelection(page));
+    add("Paste here", "clipboard-paste", this.lassoTool.getClipboard() !== null, () => void this.pasteSelection(page, at));
+    menu.addSeparator();
+    add("Delete", "trash-2", hasSelection, () => this.deleteSelection(page, "Delete selection"));
+    menu.showAtPosition(client, this.canvasEl?.ownerDocument);
   }
 
   /** Makes a copy from another notebook self-contained: pictures are copied, recording links dropped. */

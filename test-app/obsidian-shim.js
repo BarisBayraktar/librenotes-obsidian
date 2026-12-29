@@ -159,6 +159,35 @@ export class Modal {
   }
 }
 
+export class Menu {
+  menuEl = make("div", { cls: "menu", attr: { role: "menu" } });
+  addItem(build) {
+    const el = this.menuEl.createEl("button", { attr: { role: "menuitem", type: "button" } });
+    const item = {
+      setTitle(t) { el.setText(t); return item; },
+      setIcon() { return item; },
+      setDisabled(d) { el.disabled = d; return item; },
+      onClick: (run) => { el.onclick = () => { this.hide(); run(); }; return item; },
+    };
+    build(item);
+    return this;
+  }
+  addSeparator() { this.menuEl.createDiv({ cls: "menu-separator" }); return this; }
+  showAtPosition({ x, y }) {
+    document.querySelector(".menu")?.remove();
+    document.body.append(this.menuEl);
+    this.menuEl.style.left = `${Math.min(x, innerWidth - this.menuEl.offsetWidth - 6)}px`;
+    this.menuEl.style.top = `${Math.min(y, innerHeight - this.menuEl.offsetHeight - 6)}px`;
+    this.outside = (ev) => { if (ev.key === "Escape" || (ev.type === "pointerdown" && !this.menuEl.contains(ev.target))) this.hide(); };
+    for (const type of ["pointerdown", "keydown"]) window.addEventListener(type, this.outside, true);
+    return this;
+  }
+  hide() {
+    for (const type of ["pointerdown", "keydown"]) window.removeEventListener(type, this.outside, true);
+    this.menuEl.remove();
+  }
+}
+
 export class PluginSettingTab {
   constructor(app, plugin) {
     this.app = app;

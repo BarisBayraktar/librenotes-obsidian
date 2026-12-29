@@ -191,7 +191,7 @@ export const TIP_SECTIONS: TipSection[] = [
       {
         id: "tool-lasso-paste",
         title: "Paste ink into another notebook",
-        body: "Copied ink stays on the LibreNotes clipboard, so you can paste it on another page, in another tab or in another notebook. Pictures in the selection are copied into the notebook you paste into; links to a recording stay behind.",
+        body: "Copied ink stays on the LibreNotes clipboard, so you can paste it on another page, in another tab or in another notebook. Pictures in the selection are copied into the notebook you paste into; links to a recording stay behind. With a mouse, right-click in the lasso tool for Copy, Cut, Paste here and Delete.",
         keys: ["Ctrl+C", "Ctrl+V"],
         level: "everyday",
       },

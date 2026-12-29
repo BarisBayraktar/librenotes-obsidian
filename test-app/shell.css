@@ -97,3 +97,7 @@ main { flex: 1; display: flex; min-height: 0; }
 .palette-list { max-height: 50vh; overflow: auto; margin-top: 8px; }
 .palette-list button { display: block; width: 100%; text-align: left; border: 0; padding: 8px 10px; }
 .palette-list button.is-selected { background: var(--background-modifier-hover); }
+.menu { position: fixed; z-index: 600; min-width: 150px; padding: 5px; border: 1px solid var(--background-modifier-border); border-radius: 8px; background: var(--background-primary); box-shadow: var(--shadow-l); }
+.menu button { display: block; width: 100%; border: 0; text-align: left; }
+.menu button:disabled { color: var(--text-faint); background: none; cursor: default; }
+.menu-separator { height: 1px; margin: 5px 0; background: var(--background-modifier-border); }

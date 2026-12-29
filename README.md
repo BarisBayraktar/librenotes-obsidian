@@ -89,7 +89,7 @@ It is disabled by default and requires explicit user action. See [PRIVACY.md](PR
 
 ### Tools, Canvas Modes & Study / STEM Workflow
 - **Erasers:** Precision vector segment-splitting eraser (splits strokes cleanly without raster masks), Whole-Stroke eraser, and Highlighter-Only eraser.
-- **Lasso:** Freeform & rectangular selection with Move, Resize, Rotate, Recolor, Stroke Width adjust, Group/Ungroup, Duplicate, Cut/Copy/Paste **across pages and notebooks** (pictures come along), Delete, and **One-Click Convert → Markdown / LaTeX / `[[Wikilink]]` / `#Tag` / Heading**.
+- **Lasso:** Freeform & rectangular selection with Move, Resize, Rotate, Recolor, Stroke Width adjust, Group/Ungroup, Duplicate, Cut/Copy/Paste **across pages and notebooks** (pictures come along; right-click with a mouse for Copy, Cut and Paste here), Delete, and **One-Click Convert → Markdown / LaTeX / `[[Wikilink]]` / `#Tag` / Heading**.
 - **Geometry & Layout:** Hold-to-snap automatic shape recognition (line, arrow, circle, ellipse, triangle, rectangle, pentagon, hexagon, octagon, star, polygon); keep the pen down after the snap to resize and turn the shape. Interactive rotatable **Straight-Edge Ruler** with 15° snap, **Laser Pointer**, and **Add Vertical Space** tool.
 - **Snip:** drag a box around part of a page (paper, PDF and ink) or snip a lasso selection; it is saved as a PNG in the notebook's `attachments/` and an embed link is copied for your Markdown notes.
 - **PDF text:** select the printed text of an imported PDF with pen or mouse, then copy it (wrapped lines are joined again), highlight it in five colors, underline it or strike it out. Marks are kept in PDF export. Scanned pages have no text to select.
